@@ -1,0 +1,461 @@
+export type PageKey =
+  | 'overview'
+  | 'leads'
+  | 'campaigns'
+  | 'inbox'
+  | 'mailboxes'
+  | 'knowledge'
+  | 'agents'
+  | 'analytics'
+  | 'suppression'
+  | 'settings';
+
+export interface SafeUser {
+  id: string;
+  organization_id: string;
+  email: string;
+  full_name: string;
+  role: 'owner' | 'admin' | 'member';
+  organization_name: string;
+  created_at: string;
+}
+
+export interface Lead {
+  id: string;
+  first_name: string;
+  last_name: string;
+  email: string;
+  company_name: string;
+  website: string;
+  industry: string;
+  location: string;
+  country: string;
+  timezone: string;
+  phone: string;
+  custom_notes: string;
+  research_status: 'pending' | 'researching' | 'completed' | 'failed' | 'skipped';
+  outreach_status: 'new' | 'queued' | 'in_sequence' | 'replied' | 'interested' | 'bounced' | 'unsubscribed' | 'suppressed' | 'completed';
+  created_at: string;
+  updated_at: string;
+}
+
+export type VariantCode = 'A' | 'B' | 'C';
+export type AbTestingMode = 'auto_ai_decide' | 'ab_split_rotate';
+
+export interface LeadResearch {
+  id: string;
+  lead_id: string;
+  company_overview: string;
+  main_services: string[];
+  target_audience: string;
+  business_positioning: string;
+  website_observations: string[];
+  operational_challenges: string[];
+  bottleneck_hypotheses: string[];
+  opportunities: string[];
+  personalization_angles: string[];
+  recommended_framework: VariantCode;
+  recommended_reason: string;
+  verified_facts: string[];
+  unknown_fields: string[];
+  confidence_score: number;
+  source_urls: string[];
+  raw_markdown: string;
+  updated_at: string;
+}
+
+export interface SafeMailbox {
+  id: string;
+  email: string;
+  display_name: string;
+  smtp_host: string;
+  smtp_port: number;
+  smtp_user: string;
+  imap_host: string;
+  imap_port: number;
+  imap_user: string;
+  daily_limit: number;
+  sent_today: number;
+  total_sent: number;
+  last_reset_date: string;
+  is_enabled: boolean;
+  health_status: 'healthy' | 'unverified' | 'error' | 'disabled';
+  last_checked_at: string | null;
+  last_error: string;
+  has_smtp_password: boolean;
+  has_imap_password: boolean;
+}
+
+export interface Campaign {
+  id: string;
+  name: string;
+  status: 'draft' | 'active' | 'paused' | 'completed' | 'stopped';
+  target_audience: string;
+  selected_services: string[];
+  daily_limit: number;
+  sending_days: string[];
+  start_time: string;
+  end_time: string;
+  timezone: string;
+  mailbox_ids: string[];
+  track_opens: boolean;
+  auto_reply_policy: 'manual_approval' | 'notify_only';
+  ab_testing_mode: AbTestingMode;
+  leads_count?: number;
+  sent_count?: number;
+  replies_count?: number;
+  positive_count?: number;
+  created_at: string;
+}
+
+export interface EmailSequenceStep {
+  id: string;
+  campaign_id: string;
+  step_number: number;
+  delay_days: number;
+  subject_guidance: string;
+  angle_guidance: string;
+}
+
+export interface EmailVariation {
+  id: string;
+  campaign_lead_id: string;
+  step_number: number;
+  variation_index: number;
+  variant_code: VariantCode;
+  angle_name: string;
+  subject: string;
+  body: string;
+  score: number;
+  evaluation_notes: string;
+  is_selected: boolean;
+}
+
+export interface CampaignLeadDetail {
+  id: string;
+  campaign_id: string;
+  lead_id: string;
+  current_step: number;
+  status: string;
+  assigned_mailbox_id: string | null;
+  next_send_at: string | null;
+  last_sent_at: string | null;
+  lead: Lead | null;
+  variations: EmailVariation[];
+}
+
+export interface ScheduledEmail {
+  id: string;
+  campaign_id: string;
+  lead_id: string;
+  mailbox_id: string | null;
+  step_number: number;
+  variant_code: VariantCode;
+  framework_name: string;
+  subject: string;
+  body: string;
+  scheduled_for_utc: string;
+  status: 'pending' | 'processing' | 'sent' | 'failed' | 'cancelled';
+  retry_count: number;
+  last_error: string;
+  sent_at: string | null;
+}
+
+export interface Conversation {
+  id: string;
+  lead_id: string | null;
+  campaign_id: string | null;
+  mailbox_id: string | null;
+  prospect_email: string;
+  prospect_name: string;
+  subject: string;
+  classification: string;
+  classification_confidence: number;
+  classification_reason: string;
+  is_read: boolean;
+  is_archived: boolean;
+  last_message_at: string;
+  campaign_name?: string;
+  lead?: Lead | null;
+}
+
+export interface Message {
+  id: string;
+  conversation_id: string;
+  direction: 'outbound' | 'inbound';
+  from_email: string;
+  to_email: string;
+  subject: string;
+  body_text: string;
+  body_html: string;
+  received_at: string;
+}
+
+export interface KnowledgeEntry {
+  id: string;
+  title: string;
+  category: string;
+  content: string;
+  status: 'pending' | 'indexed' | 'error';
+  chunk_count: number;
+  updated_at: string;
+}
+
+export interface AgentWithConfig {
+  id: string;
+  slug: 'research' | 'copywriter' | 'quality_control' | 'reply_classifier' | 'optimizer';
+  name: string;
+  description: string;
+  is_enabled: boolean;
+  config: {
+    id: string;
+    agent_id: string;
+    model: string;
+    fallback_model: string;
+    key_pool_mode: 'all_eligible' | 'specific_keys';
+    assigned_key_ids: string[];
+    max_retries: number;
+    retry_backoff_ms: number;
+    last_model_check_status: string;
+    last_model_checked_at: string | null;
+    system_instructions: string;
+    temperature: number;
+    thinking_level: 'LOW' | 'MEDIUM' | 'HIGH';
+    active_version: number;
+    updated_at: string;
+  };
+  versions: Array<{
+    id: string;
+    version_number: number;
+    model: string;
+    system_instructions: string;
+    temperature: number;
+    change_note: string;
+    created_by: string;
+    created_at: string;
+  }>;
+}
+
+export interface SuppressionRecord {
+  id: string;
+  email: string;
+  scope: 'global' | 'campaign';
+  campaign_id: string | null;
+  reason: 'unsubscribe' | 'bounce' | 'do_not_contact' | 'manual';
+  source: string;
+  notes: string;
+  created_at: string;
+}
+
+export interface OverviewResponse {
+  kpis: {
+    totalLeads: number;
+    researchedLeads: number;
+    totalCampaigns: number;
+    activeCampaigns: number;
+    emailsSent: number;
+    emailsDelivered: number;
+    deliveryFailures: number;
+    openRate: number;
+    replyRate: number;
+    positiveReplyRate: number;
+    bounceRate: number;
+    interestedProspects: number;
+    meetingsRequested: number;
+    activeMailboxes: number;
+    totalMailboxes: number;
+    scheduledEmails: number;
+  };
+  dailyChart: Array<{ date: string; sent: number; opens: number; replies: number; bounces: number }>;
+  campaignBreakdown: Array<{
+    id: string;
+    name: string;
+    status: string;
+    leadsCount: number;
+    sent: number;
+    opens: number;
+    replies: number;
+    positiveReplies: number;
+    bounces: number;
+    replyRate: number;
+  }>;
+  mailboxBreakdown: Array<{
+    id: string;
+    email: string;
+    health_status: string;
+    is_enabled: boolean;
+    sent_today: number;
+    daily_limit: number;
+    total_sent: number;
+    bounces: number;
+    replies: number;
+  }>;
+  variantPerformance: VariantPerformance[];
+  classificationBreakdown: Array<{ name: string; value: number }>;
+  recentActivity: Array<{
+    id: string;
+    entity_type: string;
+    action: string;
+    summary: string;
+    level: 'info' | 'warning' | 'error';
+    created_at: string;
+  }>;
+  recentJobs: Array<{
+    id: string;
+    job_type: string;
+    status: string;
+    attempts: number;
+    last_error: string;
+    created_at: string;
+  }>;
+  notifications: Array<{
+    id: string;
+    type: string;
+    title: string;
+    message: string;
+    sent_to_discord: boolean;
+    created_at: string;
+  }>;
+  systemHealth: {
+    databaseDriver: 'sqlite' | 'supabase';
+    wsClients: number;
+    geminiConfigured: boolean;
+    pendingJobs: number;
+    failedJobs: number;
+  };
+}
+
+export interface LearningInsight {
+  id: string;
+  insight_type: 'winning_pattern' | 'mistake_to_avoid' | 'subject_rule' | 'cta_rule';
+  framework_code: 'A' | 'B' | 'C' | 'ALL';
+  title: string;
+  rule_text: string;
+  evidence_summary: string;
+  confidence: number;
+  is_active: boolean;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface VariantPerformance {
+  variant_code: VariantCode;
+  framework_name: string;
+  sent: number;
+  opens: number;
+  replies: number;
+  positive_replies: number;
+  bounces: number;
+  reply_rate: number;
+  positive_rate: number;
+}
+
+export interface SafeGeminiApiKey {
+  id: string;
+  organization_id: string;
+  name: string;
+  key_hint: string;
+  google_cloud_project: string;
+  is_enabled: boolean;
+  status: 'untested' | 'active' | 'rate_limited' | 'error' | 'disabled';
+  supported_models: string[];
+  last_error: string;
+  last_tested_at: string | null;
+  request_count: number;
+  success_count: number;
+  error_count: number;
+  rate_limit_count: number;
+  has_key: boolean;
+  project_scope: string;
+  active_cooldowns: Array<{
+    model: string;
+    cooldown_until: string;
+    last_status_code: number | null;
+    last_error: string;
+  }>;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface GeminiUsageResponse {
+  summary: {
+    requestsToday: number;
+    successToday: number;
+    failedToday: number;
+    rateLimits429Today: number;
+    unavailable503Today: number;
+    avgLatencyMsToday: number;
+    total7d: number;
+    activeCooldownCount: number;
+  };
+  byAgent: Array<{
+    agent_slug: string;
+    requests_today: number;
+    total_7d: number;
+    success_today: number;
+    failed_today: number;
+    rate_limits_today: number;
+  }>;
+  byModel: Array<{
+    model: string;
+    requests_today: number;
+    total_7d: number;
+    success_today: number;
+    failed_today: number;
+    rate_limits_today: number;
+  }>;
+  byProject: Array<{
+    project: string;
+    requests_today: number;
+    total_7d: number;
+    success_today: number;
+    failed_today: number;
+    rate_limits_today: number;
+  }>;
+  byKey: Array<{
+    id: string;
+    name: string;
+    key_hint: string;
+    google_cloud_project: string;
+    status: string;
+    is_enabled: boolean;
+    requests_today: number;
+    total_requests: number;
+    success_count: number;
+    error_count: number;
+    rate_limit_count: number;
+    active_cooldowns: Array<{
+      model: string;
+      cooldown_until: string;
+      last_status_code: number | null;
+      last_error: string;
+    }>;
+  }>;
+  activeCooldowns: Array<{
+    project_scope: string;
+    model: string;
+    cooldown_until: string;
+    consecutive_errors: number;
+    last_status_code: number | null;
+    last_error: string;
+  }>;
+  recentLogs: Array<{
+    id: string;
+    key_name: string;
+    google_cloud_project: string;
+    agent_slug: string;
+    model: string;
+    operation: string;
+    status: string;
+    http_status: number | null;
+    latency_ms: number;
+    error_message: string;
+    created_at: string;
+  }>;
+  quotaInfo: {
+    telemetrySource: string;
+    googleQuotaExposed: boolean;
+    remainingQuotaAvailable: boolean;
+    explanation: string;
+  };
+}

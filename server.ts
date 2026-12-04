@@ -1,0 +1,2066 @@
+import 'dotenv/config';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import fs from 'node:fs';
+import http from 'node:http';
+import path from 'node:path';
+import {
+  ALLOWED_MODELS,
+  ENV_GEMINI_KEY_ID,
+  generateAndScoreVariations,
+  generateCampaignInsights,
+  hasAvailableGeminiKey,
+  indexKnowledgeEntry,
+  retrieveRelevantKnowledge,
+  runAutoLearnCycle,
+  testAgentPrompt,
+  testGeminiApiKey,
+  toSafeGeminiKey,
+  verifyAgentModels,
+} from './server/ai.ts';
+import {
+  decryptSecret,
+  encryptSecret,
+  generateSessionToken,
+  hashPassword,
+  hashToken,
+  isEncryptionKeyConfigured,
+  newId,
+  verifyPassword,
+} from './server/crypto.ts';
+import { db, getDatabaseStatus, initSupabaseIfAvailable, saveRuntimeSupabaseConfig } from './server/db.ts';
+import { getDiscordWebhookUrl, sendDiscordNotification } from './server/discord.ts';
+import {
+  normalizeMailboxPassword,
+  pollMailboxImap,
+  sendMailViaSmtp,
+  testImapConnection,
+  testSmtpConnection,
+} from './server/mailer.ts';
+import {
+  getCrawl4AIConfig,
+  normalizeCrawl4AIBaseUrl,
+  researchLeadWebsite,
+  testCrawl4AIConnection,
+} from './server/research.ts';
+import type { SafeMailbox, SafeUser, User } from './server/types.ts';
+import { attachWebSocketServer, broadcastToOrg, getConnectedClientCount } from './server/ws.ts';
+import { launchCampaignLeads, runWorkerTick, startAutonomousWorker, triggerAsyncWorkerTick } from './server/worker.ts';
+
+interface AuthedRequest extends Request {
+  user?: User & { organization_name: string };
+}
+
+function toSafeUser(u: User & { organization_name: string }): SafeUser {
+  return {
+    id: u.id,
+    organization_id: u.organization_id,
+    email: u.email,
+    full_name: u.full_name,
+    role: u.role,
+    organization_name: u.organization_name,
+    created_at: u.created_at,
+  };
+}
+
+function toSafeMailbox(m: Awaited<ReturnType<typeof db.listMailboxes>>[number]): SafeMailbox {
+  const { smtp_pass_enc, imap_pass_enc, ...rest } = m;
+  return {
+    ...rest,
+    has_smtp_password: Boolean(smtp_pass_enc),
+    has_imap_password: Boolean(imap_pass_enc),
+  };
+}
+
+async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): Promise<void> {
+  try {
+    const authHeader = req.headers.authorization || '';
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    if (!token) {
+      res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    const user = await db.findSessionUser(hashToken(token));
+    if (!user) {
+      res.status(401).json({ error: 'Session expired or invalid.' });
+      return;
+    }
+    req.user = user;
+    next();
+  } catch (err) {
+    res.status(500).json({ error: err instanceof Error ? err.message : 'Authentication check failed.' });
+  }
+}
+
+function requireAdminOrOwner(req: AuthedRequest, res: Response, next: NextFunction): void {
+  if (!req.user || (req.user.role !== 'owner' && req.user.role !== 'admin')) {
+    res.status(403).json({ error: 'Administrator or Owner role required for API key management.' });
+    return;
+  }
+  next();
+}
+
+async function startServer() {
+  await initSupabaseIfAvailable(decryptSecret);
+
+  const app = express();
+  app.set('trust proxy', true);
+  app.use(express.json({ limit: '6mb' }));
+
+  const server = http.createServer(app);
+  attachWebSocketServer(server);
+
+  // ===== Public Endpoints =====
+  app.get('/api/health', async (_req, res) => {
+    const dbStatus = getDatabaseStatus();
+    res.json({
+      ok: true,
+      service: 'GLIDE AI',
+      database: dbStatus,
+      geminiConfigured: Boolean(process.env.GEMINI_API_KEY?.trim()),
+      encryptionConfigured: isEncryptionKeyConfigured(),
+      timestamp: new Date().toISOString(),
+    });
+  });
+
+  // One-click CAN-SPAM / UK GDPR / PECR unsubscribe endpoint
+  app.get('/api/unsubscribe/:token', async (req, res) => {
+    try {
+      const token = String(req.params.token || '').trim();
+      const scheduled = await db.findScheduledEmailByUnsubscribeToken(token);
+      if (!scheduled) {
+        res.status(404).send('<html><body style="font-family:sans-serif;padding:40px;background:#060913;color:#e2e8f0;"><h2>Unsubscribe link invalid or expired.</h2></body></html>');
+        return;
+      }
+      const lead = await db.getLead(scheduled.organization_id, scheduled.lead_id);
+      if (lead) {
+        await db.updateLead(scheduled.organization_id, lead.id, { outreach_status: 'unsubscribed' });
+        await db.markLeadCampaignsStatusByLead(scheduled.organization_id, lead.id, 'unsubscribed');
+        await db.cancelPendingEmailsForLead(scheduled.organization_id, lead.id);
+        await db.addSuppressionRecord(scheduled.organization_id, {
+          email: lead.email,
+          scope: 'global',
+          campaign_id: null,
+          reason: 'unsubscribe',
+          source: 'one_click_link',
+          notes: `Unsubscribed via Campaign ${scheduled.campaign_id}`,
+        });
+        await db.recordEmailEvent({
+          organization_id: scheduled.organization_id,
+          scheduled_email_id: scheduled.id,
+          campaign_id: scheduled.campaign_id,
+          lead_id: lead.id,
+          mailbox_id: scheduled.mailbox_id,
+          event_type: 'unsubscribed',
+          metadata: { step_number: scheduled.step_number },
+        });
+        broadcastToOrg(scheduled.organization_id, 'lead:updated', { leadId: lead.id, outreach_status: 'unsubscribed' });
+      }
+      res.send(
+        '<html><body style="font-family:sans-serif;padding:48px;max-width:520px;margin:0 auto;background:#060913;color:#e2e8f0;"><h2>You have been unsubscribed</h2><p style="color:#94a3b8;line-height:1.6;">Your email address has been added to our suppression list and you will not receive any further outreach messages.</p></body></html>'
+      );
+    } catch {
+      res.status(500).send('Unable to process unsubscribe request.');
+    }
+  });
+
+  // Optional 1x1 open tracking pixel (only embedded when campaign.track_opens === true)
+  const TRANSPARENT_PNG = Buffer.from(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
+    'base64'
+  );
+  app.get('/api/track/open/:id.png', async (req, res) => {
+    try {
+      const id = String(req.params.id || '').trim();
+      const scheduled = await db.findScheduledEmailById(id);
+      if (scheduled) {
+        const campaign = await db.getCampaign(scheduled.organization_id, scheduled.campaign_id);
+        if (campaign?.track_opens) {
+          await db.recordEmailEvent({
+            organization_id: scheduled.organization_id,
+            scheduled_email_id: scheduled.id,
+            campaign_id: scheduled.campaign_id,
+            lead_id: scheduled.lead_id,
+            mailbox_id: scheduled.mailbox_id,
+            event_type: 'opened',
+            metadata: { step_number: scheduled.step_number },
+          });
+          broadcastToOrg(scheduled.organization_id, 'analytics:updated', { event: 'opened', campaignId: scheduled.campaign_id });
+        }
+      }
+    } catch {
+      // Never fail pixel response
+    }
+    res.setHeader('Content-Type', 'image/png');
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+    res.send(TRANSPARENT_PNG);
+  });
+
+  // Vercel / external cron hook
+  app.post('/api/cron/tick', async (req, res) => {
+    const cronSecret = process.env.CRON_SECRET?.trim();
+    if (cronSecret) {
+      const provided = req.headers.authorization?.replace('Bearer ', '').trim();
+      if (provided !== cronSecret) {
+        res.status(401).json({ error: 'Unauthorized cron tick.' });
+        return;
+      }
+    }
+    const result = await runWorkerTick(true);
+    res.json({ ok: true, ...result });
+  });
+
+  // ===== Authentication Routes =====
+  app.get('/api/auth/status', async (_req, res) => {
+    const hasUsers = await db.hasAnyUsers();
+    res.json({
+      hasUsers,
+      passcodeConfigured: Boolean(process.env.ADMIN_PASSCODE?.trim()),
+    });
+  });
+
+  app.post('/api/auth/setup', async (req, res) => {
+    try {
+      const hasUsers = await db.hasAnyUsers();
+      if (hasUsers) {
+        res.status(403).json({ error: 'Workspace already initialized. Please sign in.' });
+        return;
+      }
+      const { orgName, fullName, email, password } = req.body as {
+        orgName?: string;
+        fullName?: string;
+        email?: string;
+        password?: string;
+      };
+      if (!email || !email.includes('@') || !password || password.length < 8 || !fullName?.trim()) {
+        res.status(400).json({ error: 'Provide full name, valid email, and password (minimum 8 characters).' });
+        return;
+      }
+
+      const { org, user } = await db.createOrganizationWithOwner({
+        orgName: orgName?.trim() || 'GLIDE Media',
+        fullName: fullName.trim(),
+        email: email.trim().toLowerCase(),
+        passwordHash: hashPassword(password),
+      });
+
+      const { rawToken, tokenHash } = generateSessionToken();
+      const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+      await db.createSession(user.id, org.id, tokenHash, expiresAt);
+
+      res.json({
+        token: rawToken,
+        user: toSafeUser({ ...user, organization_name: org.name }),
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Workspace setup failed.' });
+    }
+  });
+
+  app.post('/api/auth/login', async (req, res) => {
+    try {
+      const { email, password } = req.body as { email?: string; password?: string };
+      if (!email || !password) {
+        res.status(400).json({ error: 'Email and password are required.' });
+        return;
+      }
+      const user = await db.findUserByEmail(email);
+      if (!user || !user.is_active) {
+        res.status(401).json({ error: 'Invalid credentials.' });
+        return;
+      }
+      const envPasscode = process.env.ADMIN_PASSCODE?.trim();
+      const passcodeMatch = Boolean(envPasscode && user.role === 'owner' && password === envPasscode);
+      if (!passcodeMatch && !verifyPassword(password, user.password_hash)) {
+        res.status(401).json({ error: 'Invalid credentials.' });
+        return;
+      }
+
+      const { rawToken, tokenHash } = generateSessionToken();
+      const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+      await db.createSession(user.id, user.organization_id, tokenHash, expiresAt);
+
+      res.json({
+        token: rawToken,
+        user: toSafeUser(user),
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Sign-in failed.' });
+    }
+  });
+
+  app.post('/api/auth/logout', async (req, res) => {
+    const authHeader = req.headers.authorization || '';
+    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    if (token) {
+      await db.deleteSession(hashToken(token));
+    }
+    res.json({ ok: true });
+  });
+
+  app.get('/api/auth/me', requireAuth, async (req: AuthedRequest, res) => {
+    res.json({ user: toSafeUser(req.user!) });
+  });
+
+  // ===== Overview & Analytics =====
+  app.get('/api/analytics/overview', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const [leads, campaigns, mailboxes, events, scheduled, conversations, activity, jobs, notifications, variantPerformance] =
+        await Promise.all([
+          db.listLeads(orgId),
+          db.listCampaigns(orgId),
+          db.listMailboxes(orgId),
+          db.listEmailEvents(orgId, 2000),
+          db.listScheduledEmails(orgId),
+          db.listConversations(orgId),
+          db.listActivityLogs(orgId, 25),
+          db.listRecentJobs(orgId, 20),
+          db.listNotifications(orgId, 20),
+          db.getVariantPerformance(orgId),
+        ]);
+
+      const sentEvents = events.filter((e) => e.event_type === 'sent');
+      const failedEvents = events.filter((e) => e.event_type === 'failed');
+      const openEvents = events.filter((e) => e.event_type === 'opened');
+      const replyEvents = events.filter((e) => e.event_type === 'replied');
+      const bounceEvents = events.filter((e) => e.event_type === 'bounced');
+
+      const emailsSent = sentEvents.length;
+      const emailsBounced = bounceEvents.length;
+      const emailsDelivered = Math.max(0, emailsSent - emailsBounced);
+      const uniqueOpened = new Set(openEvents.map((e) => e.scheduled_email_id || e.lead_id)).size;
+      const uniqueReplied = Math.max(
+        new Set(replyEvents.map((e) => e.lead_id)).size,
+        conversations.filter((c) => !['Bounce', 'Out of office'].includes(c.classification)).length
+      );
+      const positiveConversations = conversations.filter((c) =>
+        ['Interested', 'Positive', 'Meeting request'].includes(c.classification)
+      );
+      const meetingsRequested = conversations.filter((c) => c.classification === 'Meeting request').length;
+
+      const openRate = emailsDelivered > 0 ? Number(((uniqueOpened / emailsDelivered) * 100).toFixed(1)) : 0;
+      const replyRate = emailsDelivered > 0 ? Number(((uniqueReplied / emailsDelivered) * 100).toFixed(1)) : 0;
+      const positiveReplyRate =
+        emailsDelivered > 0 ? Number(((positiveConversations.length / emailsDelivered) * 100).toFixed(1)) : 0;
+      const bounceRate = emailsSent > 0 ? Number(((emailsBounced / emailsSent) * 100).toFixed(1)) : 0;
+
+      // Build 14-day time series strictly from actual DB events
+      const dayBuckets = new Map<string, { date: string; sent: number; opens: number; replies: number; bounces: number }>();
+      for (let d = 13; d >= 0; d--) {
+        const dt = new Date(Date.now() - d * 86_400_000).toISOString().slice(0, 10);
+        dayBuckets.set(dt, { date: dt.slice(5), sent: 0, opens: 0, replies: 0, bounces: 0 });
+      }
+      for (const ev of events) {
+        const day = ev.created_at.slice(0, 10);
+        const bucket = dayBuckets.get(day);
+        if (!bucket) continue;
+        if (ev.event_type === 'sent') bucket.sent++;
+        if (ev.event_type === 'opened') bucket.opens++;
+        if (ev.event_type === 'replied') bucket.replies++;
+        if (ev.event_type === 'bounced') bucket.bounces++;
+      }
+
+      const campaignBreakdown = await Promise.all(
+        campaigns.map(async (c) => {
+          const cLeads = await db.listCampaignLeads(orgId, c.id);
+          const cSent = sentEvents.filter((e) => e.campaign_id === c.id).length;
+          const cOpens = openEvents.filter((e) => e.campaign_id === c.id).length;
+          const cReplies = conversations.filter((cv) => cv.campaign_id === c.id).length;
+          const cPositive = conversations.filter(
+            (cv) => cv.campaign_id === c.id && ['Interested', 'Positive', 'Meeting request'].includes(cv.classification)
+          ).length;
+          const cBounced = bounceEvents.filter((e) => e.campaign_id === c.id).length;
+          return {
+            id: c.id,
+            name: c.name,
+            status: c.status,
+            leadsCount: cLeads.length,
+            sent: cSent,
+            opens: cOpens,
+            replies: cReplies,
+            positiveReplies: cPositive,
+            bounces: cBounced,
+            replyRate: cSent > 0 ? Number(((cReplies / cSent) * 100).toFixed(1)) : 0,
+          };
+        })
+      );
+
+      const mailboxBreakdown = mailboxes.map((m) => ({
+        id: m.id,
+        email: m.email,
+        health_status: m.health_status,
+        is_enabled: m.is_enabled,
+        sent_today: m.sent_today,
+        daily_limit: m.daily_limit,
+        total_sent: m.total_sent,
+        bounces: bounceEvents.filter((e) => e.mailbox_id === m.id).length,
+        replies: conversations.filter((cv) => cv.mailbox_id === m.id).length,
+      }));
+
+      const classificationCounts: Record<string, number> = {};
+      for (const c of conversations) {
+        classificationCounts[c.classification] = (classificationCounts[c.classification] || 0) + 1;
+      }
+
+      res.json({
+        kpis: {
+          totalLeads: leads.length,
+          researchedLeads: leads.filter((l) => l.research_status === 'completed').length,
+          totalCampaigns: campaigns.length,
+          activeCampaigns: campaigns.filter((c) => c.status === 'active').length,
+          emailsSent,
+          emailsDelivered,
+          deliveryFailures: failedEvents.length,
+          openRate,
+          replyRate,
+          positiveReplyRate,
+          bounceRate,
+          interestedProspects: positiveConversations.length,
+          meetingsRequested,
+          activeMailboxes: mailboxes.filter((m) => m.is_enabled).length,
+          totalMailboxes: mailboxes.length,
+          scheduledEmails: scheduled.filter((s) => s.status === 'pending').length,
+        },
+        dailyChart: Array.from(dayBuckets.values()),
+        campaignBreakdown,
+        mailboxBreakdown,
+        variantPerformance,
+        classificationBreakdown: Object.entries(classificationCounts).map(([name, value]) => ({ name, value })),
+        recentActivity: activity,
+        recentJobs: jobs,
+        notifications,
+        systemHealth: {
+          databaseDriver: getDatabaseStatus().driver,
+          wsClients: getConnectedClientCount(orgId),
+          geminiConfigured: await hasAvailableGeminiKey(orgId),
+          pendingJobs: jobs.filter((j) => j.status === 'pending' || j.status === 'running').length,
+          failedJobs: jobs.filter((j) => j.status === 'failed').length,
+        },
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load analytics.' });
+    }
+  });
+
+  app.post('/api/analytics/optimize', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const [leads, campaigns, events, conversations, mailboxes] = await Promise.all([
+        db.listLeads(orgId),
+        db.listCampaigns(orgId),
+        db.listEmailEvents(orgId, 1000),
+        db.listConversations(orgId),
+        db.listMailboxes(orgId),
+      ]);
+
+      const snapshot = {
+        totalLeads: leads.length,
+        researchedLeads: leads.filter((l) => l.research_status === 'completed').length,
+        campaigns: campaigns.map((c) => ({
+          name: c.name,
+          status: c.status,
+          services: c.selected_services,
+          sent: events.filter((e) => e.campaign_id === c.id && e.event_type === 'sent').length,
+          replies: conversations.filter((cv) => cv.campaign_id === c.id).length,
+          positive: conversations.filter(
+            (cv) => cv.campaign_id === c.id && ['Interested', 'Positive', 'Meeting request'].includes(cv.classification)
+          ).length,
+          bounces: events.filter((e) => e.campaign_id === c.id && e.event_type === 'bounced').length,
+        })),
+        mailboxes: mailboxes.map((m) => ({
+          email: m.email,
+          health: m.health_status,
+          sentToday: m.sent_today,
+          dailyLimit: m.daily_limit,
+          totalSent: m.total_sent,
+        })),
+        replyClassifications: conversations.reduce<Record<string, number>>((acc, c) => {
+          acc[c.classification] = (acc[c.classification] || 0) + 1;
+          return acc;
+        }, {}),
+      };
+
+      const analysis = await generateCampaignInsights(orgId, snapshot);
+      res.json(analysis);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Optimization analysis failed.' });
+    }
+  });
+
+  // ===== Auto-Learning & A/B Variant Performance =====
+  app.get('/api/learning', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const [insights, variantStats] = await Promise.all([
+        db.listLearningInsights(orgId, false),
+        db.getVariantPerformance(orgId),
+      ]);
+      res.json({ insights, variantStats });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load learning rules.' });
+    }
+  });
+
+  app.post('/api/learning/run', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const result = await runAutoLearnCycle(orgId);
+      const variantStats = await db.getVariantPerformance(orgId);
+      const log = await db.logActivity({
+        organization_id: orgId,
+        actor_id: req.user!.id,
+        entity_type: 'learning',
+        entity_id: 'auto_learn',
+        action: 'auto_learn_cycle',
+        summary: `Auto-Learning cycle extracted ${result.createdCount} new optimization rule(s)`,
+        level: 'info',
+      });
+      broadcastToOrg(orgId, 'activity:logged', log);
+      res.json({ ...result, variantStats });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Auto-learning cycle failed.' });
+    }
+  });
+
+  app.patch('/api/learning/:id', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const updated = await db.updateLearningInsight(orgId, String(req.params.id), req.body);
+      if (!updated) {
+        res.status(404).json({ error: 'Learning insight not found.' });
+        return;
+      }
+      broadcastToOrg(orgId, 'learning:updated', { id: updated.id });
+      res.json({ insight: updated });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update learning rule.' });
+    }
+  });
+
+  app.delete('/api/learning/:id', requireAuth, async (req: AuthedRequest, res) => {
+    const ok = await db.deleteLearningInsight(req.user!.organization_id, String(req.params.id));
+    res.json({ ok });
+  });
+
+  // ===== Leads & Research =====
+  app.get('/api/leads', requireAuth, async (req: AuthedRequest, res) => {
+    const leads = await db.listLeads(req.user!.organization_id);
+    res.json({ leads });
+  });
+
+  app.post('/api/leads', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const body = req.body as Record<string, string>;
+      if (!body.email || !body.email.includes('@')) {
+        res.status(400).json({ error: 'A valid lead email address is required.' });
+        return;
+      }
+      const { lead, duplicate } = await db.createLead(orgId, { ...body, email: body.email });
+      if (duplicate) {
+        res.status(409).json({ error: `Duplicate lead detected for ${lead.email}.`, lead });
+        return;
+      }
+      if (lead.website) {
+        await db.enqueueJob(orgId, 'research_lead', { leadId: lead.id });
+        triggerAsyncWorkerTick();
+      }
+      const log = await db.logActivity({
+        organization_id: orgId,
+        actor_id: req.user!.id,
+        entity_type: 'lead',
+        entity_id: lead.id,
+        action: 'lead_created',
+        summary: `Added lead ${lead.company_name || lead.email}`,
+        level: 'info',
+      });
+      broadcastToOrg(orgId, 'lead:created', lead);
+      broadcastToOrg(orgId, 'activity:logged', log);
+      res.status(201).json({ lead });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to create lead.' });
+    }
+  });
+
+  app.post('/api/leads/import', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const { rows, campaignId } = req.body as {
+        rows?: Array<Record<string, string>>;
+        campaignId?: string;
+      };
+      if (!Array.isArray(rows) || rows.length === 0) {
+        res.status(400).json({ error: 'No lead rows provided for import.' });
+        return;
+      }
+
+      let createdCount = 0;
+      let duplicateCount = 0;
+      let invalidCount = 0;
+      const importedLeads = [];
+
+      for (const raw of rows) {
+        const email = (raw.email || '').trim().toLowerCase();
+        if (!email || !email.includes('@')) {
+          invalidCount++;
+          continue;
+        }
+        const { lead, duplicate } = await db.createLead(orgId, { ...raw, email });
+        if (duplicate) {
+          duplicateCount++;
+        } else {
+          createdCount++;
+          importedLeads.push(lead);
+          if (lead.website) {
+            await db.enqueueJob(orgId, 'research_lead', { leadId: lead.id });
+          }
+        }
+        if (campaignId) {
+          await db.addLeadToCampaign(orgId, campaignId, lead.id);
+        }
+      }
+
+      if (createdCount > 0) {
+        triggerAsyncWorkerTick();
+      }
+
+      const log = await db.logActivity({
+        organization_id: orgId,
+        actor_id: req.user!.id,
+        entity_type: 'lead',
+        entity_id: campaignId || 'bulk',
+        action: 'leads_imported',
+        summary: `Imported ${createdCount} leads (${duplicateCount} duplicates skipped, ${invalidCount} invalid)`,
+        level: 'info',
+      });
+      broadcastToOrg(orgId, 'leads:imported', { createdCount, duplicateCount });
+      broadcastToOrg(orgId, 'activity:logged', log);
+
+      res.json({ createdCount, duplicateCount, invalidCount, leads: importedLeads });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Bulk lead import failed.' });
+    }
+  });
+
+  app.patch('/api/leads/:id', requireAuth, async (req: AuthedRequest, res) => {
+    const updated = await db.updateLead(req.user!.organization_id, String(req.params.id), req.body);
+    if (!updated) {
+      res.status(404).json({ error: 'Lead not found.' });
+      return;
+    }
+    broadcastToOrg(req.user!.organization_id, 'lead:updated', updated);
+    res.json({ lead: updated });
+  });
+
+  app.delete('/api/leads/:id', requireAuth, async (req: AuthedRequest, res) => {
+    const ok = await db.deleteLead(req.user!.organization_id, String(req.params.id));
+    if (!ok) {
+      res.status(404).json({ error: 'Lead not found.' });
+      return;
+    }
+    broadcastToOrg(req.user!.organization_id, 'lead:deleted', { leadId: req.params.id });
+    res.json({ ok: true });
+  });
+
+  app.get('/api/leads/:id/research', requireAuth, async (req: AuthedRequest, res) => {
+    const orgId = req.user!.organization_id;
+    const lead = await db.getLead(orgId, String(req.params.id));
+    if (!lead) {
+      res.status(404).json({ error: 'Lead not found.' });
+      return;
+    }
+    const research = await db.getLeadResearch(orgId, lead.id);
+    res.json({ lead, research });
+  });
+
+  app.post('/api/leads/:id/research', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const research = await researchLeadWebsite(req.user!.organization_id, String(req.params.id));
+      res.json({ research });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Lead research failed.' });
+    }
+  });
+
+  // ===== Campaigns, Sequences & 3-Variation AI Copywriting =====
+  app.get('/api/campaigns', requireAuth, async (req: AuthedRequest, res) => {
+    const orgId = req.user!.organization_id;
+    const [campaigns, events, conversations] = await Promise.all([
+      db.listCampaigns(orgId),
+      db.listEmailEvents(orgId, 2000),
+      db.listConversations(orgId),
+    ]);
+    const enriched = await Promise.all(
+      campaigns.map(async (c) => {
+        const leads = await db.listCampaignLeads(orgId, c.id);
+        const sent = events.filter((e) => e.campaign_id === c.id && e.event_type === 'sent').length;
+        const replies = conversations.filter((cv) => cv.campaign_id === c.id).length;
+        const positive = conversations.filter(
+          (cv) => cv.campaign_id === c.id && ['Interested', 'Positive', 'Meeting request'].includes(cv.classification)
+        ).length;
+        return {
+          ...c,
+          leads_count: leads.length,
+          sent_count: sent,
+          replies_count: replies,
+          positive_count: positive,
+        };
+      })
+    );
+    res.json({ campaigns: enriched });
+  });
+
+  app.post('/api/campaigns', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const { name, sequences, ...rest } = req.body as {
+        name?: string;
+        sequences?: Array<{ step_number: number; delay_days: number; subject_guidance: string; angle_guidance: string }>;
+      };
+      if (!name?.trim()) {
+        res.status(400).json({ error: 'Campaign name is required.' });
+        return;
+      }
+      const campaign = await db.createCampaign(orgId, { name: name.trim(), ...rest }, sequences);
+      const log = await db.logActivity({
+        organization_id: orgId,
+        actor_id: req.user!.id,
+        entity_type: 'campaign',
+        entity_id: campaign.id,
+        action: 'campaign_created',
+        summary: `Created campaign "${campaign.name}"`,
+        level: 'info',
+      });
+      broadcastToOrg(orgId, 'campaign:updated', campaign);
+      broadcastToOrg(orgId, 'activity:logged', log);
+      res.status(201).json({ campaign });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to create campaign.' });
+    }
+  });
+
+  app.get('/api/campaigns/:id', requireAuth, async (req: AuthedRequest, res) => {
+    const orgId = req.user!.organization_id;
+    const campaign = await db.getCampaign(orgId, String(req.params.id));
+    if (!campaign) {
+      res.status(404).json({ error: 'Campaign not found.' });
+      return;
+    }
+    const [sequences, campaignLeads, allLeads, scheduledEmails] = await Promise.all([
+      db.listCampaignSequences(orgId, campaign.id),
+      db.listCampaignLeads(orgId, campaign.id),
+      db.listLeads(orgId),
+      db.listScheduledEmails(orgId, campaign.id),
+    ]);
+
+    const leadMap = new Map(allLeads.map((l) => [l.id, l]));
+    const enrichedLeads = await Promise.all(
+      campaignLeads.map(async (cl) => ({
+        ...cl,
+        lead: leadMap.get(cl.lead_id) || null,
+        variations: await db.listEmailVariations(orgId, cl.id),
+      }))
+    );
+
+    res.json({ campaign, sequences, campaignLeads: enrichedLeads, scheduledEmails });
+  });
+
+  app.patch('/api/campaigns/:id', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const campaignId = String(req.params.id);
+      const updated = await db.updateCampaign(orgId, campaignId, req.body);
+      if (!updated) {
+        res.status(404).json({ error: 'Campaign not found.' });
+        return;
+      }
+
+      if (req.body.status === 'active') {
+        await launchCampaignLeads(orgId, campaignId);
+      } else if (req.body.status === 'stopped') {
+        await db.cancelPendingEmailsForCampaign(orgId, campaignId);
+      }
+
+      const log = await db.logActivity({
+        organization_id: orgId,
+        actor_id: req.user!.id,
+        entity_type: 'campaign',
+        entity_id: campaignId,
+        action: 'campaign_updated',
+        summary: `Updated campaign "${updated.name}" (status: ${updated.status})`,
+        level: 'info',
+      });
+      broadcastToOrg(orgId, 'campaign:updated', updated);
+      broadcastToOrg(orgId, 'activity:logged', log);
+      res.json({ campaign: updated });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update campaign.' });
+    }
+  });
+
+  app.delete('/api/campaigns/:id', requireAuth, async (req: AuthedRequest, res) => {
+    const ok = await db.deleteCampaign(req.user!.organization_id, String(req.params.id));
+    if (!ok) {
+      res.status(404).json({ error: 'Campaign not found.' });
+      return;
+    }
+    broadcastToOrg(req.user!.organization_id, 'campaign:deleted', { campaignId: req.params.id });
+    res.json({ ok: true });
+  });
+
+  app.put('/api/campaigns/:id/sequences', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const steps = req.body.sequences as Array<{
+        step_number: number;
+        delay_days: number;
+        subject_guidance: string;
+        angle_guidance: string;
+      }>;
+      const updated = await db.upsertCampaignSequences(orgId, String(req.params.id), steps);
+      res.json({ sequences: updated });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update sequence.' });
+    }
+  });
+
+  app.post('/api/campaigns/:id/leads', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const campaignId = String(req.params.id);
+      const { leadIds } = req.body as { leadIds?: string[] };
+      if (!Array.isArray(leadIds) || leadIds.length === 0) {
+        res.status(400).json({ error: 'Select at least one lead.' });
+        return;
+      }
+      const campaign = await db.getCampaign(orgId, campaignId);
+      if (!campaign) {
+        res.status(404).json({ error: 'Campaign not found.' });
+        return;
+      }
+
+      let added = 0;
+      for (const leadId of leadIds) {
+        const lead = await db.getLead(orgId, leadId);
+        if (!lead) continue;
+        if (await db.isSuppressed(orgId, lead.email, campaignId)) continue;
+        const result = await db.addLeadToCampaign(orgId, campaignId, leadId);
+        if (result.created) {
+          added++;
+          if (campaign.status === 'active') {
+            await db.enqueueJob(orgId, 'generate_sequence', {
+              campaignId,
+              campaignLeadId: result.record.id,
+              stepNumber: 1,
+              scheduleSend: true,
+            });
+          }
+        }
+      }
+
+      if (campaign.status === 'active' && added > 0) {
+        triggerAsyncWorkerTick();
+      }
+      broadcastToOrg(orgId, 'campaign:updated', { campaignId });
+      res.json({ added });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to enroll leads.' });
+    }
+  });
+
+  app.post('/api/campaigns/:id/leads/:campaignLeadId/generate', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const campaignId = String(req.params.id);
+      const campaignLeadId = String(req.params.campaignLeadId);
+      const stepNumber = Number(req.body.stepNumber || 1);
+
+      const campaign = await db.getCampaign(orgId, campaignId);
+      const campLead = await db.getCampaignLead(orgId, campaignLeadId);
+      if (!campaign || !campLead) {
+        res.status(404).json({ error: 'Campaign or enrolled lead not found.' });
+        return;
+      }
+      const lead = await db.getLead(orgId, campLead.lead_id);
+      if (!lead) {
+        res.status(404).json({ error: 'Lead not found.' });
+        return;
+      }
+
+      const research = await db.getLeadResearch(orgId, lead.id);
+      const sequences = await db.listCampaignSequences(orgId, campaignId);
+      const step = sequences.find((s) => s.step_number === stepNumber);
+      if (!step) {
+        res.status(404).json({ error: 'Sequence step not found.' });
+        return;
+      }
+
+      const existingVars = await db.listEmailVariations(orgId, campaignLeadId);
+      const previousEmails = [];
+      for (let s = 1; s < stepNumber; s++) {
+        const win = existingVars.find((v) => v.step_number === s && v.is_selected);
+        if (win) previousEmails.push({ step_number: s, subject: win.subject, body: win.body });
+      }
+
+      const variations = await generateAndScoreVariations(orgId, {
+        lead,
+        research,
+        campaign,
+        step,
+        previousEmails,
+      });
+
+      const saved = await db.saveEmailVariations(orgId, campaignLeadId, stepNumber, variations);
+      res.json({ variations: saved });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Copy generation failed.' });
+    }
+  });
+
+  app.post('/api/variations/:variationId/select', requireAuth, async (req: AuthedRequest, res) => {
+    const { subject, body } = req.body as { subject?: string; body?: string };
+    const updated = await db.selectVariation(req.user!.organization_id, String(req.params.variationId), subject, body);
+    if (!updated) {
+      res.status(404).json({ error: 'Email variation not found.' });
+      return;
+    }
+    res.json({ variation: updated });
+  });
+
+  // ===== Mailboxes (SpaceMail SMTP/IMAP) =====
+  app.get('/api/mailboxes', requireAuth, async (req: AuthedRequest, res) => {
+    const mailboxes = await db.listMailboxes(req.user!.organization_id);
+    res.json({ mailboxes: mailboxes.map(toSafeMailbox) });
+  });
+
+  app.post('/api/mailboxes', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const b = req.body as Record<string, unknown>;
+      const email = String(b.email || '').trim().toLowerCase();
+      const smtpHost = String(b.smtp_host || 'mail.spacemail.com').trim();
+      const imapHost = String(b.imap_host || 'mail.spacemail.com').trim();
+      const smtpUser = String(b.smtp_user || email).trim();
+      const smtpPass = normalizeMailboxPassword(smtpHost, String(b.smtp_pass || ''));
+      const imapUser = String(b.imap_user || email).trim();
+      const imapPass = normalizeMailboxPassword(imapHost, String(b.imap_pass || smtpPass));
+      const dailyLimit = Math.max(1, Math.min(500, Number(b.daily_limit || 30)));
+
+      if (!email || !email.includes('@') || !smtpPass) {
+        res.status(400).json({ error: 'Valid email address and SMTP / App password are required.' });
+        return;
+      }
+
+      const mb = await db.createMailbox(orgId, {
+        email,
+        display_name: String(b.display_name || ''),
+        smtp_host: smtpHost,
+        smtp_port: Number(b.smtp_port || 465),
+        smtp_user: smtpUser,
+        smtp_pass_enc: encryptSecret(smtpPass),
+        imap_host: imapHost,
+        imap_port: Number(b.imap_port || 993),
+        imap_user: imapUser,
+        imap_pass_enc: encryptSecret(imapPass),
+        daily_limit: dailyLimit,
+        is_enabled: b.is_enabled !== false,
+        health_status: 'unverified',
+        last_checked_at: null,
+        last_error: '',
+      });
+
+      const log = await db.logActivity({
+        organization_id: orgId,
+        actor_id: req.user!.id,
+        entity_type: 'mailbox',
+        entity_id: mb.id,
+        action: 'mailbox_added',
+        summary: `Connected mailbox ${mb.email} (${mb.smtp_host}:${mb.smtp_port})`,
+        level: 'info',
+      });
+      broadcastToOrg(orgId, 'mailbox:updated', toSafeMailbox(mb));
+      broadcastToOrg(orgId, 'activity:logged', log);
+      res.status(201).json({ mailbox: toSafeMailbox(mb) });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to create mailbox.' });
+    }
+  });
+
+  app.patch('/api/mailboxes/:id', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const existing = await db.getMailbox(orgId, String(req.params.id));
+      if (!existing) {
+        res.status(404).json({ error: 'Mailbox not found.' });
+        return;
+      }
+      const b = req.body as Record<string, unknown>;
+      const patch: Record<string, unknown> = {};
+      const effectiveSmtpHost = b.smtp_host !== undefined ? String(b.smtp_host).trim() : existing.smtp_host;
+      const effectiveImapHost = b.imap_host !== undefined ? String(b.imap_host).trim() : existing.imap_host;
+      if (b.email !== undefined) patch.email = String(b.email).trim().toLowerCase();
+      if (b.display_name !== undefined) patch.display_name = String(b.display_name);
+      if (b.smtp_host !== undefined) patch.smtp_host = effectiveSmtpHost;
+      if (b.smtp_port !== undefined) patch.smtp_port = Number(b.smtp_port);
+      if (b.smtp_user !== undefined) patch.smtp_user = String(b.smtp_user);
+      if (typeof b.smtp_pass === 'string' && b.smtp_pass.trim().length > 0) {
+        patch.smtp_pass_enc = encryptSecret(normalizeMailboxPassword(effectiveSmtpHost, b.smtp_pass));
+      }
+      if (b.imap_host !== undefined) patch.imap_host = effectiveImapHost;
+      if (b.imap_port !== undefined) patch.imap_port = Number(b.imap_port);
+      if (b.imap_user !== undefined) patch.imap_user = String(b.imap_user);
+      if (typeof b.imap_pass === 'string' && b.imap_pass.trim().length > 0) {
+        patch.imap_pass_enc = encryptSecret(normalizeMailboxPassword(effectiveImapHost, b.imap_pass));
+      }
+      if (b.daily_limit !== undefined) patch.daily_limit = Math.max(1, Math.min(500, Number(b.daily_limit)));
+      if (b.is_enabled !== undefined) patch.is_enabled = Boolean(b.is_enabled);
+
+      const updated = await db.updateMailbox(orgId, String(req.params.id), patch);
+      if (!updated) {
+        res.status(404).json({ error: 'Mailbox not found.' });
+        return;
+      }
+      broadcastToOrg(orgId, 'mailbox:updated', toSafeMailbox(updated));
+      res.json({ mailbox: toSafeMailbox(updated) });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update mailbox.' });
+    }
+  });
+
+  app.delete('/api/mailboxes/:id', requireAuth, async (req: AuthedRequest, res) => {
+    const ok = await db.deleteMailbox(req.user!.organization_id, String(req.params.id));
+    if (!ok) {
+      res.status(404).json({ error: 'Mailbox not found.' });
+      return;
+    }
+    broadcastToOrg(req.user!.organization_id, 'mailbox:deleted', { mailboxId: req.params.id });
+    res.json({ ok: true });
+  });
+
+  app.post('/api/mailboxes/:id/test', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const mb = await db.getMailbox(orgId, String(req.params.id));
+      if (!mb) {
+        res.status(404).json({ error: 'Mailbox not found.' });
+        return;
+      }
+
+      const mode = String((req.body as { mode?: string }).mode || 'both');
+      const smtpPass = decryptSecret(mb.smtp_pass_enc);
+      const imapPass = decryptSecret(mb.imap_pass_enc);
+
+      const smtp = mode === 'imap' ? { ok: true, message: 'Skipped' } : await testSmtpConnection({
+        host: mb.smtp_host,
+        port: mb.smtp_port,
+        user: mb.smtp_user,
+        pass: smtpPass,
+      });
+
+      const imap = mode === 'smtp' ? { ok: true, message: 'Skipped' } : await testImapConnection({
+        host: mb.imap_host,
+        port: mb.imap_port,
+        user: mb.imap_user,
+        pass: imapPass,
+      });
+
+      const healthy = smtp.ok && imap.ok;
+      const errSummary = [!smtp.ok ? `SMTP: ${smtp.message}` : '', !imap.ok ? `IMAP: ${imap.message}` : '']
+        .filter(Boolean)
+        .join(' | ');
+
+      const updated = await db.updateMailbox(orgId, mb.id, {
+        health_status: healthy ? 'healthy' : 'error',
+        last_checked_at: new Date().toISOString(),
+        last_error: errSummary,
+      });
+
+      if (!healthy) {
+        await sendDiscordNotification(orgId, {
+          type: 'mailbox_error',
+          title: `Mailbox Health Check Failed: ${mb.email}`,
+          message: errSummary,
+        }).catch(() => {});
+      }
+
+      broadcastToOrg(orgId, 'mailbox:updated', updated ? toSafeMailbox(updated) : {});
+      res.json({ healthy, smtp, imap, mailbox: updated ? toSafeMailbox(updated) : null });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Mailbox connection test failed.' });
+    }
+  });
+
+  app.post('/api/mailboxes/:id/sync', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const mb = await db.getMailbox(orgId, String(req.params.id));
+      if (!mb) {
+        res.status(404).json({ error: 'Mailbox not found.' });
+        return;
+      }
+      const result = await pollMailboxImap(orgId, mb);
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'IMAP sync failed.' });
+    }
+  });
+
+  app.post('/api/mailboxes/:id/send-test', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const mb = await db.getMailbox(orgId, String(req.params.id));
+      if (!mb) {
+        res.status(404).json({ error: 'Mailbox not found.' });
+        return;
+      }
+      const { toEmail, subject, bodyText } = req.body as {
+        toEmail?: string;
+        subject?: string;
+        bodyText?: string;
+      };
+      const recipient = (toEmail || '').trim().toLowerCase();
+      if (!recipient || !recipient.includes('@')) {
+        res.status(400).json({ error: 'Provide a valid recipient email address for the test send.' });
+        return;
+      }
+
+      const sendRes = await sendMailViaSmtp({
+        mailbox: mb,
+        toEmail: recipient,
+        subject: (subject || '').trim() || `GLIDE AI Delivery Test from ${mb.email}`,
+        bodyText:
+          (bodyText || '').trim() ||
+          `Hello,\n\nThis is a live delivery test sent from ${mb.email} via GLIDE AI (${mb.smtp_host}:${mb.smtp_port}).\n\nIf you received this message cleanly, your sender mailbox is ready for outreach.`,
+      });
+
+      const todayPrefix = new Date().toISOString().slice(0, 10);
+      const updated = await db.updateMailbox(orgId, mb.id, {
+        health_status: 'healthy',
+        last_checked_at: new Date().toISOString(),
+        last_error: '',
+        sent_today: (mb.last_reset_date === todayPrefix ? mb.sent_today : 0) + 1,
+        total_sent: mb.total_sent + 1,
+        last_reset_date: todayPrefix,
+      });
+      const log = await db.logActivity({
+        organization_id: orgId,
+        actor_id: req.user!.id,
+        entity_type: 'mailbox',
+        entity_id: mb.id,
+        action: 'mailbox_test_email_sent',
+        summary: `Sent test email from ${mb.email} to ${recipient}`,
+        level: 'info',
+      });
+      broadcastToOrg(orgId, 'mailbox:updated', updated ? toSafeMailbox(updated) : toSafeMailbox(mb));
+      broadcastToOrg(orgId, 'activity:logged', log);
+      res.json({ ok: true, messageId: sendRes.messageId, message: `Test email sent to ${recipient}.` });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Test email failed.' });
+    }
+  });
+
+  // ===== Unified Inbox =====
+  app.get('/api/inbox/conversations', requireAuth, async (req: AuthedRequest, res) => {
+    const orgId = req.user!.organization_id;
+    const [conversations, campaigns, leads] = await Promise.all([
+      db.listConversations(orgId),
+      db.listCampaigns(orgId),
+      db.listLeads(orgId),
+    ]);
+    const campMap = new Map(campaigns.map((c) => [c.id, c.name]));
+    const leadMap = new Map(leads.map((l) => [l.id, l]));
+    res.json({
+      conversations: conversations.map((c) => ({
+        ...c,
+        campaign_name: c.campaign_id ? campMap.get(c.campaign_id) || 'Campaign' : 'Direct',
+        lead: c.lead_id ? leadMap.get(c.lead_id) || null : null,
+      })),
+    });
+  });
+
+  app.get('/api/inbox/conversations/:id', requireAuth, async (req: AuthedRequest, res) => {
+    const orgId = req.user!.organization_id;
+    const conv = await db.getConversation(orgId, String(req.params.id));
+    if (!conv) {
+      res.status(404).json({ error: 'Conversation not found.' });
+      return;
+    }
+    const messages = await db.listMessages(orgId, conv.id);
+    const lead = conv.lead_id ? await db.getLead(orgId, conv.lead_id) : null;
+    const research = lead ? await db.getLeadResearch(orgId, lead.id) : null;
+    res.json({ conversation: conv, messages, lead, research });
+  });
+
+  app.patch('/api/inbox/conversations/:id', requireAuth, async (req: AuthedRequest, res) => {
+    const updated = await db.updateConversation(req.user!.organization_id, String(req.params.id), req.body);
+    if (!updated) {
+      res.status(404).json({ error: 'Conversation not found.' });
+      return;
+    }
+    broadcastToOrg(req.user!.organization_id, 'inbox:updated', updated);
+    res.json({ conversation: updated });
+  });
+
+  app.post('/api/inbox/conversations/:id/reply', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const conv = await db.getConversation(orgId, String(req.params.id));
+      if (!conv) {
+        res.status(404).json({ error: 'Conversation not found.' });
+        return;
+      }
+      const { bodyText, subject, mailboxId } = req.body as {
+        bodyText?: string;
+        subject?: string;
+        mailboxId?: string;
+      };
+      if (!bodyText?.trim()) {
+        res.status(400).json({ error: 'Reply body cannot be empty.' });
+        return;
+      }
+
+      const mailboxes = await db.listMailboxes(orgId);
+      const mailbox = mailboxes.find((m) => m.id === (mailboxId || conv.mailbox_id)) || mailboxes.find((m) => m.is_enabled);
+      if (!mailbox) {
+        res.status(400).json({ error: 'No enabled SpaceMail mailbox available to send reply.' });
+        return;
+      }
+
+      const existingMsgs = await db.listMessages(orgId, conv.id);
+      const lastInbound = [...existingMsgs].reverse().find((m) => m.direction === 'inbound') || existingMsgs[existingMsgs.length - 1];
+      const replySubject = subject?.trim() || (conv.subject.startsWith('Re:') ? conv.subject : `Re: ${conv.subject}`);
+
+      const sendRes = await sendMailViaSmtp({
+        mailbox,
+        toEmail: conv.prospect_email,
+        subject: replySubject,
+        bodyText: bodyText.trim(),
+        inReplyTo: lastInbound?.message_id,
+      });
+
+      const now = new Date().toISOString();
+      const added = await db.addMessage({
+        organization_id: orgId,
+        conversation_id: conv.id,
+        direction: 'outbound',
+        from_email: mailbox.email,
+        to_email: conv.prospect_email,
+        subject: replySubject,
+        body_text: bodyText.trim(),
+        body_html: '',
+        message_id: sendRes.messageId,
+        in_reply_to: lastInbound?.message_id || '',
+        received_at: now,
+      });
+      await db.updateConversation(orgId, conv.id, { last_message_at: now, is_read: true });
+      broadcastToOrg(orgId, 'inbox:message', { conversationId: conv.id, message: added.message });
+      res.json({ message: added.message });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to send manual reply.' });
+    }
+  });
+
+  app.post('/api/inbox/sync', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const mailboxes = await db.listMailboxes(orgId);
+      let ingested = 0;
+      const errors: string[] = [];
+      for (const mb of mailboxes) {
+        if (!mb.is_enabled) continue;
+        try {
+          const r = await pollMailboxImap(orgId, mb);
+          ingested += r.ingested;
+        } catch (err) {
+          errors.push(`${mb.email}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      }
+      res.json({ ok: errors.length === 0, ingested, errors });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Inbox sync failed.' });
+    }
+  });
+
+  // ===== Knowledge Base & Semantic Embeddings =====
+  app.get('/api/knowledge', requireAuth, async (req: AuthedRequest, res) => {
+    const orgId = req.user!.organization_id;
+    let entries = await db.listKnowledge(orgId);
+    if ((await hasAvailableGeminiKey(orgId)) && entries.some((e) => e.status === 'pending')) {
+      for (const e of entries) {
+        if (e.status === 'pending') {
+          try {
+            await indexKnowledgeEntry(orgId, e.id);
+          } catch {
+            // Keep pending if embedding API temporarily unavailable
+          }
+        }
+      }
+      entries = await db.listKnowledge(orgId);
+    }
+    res.json({ entries });
+  });
+
+  app.post('/api/knowledge', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const { title, category, content } = req.body as { title?: string; category?: string; content?: string };
+      if (!title?.trim() || !content?.trim()) {
+        res.status(400).json({ error: 'Title and content are required.' });
+        return;
+      }
+      const entry = await db.createKnowledgeEntry({
+        organization_id: orgId,
+        title: title.trim(),
+        category: category?.trim() || 'services',
+        content: content.trim(),
+        status: 'pending',
+        chunk_count: 0,
+      });
+      try {
+        await indexKnowledgeEntry(orgId, entry.id);
+      } catch {
+        // Entry saved even if Gemini embedding fails
+      }
+      const all = await db.listKnowledge(orgId);
+      res.status(201).json({ entry: all.find((e) => e.id === entry.id) || entry });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to create knowledge entry.' });
+    }
+  });
+
+  app.patch('/api/knowledge/:id', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const updated = await db.updateKnowledgeEntry(orgId, String(req.params.id), req.body);
+      if (!updated) {
+        res.status(404).json({ error: 'Knowledge entry not found.' });
+        return;
+      }
+      try {
+        await indexKnowledgeEntry(orgId, updated.id);
+      } catch {
+        // ignore embedding error
+      }
+      const all = await db.listKnowledge(orgId);
+      res.json({ entry: all.find((e) => e.id === updated.id) || updated });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update knowledge entry.' });
+    }
+  });
+
+  app.delete('/api/knowledge/:id', requireAuth, async (req: AuthedRequest, res) => {
+    const ok = await db.deleteKnowledgeEntry(req.user!.organization_id, String(req.params.id));
+    res.json({ ok });
+  });
+
+  app.post('/api/knowledge/:id/reindex', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const chunks = await indexKnowledgeEntry(req.user!.organization_id, String(req.params.id));
+      res.json({ ok: true, chunks });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Reindexing failed.' });
+    }
+  });
+
+  app.post('/api/knowledge/search', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const { query } = req.body as { query?: string };
+      if (!query?.trim()) {
+        res.status(400).json({ error: 'Search query is required.' });
+        return;
+      }
+      const results = await retrieveRelevantKnowledge(req.user!.organization_id, query.trim(), 5);
+      res.json({ results });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Semantic search failed.' });
+    }
+  });
+
+  // ===== AI Agent Studio =====
+  app.get('/api/agents', requireAuth, async (req: AuthedRequest, res) => {
+    const agents = await db.listAgentsWithConfigs(req.user!.organization_id);
+    res.json({ agents });
+  });
+
+  app.put('/api/agents/:id', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const body = req.body as Record<string, unknown>;
+      if (typeof body.model === 'string' && !ALLOWED_MODELS.has(body.model)) {
+        res.status(400).json({ error: `Model '${body.model}' is not an allowed active Gemini model.` });
+        return;
+      }
+      if (
+        typeof body.fallback_model === 'string' &&
+        body.fallback_model !== '' &&
+        body.fallback_model !== 'none' &&
+        !ALLOWED_MODELS.has(body.fallback_model)
+      ) {
+        res.status(400).json({ error: `Fallback model '${body.fallback_model}' is not an allowed active Gemini model.` });
+        return;
+      }
+      await db.updateAgentConfig(orgId, String(req.params.id), {
+        is_enabled: body.is_enabled !== undefined ? Boolean(body.is_enabled) : undefined,
+        model: typeof body.model === 'string' ? body.model : undefined,
+        fallback_model:
+          typeof body.fallback_model === 'string'
+            ? body.fallback_model === 'none'
+              ? ''
+              : body.fallback_model
+            : undefined,
+        key_pool_mode:
+          body.key_pool_mode === 'specific_keys' || body.key_pool_mode === 'all_eligible'
+            ? body.key_pool_mode
+            : undefined,
+        assigned_key_ids: Array.isArray(body.assigned_key_ids) ? body.assigned_key_ids.map(String) : undefined,
+        max_retries: body.max_retries !== undefined ? Number(body.max_retries) : undefined,
+        retry_backoff_ms: body.retry_backoff_ms !== undefined ? Number(body.retry_backoff_ms) : undefined,
+        system_instructions: typeof body.system_instructions === 'string' ? body.system_instructions : undefined,
+        temperature: body.temperature !== undefined ? Number(body.temperature) : undefined,
+        thinking_level:
+          body.thinking_level === 'LOW' || body.thinking_level === 'MEDIUM' || body.thinking_level === 'HIGH'
+            ? body.thinking_level
+            : undefined,
+        change_note: typeof body.change_note === 'string' ? body.change_note : undefined,
+        updated_by: req.user!.email,
+      });
+      const agents = await db.listAgentsWithConfigs(orgId);
+      const log = await db.logActivity({
+        organization_id: orgId,
+        actor_id: req.user!.id,
+        entity_type: 'ai_agent',
+        entity_id: String(req.params.id),
+        action: 'prompt_updated',
+        summary: `Updated AI agent configuration (${String(body.change_note || 'Prompt Studio')})`,
+        level: 'info',
+      });
+      broadcastToOrg(orgId, 'activity:logged', log);
+      res.json({ agents });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update agent.' });
+    }
+  });
+
+  app.post('/api/agents/:id/test', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const {
+        model,
+        fallback_model,
+        key_pool_mode,
+        assigned_key_ids,
+        max_retries,
+        retry_backoff_ms,
+        system_instructions,
+        thinking_level,
+        testInput,
+      } = req.body as {
+        model: string;
+        fallback_model?: string;
+        key_pool_mode?: 'all_eligible' | 'specific_keys';
+        assigned_key_ids?: string[];
+        max_retries?: number;
+        retry_backoff_ms?: number;
+        system_instructions: string;
+        thinking_level: string;
+        testInput: string;
+      };
+      if (!testInput?.trim()) {
+        res.status(400).json({ error: 'Test input prompt is required.' });
+        return;
+      }
+      const output = await testAgentPrompt({
+        organizationId: req.user!.organization_id,
+        agentId: String(req.params.id),
+        model,
+        fallbackModel: fallback_model,
+        keyPoolMode: key_pool_mode,
+        assignedKeyIds: assigned_key_ids,
+        maxRetries: max_retries,
+        retryBackoffMs: retry_backoff_ms,
+        systemInstructions: system_instructions,
+        thinkingLevel: thinking_level,
+        testInput: testInput.trim(),
+      });
+      res.json({ output });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Agent test execution failed.' });
+    }
+  });
+
+  app.post('/api/agents/:id/verify-model', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const { model, fallback_model } = req.body as { model?: string; fallback_model?: string };
+      const agents = await db.listAgentsWithConfigs(req.user!.organization_id);
+      const target = agents.find((a) => a.id === String(req.params.id));
+      if (!target) {
+        res.status(404).json({ error: 'Agent not found.' });
+        return;
+      }
+      const result = await verifyAgentModels(
+        req.user!.organization_id,
+        target.id,
+        model || target.config.model,
+        fallback_model !== undefined ? fallback_model : target.config.fallback_model
+      );
+      const updatedAgents = await db.listAgentsWithConfigs(req.user!.organization_id);
+      res.json({ ...result, agents: updatedAgents });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Model verification failed.' });
+    }
+  });
+
+  // ===== Suppression & Compliance =====
+  app.get('/api/suppression', requireAuth, async (req: AuthedRequest, res) => {
+    const records = await db.listSuppressionRecords(req.user!.organization_id);
+    res.json({ records });
+  });
+
+  app.post('/api/suppression', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const { email, scope, campaign_id, reason, notes } = req.body as {
+        email?: string;
+        scope?: 'global' | 'campaign';
+        campaign_id?: string | null;
+        reason?: 'unsubscribe' | 'bounce' | 'do_not_contact' | 'manual';
+        notes?: string;
+      };
+      if (!email || !email.includes('@')) {
+        res.status(400).json({ error: 'Valid email address is required.' });
+        return;
+      }
+      const rec = await db.addSuppressionRecord(orgId, {
+        email: email.trim().toLowerCase(),
+        scope: scope || 'global',
+        campaign_id: scope === 'campaign' ? campaign_id || null : null,
+        reason: reason || 'do_not_contact',
+        source: req.user!.email,
+        notes: notes || '',
+      });
+
+      const lead = await db.findLeadByEmail(orgId, email);
+      if (lead) {
+        await db.updateLead(orgId, lead.id, { outreach_status: 'suppressed' });
+        await db.markLeadCampaignsStatusByLead(orgId, lead.id, 'suppressed');
+        await db.cancelPendingEmailsForLead(orgId, lead.id, scope === 'campaign' ? campaign_id || undefined : undefined);
+      }
+
+      res.status(201).json({ record: rec });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to add suppression record.' });
+    }
+  });
+
+  app.delete('/api/suppression/:id', requireAuth, async (req: AuthedRequest, res) => {
+    const ok = await db.deleteSuppressionRecord(req.user!.organization_id, String(req.params.id));
+    res.json({ ok });
+  });
+
+  // ===== Multi-Gemini API Key Management & Usage Telemetry =====
+  app.get('/api/gemini-keys', requireAuth, async (req: AuthedRequest, res) => {
+    const orgId = req.user!.organization_id;
+    const [keys, rateLimits] = await Promise.all([db.listGeminiKeys(orgId), db.listRateLimits(orgId)]);
+    const envRaw = process.env.GEMINI_API_KEY?.trim() || '';
+    res.json({
+      keys: keys.map((k) => toSafeGeminiKey(k, rateLimits)),
+      envKeyConfigured: Boolean(envRaw),
+      envKeyId: ENV_GEMINI_KEY_ID,
+      envKeyHint: envRaw ? `••••${envRaw.slice(-4)}` : null,
+      projectMetadataNote:
+        'Standard Gemini Developer API keys do not disclose Google Cloud Project IDs or remaining RPM/RPD quota headers via SDK responses. Assign the same Google Cloud Project ID to keys created in the same project so GLIDE AI shares their cooldown pool accurately.',
+    });
+  });
+
+  app.post('/api/gemini-keys', requireAuth, requireAdminOrOwner, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const { name, apiKey, google_cloud_project, is_enabled, autoTest } = req.body as {
+        name?: string;
+        apiKey?: string;
+        google_cloud_project?: string;
+        is_enabled?: boolean;
+        autoTest?: boolean;
+      };
+      const cleanName = (name || '').trim();
+      const cleanKey = (apiKey || '').trim();
+      if (!cleanName || cleanKey.length < 16) {
+        res.status(400).json({ error: 'Provide a custom key name and a valid Gemini API key.' });
+        return;
+      }
+
+      const created = await db.createGeminiKey(orgId, {
+        name: cleanName,
+        key_enc: encryptSecret(cleanKey),
+        key_fingerprint: hashToken(cleanKey),
+        key_hint: `••••${cleanKey.slice(-4)}`,
+        google_cloud_project: (google_cloud_project || '').trim(),
+        is_enabled: is_enabled !== false,
+      });
+
+      const log = await db.logActivity({
+        organization_id: orgId,
+        actor_id: req.user!.id,
+        entity_type: 'gemini_key',
+        entity_id: created.id,
+        action: 'gemini_key_added',
+        summary: `Added Gemini API key "${created.name}" (${created.key_hint})`,
+        level: 'info',
+      });
+      broadcastToOrg(orgId, 'activity:logged', log);
+
+      if (autoTest !== false && created.is_enabled) {
+        const testResult = await testGeminiApiKey(orgId, created.id);
+        res.status(201).json({ key: testResult.key, testResult });
+        return;
+      }
+
+      const rateLimits = await db.listRateLimits(orgId);
+      res.status(201).json({ key: toSafeGeminiKey(created, rateLimits) });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Failed to add Gemini API key.';
+      const status = /already registered/i.test(msg) ? 409 : 400;
+      res.status(status).json({ error: msg });
+    }
+  });
+
+  app.patch('/api/gemini-keys/:id', requireAuth, requireAdminOrOwner, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const id = String(req.params.id);
+      const existing = await db.getGeminiKey(orgId, id);
+      if (!existing) {
+        res.status(404).json({ error: 'Gemini API key not found.' });
+        return;
+      }
+      const b = req.body as {
+        name?: string;
+        apiKey?: string;
+        google_cloud_project?: string;
+        is_enabled?: boolean;
+      };
+      const patch: Parameters<typeof db.updateGeminiKey>[2] = {};
+      if (typeof b.name === 'string' && b.name.trim()) patch.name = b.name.trim();
+      if (typeof b.google_cloud_project === 'string') patch.google_cloud_project = b.google_cloud_project.trim();
+      if (typeof b.is_enabled === 'boolean') {
+        patch.is_enabled = b.is_enabled;
+        patch.status = b.is_enabled ? (existing.last_tested_at ? 'active' : 'untested') : 'disabled';
+      }
+      if (typeof b.apiKey === 'string' && b.apiKey.trim().length >= 16) {
+        const rawKey = b.apiKey.trim();
+        patch.key_enc = encryptSecret(rawKey);
+        patch.key_fingerprint = hashToken(rawKey);
+        patch.key_hint = `••••${rawKey.slice(-4)}`;
+        patch.status = patch.is_enabled === false ? 'disabled' : 'untested';
+        patch.supported_models = [];
+        patch.last_error = '';
+      }
+
+      const updated = await db.updateGeminiKey(orgId, id, patch);
+      const rateLimits = await db.listRateLimits(orgId);
+      res.json({ key: updated ? toSafeGeminiKey(updated, rateLimits) : null });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to update Gemini API key.' });
+    }
+  });
+
+  app.delete('/api/gemini-keys/:id', requireAuth, requireAdminOrOwner, async (req: AuthedRequest, res) => {
+    const orgId = req.user!.organization_id;
+    const id = String(req.params.id);
+    const existing = await db.getGeminiKey(orgId, id);
+    const ok = await db.deleteGeminiKey(orgId, id);
+    if (!ok) {
+      res.status(404).json({ error: 'Gemini API key not found.' });
+      return;
+    }
+    const log = await db.logActivity({
+      organization_id: orgId,
+      actor_id: req.user!.id,
+      entity_type: 'gemini_key',
+      entity_id: id,
+      action: 'gemini_key_removed',
+      summary: `Removed Gemini API key "${existing?.name || id}"`,
+      level: 'info',
+    });
+    broadcastToOrg(orgId, 'activity:logged', log);
+    res.json({ ok: true });
+  });
+
+  app.post('/api/gemini-keys/:id/test', requireAuth, requireAdminOrOwner, async (req: AuthedRequest, res) => {
+    try {
+      const result = await testGeminiApiKey(req.user!.organization_id, String(req.params.id));
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({ ok: false, message: err instanceof Error ? err.message : 'Key test failed.' });
+    }
+  });
+
+  app.get('/api/gemini-usage', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const since7d = new Date(Date.now() - 7 * 86_400_000).toISOString();
+      const todayPrefix = new Date().toISOString().slice(0, 10);
+
+      const [logs, keys, rateLimits] = await Promise.all([
+        db.listGeminiUsageLogs(orgId, since7d, 3000),
+        db.listGeminiKeys(orgId),
+        db.listRateLimits(orgId),
+      ]);
+
+      const todayLogs = logs.filter((l) => l.created_at.startsWith(todayPrefix));
+      const nowMs = Date.now();
+
+      const agentMap = new Map<
+        string,
+        { agent_slug: string; requests_today: number; total_7d: number; success_today: number; failed_today: number; rate_limits_today: number }
+      >();
+      const modelMap = new Map<
+        string,
+        { model: string; requests_today: number; total_7d: number; success_today: number; failed_today: number; rate_limits_today: number }
+      >();
+      const projectMap = new Map<
+        string,
+        { project: string; requests_today: number; total_7d: number; success_today: number; failed_today: number; rate_limits_today: number }
+      >();
+
+      for (const l of logs) {
+        const isToday = l.created_at.startsWith(todayPrefix);
+        const isSucc = l.status === 'success';
+        const isRl = l.status === 'rate_limited';
+        const isFail = !isSucc;
+
+        const aEntry = agentMap.get(l.agent_slug) || {
+          agent_slug: l.agent_slug,
+          requests_today: 0,
+          total_7d: 0,
+          success_today: 0,
+          failed_today: 0,
+          rate_limits_today: 0,
+        };
+        aEntry.total_7d++;
+        if (isToday) {
+          aEntry.requests_today++;
+          if (isSucc) aEntry.success_today++;
+          if (isFail) aEntry.failed_today++;
+          if (isRl) aEntry.rate_limits_today++;
+        }
+        agentMap.set(l.agent_slug, aEntry);
+
+        const mEntry = modelMap.get(l.model) || {
+          model: l.model,
+          requests_today: 0,
+          total_7d: 0,
+          success_today: 0,
+          failed_today: 0,
+          rate_limits_today: 0,
+        };
+        mEntry.total_7d++;
+        if (isToday) {
+          mEntry.requests_today++;
+          if (isSucc) mEntry.success_today++;
+          if (isFail) mEntry.failed_today++;
+          if (isRl) mEntry.rate_limits_today++;
+        }
+        modelMap.set(l.model, mEntry);
+
+        const projLabel = l.google_cloud_project.trim() || (l.key_id === ENV_GEMINI_KEY_ID ? 'env-default' : 'Unassigned Project');
+        const pEntry = projectMap.get(projLabel) || {
+          project: projLabel,
+          requests_today: 0,
+          total_7d: 0,
+          success_today: 0,
+          failed_today: 0,
+          rate_limits_today: 0,
+        };
+        pEntry.total_7d++;
+        if (isToday) {
+          pEntry.requests_today++;
+          if (isSucc) pEntry.success_today++;
+          if (isFail) pEntry.failed_today++;
+          if (isRl) pEntry.rate_limits_today++;
+        }
+        projectMap.set(projLabel, pEntry);
+      }
+
+      const safeKeys = keys.map((k) => toSafeGeminiKey(k, rateLimits));
+      const byKey = safeKeys.map((k) => {
+        const keyToday = todayLogs.filter((l) => l.key_id === k.id);
+        return {
+          id: k.id,
+          name: k.name,
+          key_hint: k.key_hint,
+          google_cloud_project: k.google_cloud_project || 'Unassigned',
+          status: k.status,
+          is_enabled: k.is_enabled,
+          requests_today: keyToday.length,
+          total_requests: k.request_count,
+          success_count: k.success_count,
+          error_count: k.error_count,
+          rate_limit_count: k.rate_limit_count,
+          active_cooldowns: k.active_cooldowns,
+        };
+      });
+
+      const envLogs7d = logs.filter((l) => l.key_id === ENV_GEMINI_KEY_ID);
+      const envLogsToday = todayLogs.filter((l) => l.key_id === ENV_GEMINI_KEY_ID);
+      if (process.env.GEMINI_API_KEY?.trim() || envLogs7d.length > 0) {
+        const envRaw = process.env.GEMINI_API_KEY?.trim() || '';
+        byKey.push({
+          id: ENV_GEMINI_KEY_ID,
+          name: 'Server Environment (GEMINI_API_KEY)',
+          key_hint: envRaw ? `••••${envRaw.slice(-4)}` : 'Not set',
+          google_cloud_project: 'env-default',
+          status: envRaw ? 'active' : 'disabled',
+          is_enabled: Boolean(envRaw),
+          requests_today: envLogsToday.length,
+          total_requests: envLogs7d.length,
+          success_count: envLogs7d.filter((l) => l.status === 'success').length,
+          error_count: envLogs7d.filter((l) => l.status !== 'success').length,
+          rate_limit_count: envLogs7d.filter((l) => l.status === 'rate_limited').length,
+          active_cooldowns: rateLimits
+            .filter((r) => r.project_scope === 'env:default' && r.cooldown_until && new Date(r.cooldown_until).getTime() > nowMs)
+            .map((r) => ({
+              model: r.model,
+              cooldown_until: r.cooldown_until!,
+              last_status_code: r.last_status_code,
+              last_error: r.last_error,
+            })),
+        });
+      }
+
+      const activeCooldowns = rateLimits
+        .filter((r) => r.cooldown_until && new Date(r.cooldown_until).getTime() > nowMs)
+        .map((r) => ({
+          project_scope: r.project_scope,
+          model: r.model,
+          cooldown_until: r.cooldown_until!,
+          consecutive_errors: r.consecutive_errors,
+          last_status_code: r.last_status_code,
+          last_error: r.last_error,
+        }));
+
+      const latencySum = todayLogs.reduce((acc, l) => acc + (l.latency_ms || 0), 0);
+
+      res.json({
+        summary: {
+          requestsToday: todayLogs.length,
+          successToday: todayLogs.filter((l) => l.status === 'success').length,
+          failedToday: todayLogs.filter((l) => l.status !== 'success').length,
+          rateLimits429Today: todayLogs.filter((l) => l.status === 'rate_limited').length,
+          unavailable503Today: todayLogs.filter((l) => l.status === 'unavailable').length,
+          avgLatencyMsToday: todayLogs.length > 0 ? Math.round(latencySum / todayLogs.length) : 0,
+          total7d: logs.length,
+          activeCooldownCount: activeCooldowns.length,
+        },
+        byAgent: Array.from(agentMap.values()).sort((a, b) => b.requests_today - a.requests_today || b.total_7d - a.total_7d),
+        byModel: Array.from(modelMap.values()).sort((a, b) => b.requests_today - a.requests_today || b.total_7d - a.total_7d),
+        byProject: Array.from(projectMap.values()).sort((a, b) => b.requests_today - a.requests_today || b.total_7d - a.total_7d),
+        byKey,
+        activeCooldowns,
+        recentLogs: logs.slice(0, 25),
+        quotaInfo: {
+          telemetrySource: 'local_app_telemetry',
+          googleQuotaExposed: false,
+          remainingQuotaAvailable: false,
+          explanation:
+            'Counts above reflect local requests tracked by GLIDE AI. Google Gemini Developer API responses do not include remaining RPM/RPD quota headers—check https://aistudio.google.com/rate-limit for account-level quota ceilings.',
+        },
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load Gemini API usage telemetry.' });
+    }
+  });
+
+  // ===== Settings, Integrations & Team =====
+  app.get('/api/settings', requireAuth, async (req: AuthedRequest, res) => {
+    const orgId = req.user!.organization_id;
+    const [settings, teamUsers, geminiReady] = await Promise.all([
+      db.getSettings(orgId),
+      db.listUsers(orgId),
+      hasAvailableGeminiKey(orgId),
+    ]);
+    const crawl4ai = await getCrawl4AIConfig(orgId);
+    const discordWebhook = await getDiscordWebhookUrl(orgId);
+    const dbStatus = getDatabaseStatus();
+
+    res.json({
+      settings: {
+        default_timezone: settings.default_timezone,
+        default_daily_limit: settings.default_daily_limit,
+        sending_window_start: settings.sending_window_start,
+        sending_window_end: settings.sending_window_end,
+        crawl4aiConfigured: Boolean(crawl4ai.baseUrl),
+        crawl4aiBaseUrl: crawl4ai.baseUrl,
+        crawl4aiTokenConfigured: Boolean(crawl4ai.apiToken),
+        discordConfigured: Boolean(discordWebhook),
+        geminiConfigured: geminiReady,
+        encryptionConfigured: isEncryptionKeyConfigured(),
+        database: dbStatus,
+      },
+      teamUsers,
+    });
+  });
+
+  app.put('/api/settings', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const b = req.body as Record<string, unknown>;
+      const patch: Record<string, unknown> = {};
+      if (typeof b.crawl4ai_base_url === 'string') {
+        const trimmedUrl = b.crawl4ai_base_url.trim();
+        patch.crawl4ai_base_url = trimmedUrl ? normalizeCrawl4AIBaseUrl(trimmedUrl) : '';
+      }
+      if (typeof b.crawl4ai_api_token === 'string' && b.crawl4ai_api_token.trim()) {
+        patch.crawl4ai_token_enc = encryptSecret(b.crawl4ai_api_token.trim());
+      }
+      if (typeof b.discord_webhook_url === 'string' && b.discord_webhook_url.trim()) {
+        patch.discord_webhook_enc = encryptSecret(b.discord_webhook_url.trim());
+      }
+      if (b.default_timezone !== undefined) patch.default_timezone = String(b.default_timezone);
+      if (b.default_daily_limit !== undefined) patch.default_daily_limit = Number(b.default_daily_limit);
+      if (b.sending_window_start !== undefined) patch.sending_window_start = String(b.sending_window_start);
+      if (b.sending_window_end !== undefined) patch.sending_window_end = String(b.sending_window_end);
+
+      await db.upsertSettings(orgId, patch);
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to save settings.' });
+    }
+  });
+
+  app.post('/api/settings/test-discord', requireAuth, async (req: AuthedRequest, res) => {
+    const orgId = req.user!.organization_id;
+    const { webhookUrl } = req.body as { webhookUrl?: string };
+    if (webhookUrl?.trim()) {
+      await db.upsertSettings(orgId, { discord_webhook_enc: encryptSecret(webhookUrl.trim()) });
+    }
+    const result = await sendDiscordNotification(orgId, {
+      type: 'test',
+      title: 'GLIDE AI Webhook Verified',
+      message: `Connected by ${req.user!.full_name} (${req.user!.email}). Interested replies and system alerts will appear here in real time.`,
+    });
+    res.json(result);
+  });
+
+  app.post('/api/settings/test-crawl4ai', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const { baseUrl, apiToken } = req.body as { baseUrl?: string; apiToken?: string };
+      const patch: Record<string, unknown> = {};
+      if (typeof baseUrl === 'string' && baseUrl.trim()) {
+        patch.crawl4ai_base_url = normalizeCrawl4AIBaseUrl(baseUrl.trim());
+      }
+      if (typeof apiToken === 'string' && apiToken.trim()) {
+        patch.crawl4ai_token_enc = encryptSecret(apiToken.trim());
+      }
+      if (Object.keys(patch).length > 0) {
+        await db.upsertSettings(orgId, patch);
+      }
+      const effective = await getCrawl4AIConfig(orgId);
+      const urlToTest = baseUrl?.trim() ? normalizeCrawl4AIBaseUrl(baseUrl.trim()) : effective.baseUrl;
+      const tokenToTest = apiToken?.trim() || effective.apiToken;
+      const result = await testCrawl4AIConnection(urlToTest, tokenToTest);
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ ok: false, message: err instanceof Error ? err.message : 'Crawl4AI test failed.' });
+    }
+  });
+
+  app.post('/api/settings/supabase', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const { supabaseUrl, supabaseSecretKey } = req.body as {
+        supabaseUrl?: string;
+        supabaseSecretKey?: string;
+      };
+      if (supabaseUrl?.trim()) {
+        saveRuntimeSupabaseConfig(
+          supabaseUrl.trim(),
+          supabaseSecretKey?.trim() ? encryptSecret(supabaseSecretKey.trim()) : ''
+        );
+      }
+      const status = await initSupabaseIfAvailable(decryptSecret);
+      res.json(status);
+    } catch (err) {
+      res.status(500).json({ connected: false, message: err instanceof Error ? err.message : 'Supabase check failed.' });
+    }
+  });
+
+  app.get('/api/settings/supabase-schema', requireAuth, async (_req, res) => {
+    const schemaPath = path.resolve(process.cwd(), 'supabase', 'schema.sql');
+    const sql = fs.existsSync(schemaPath) ? fs.readFileSync(schemaPath, 'utf8') : '';
+    res.json({ sql });
+  });
+
+  app.post('/api/team/users', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      if (req.user!.role === 'member') {
+        res.status(403).json({ error: 'Only owners or admins can invite team members.' });
+        return;
+      }
+      const { fullName, email, password, role } = req.body as {
+        fullName?: string;
+        email?: string;
+        password?: string;
+        role?: 'admin' | 'member';
+      };
+      if (!fullName?.trim() || !email?.includes('@') || !password || password.length < 8) {
+        res.status(400).json({ error: 'Provide full name, valid email, and password (min 8 chars).' });
+        return;
+      }
+      const created = await db.createTeamUser({
+        organization_id: req.user!.organization_id,
+        full_name: fullName.trim(),
+        email: email.trim().toLowerCase(),
+        role: role === 'admin' ? 'admin' : 'member',
+        password_hash: hashPassword(password),
+      });
+      res.status(201).json({
+        user: {
+          id: created.id,
+          organization_id: created.organization_id,
+          email: created.email,
+          full_name: created.full_name,
+          role: created.role,
+          is_active: created.is_active,
+          last_login_at: created.last_login_at,
+          created_at: created.created_at,
+        },
+      });
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to create user.' });
+    }
+  });
+
+  app.post('/api/worker/tick', requireAuth, async (_req, res) => {
+    const result = await runWorkerTick(false);
+    res.json({ ok: true, ...result });
+  });
+
+  // ===== Frontend Serving (Vite dev middleware or production dist) =====
+  if (process.env.NODE_ENV !== 'production') {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true, hmr: false },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distDir = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distDir));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distDir, 'index.html'));
+    });
+  }
+
+  const PORT = Number(process.env.PORT || 3000);
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`GLIDE AI server listening on http://0.0.0.0:${PORT}`);
+    startAutonomousWorker().catch((err) => {
+      console.error('Background worker startup error:', err);
+    });
+  });
+}
+
+startServer().catch((err) => {
+  console.error('Fatal server startup error:', err);
+  process.exit(1);
+});

@@ -1,0 +1,6 @@
+{
+  "name": "GLIDE AI",
+  "description": "Autonomous AI-powered cold email outreach platform for prospect research, personalized copywriting, multi-mailbox SpaceMail SMTP/IMAP, and real-time analytics.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
