@@ -430,6 +430,29 @@ export function LeadsPage({ refreshSignal }: LeadsPageProps) {
             </button>
             <button
               onClick={async () => {
+                setBanner({ type: 'ok', text: `Triggering Crawl4AI research for ${selectedIds.length} selected lead(s)...` });
+                try {
+                  let successCount = 0;
+                  for (const id of selectedIds) {
+                    const l = leads.find((item) => item.id === id);
+                    if (l && l.website) {
+                      await apiFetch(`/api/leads/${id}/research`, { method: 'POST' });
+                      successCount++;
+                    }
+                  }
+                  setBanner({ type: 'ok', text: `Successfully completed research for ${successCount} lead(s).` });
+                  await loadData();
+                } catch (err) {
+                  setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Bulk research failed.' });
+                }
+              }}
+              className="px-3 py-1.5 text-xs font-medium bg-emerald-950/80 hover:bg-emerald-900 border border-emerald-500/40 text-emerald-200 rounded-lg flex items-center gap-1.5 whitespace-nowrap"
+            >
+              <Globe className="w-3 h-3 text-emerald-300" />
+              <span>Research Selected</span>
+            </button>
+            <button
+              onClick={async () => {
                 if (!window.confirm(`Are you sure you want to delete ${selectedIds.length} selected lead(s)?`)) return;
                 try {
                   for (const id of selectedIds) {

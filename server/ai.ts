@@ -622,10 +622,10 @@ async function invokeOpenAICompatibleModel(
     headers['X-Title'] = 'GLIDE AI';
   }
 
-  const sendOnce = async (useResponseFormat: boolean, currentPrompt = params.prompt) => {
+  const sendOnce = async (useResponseFormat: boolean, currentPrompt = params.prompt, maxTokens = 2048) => {
     const body: Record<string, unknown> = {
       model: params.model,
-      max_completion_tokens: 1024,
+      max_completion_tokens: maxTokens,
       messages: [
         { role: 'system', content: systemText },
         { role: 'user', content: currentPrompt },
@@ -642,14 +642,16 @@ async function invokeOpenAICompatibleModel(
       method: 'POST',
       headers,
       body: JSON.stringify(body),
-      signal: AbortSignal.timeout(45000),
+      signal: AbortSignal.timeout(50000),
     });
 
     if (!res.ok) {
       const txt = await res.text();
-      // If HTTP 413 (Request Too Large), throw specialized error to trigger auto-truncation retry
       if (res.status === 413 || /413|too large|TPM|tokens per minute/i.test(txt)) {
         throw new HttpStatusError(413, `${candidate.provider} 413 Request Too Large / TPM limit exceeded: ${txt.slice(0, 200)}`);
+      }
+      if (res.status === 400 && /json_validate_failed|max completion tokens reached/i.test(txt)) {
+        throw new HttpStatusError(400, `${candidate.provider} JSON validation / token limit exceeded: ${txt.slice(0, 200)}`);
       }
       throw new HttpStatusError(res.status, `${candidate.provider} returned ${res.status}: ${txt.slice(0, 260)}`);
     }
@@ -657,33 +659,52 @@ async function invokeOpenAICompatibleModel(
     const json = (await res.json()) as {
       choices?: Array<{
         message?: { content?: string | Array<{ type?: string; text?: string }> };
+        finish_reason?: string;
       }>;
     };
-    const content = json.choices?.[0]?.message?.content;
-    if (typeof content === 'string') return content;
-    if (Array.isArray(content)) {
-      return content.map((p) => p.text || '').join('\n');
+    const choice = json.choices?.[0];
+    const content = choice?.message?.content;
+    if (choice?.finish_reason === 'length') {
+      throw new HttpStatusError(400, 'Model reached max_completion_tokens before completing JSON generation.');
     }
-    return '';
+
+    let textContent = '';
+    if (typeof content === 'string') textContent = content;
+    else if (Array.isArray(content)) textContent = content.map((p) => p.text || '').join('\n');
+
+    // Robust JSON parse check if json format is required
+    if (params.responseFormat === 'json') {
+      parseJsonFromModelText(textContent); // Throws if invalid so retry catches it
+    }
+
+    return textContent;
   };
 
   try {
-    return await sendOnce(params.responseFormat === 'json');
+    return await sendOnce(params.responseFormat === 'json', params.prompt, 2048);
   } catch (err) {
-    // If Groq or proxy returned 413 Request Too Large / TPM limit error, auto-truncate prompt by 40% and retry once
     if (err instanceof HttpStatusError && err.status === 413) {
       const reducedPrompt = params.prompt.slice(0, Math.floor(params.prompt.length * 0.6));
-      console.warn(`[AI] Caught 413 Request Too Large. Automatically reducing input prompt length from ${params.prompt.length} to ${reducedPrompt.length} chars and retrying.`);
-      return await sendOnce(params.responseFormat === 'json', reducedPrompt);
+      console.warn(`[AI] Caught 413. Retrying with reduced prompt (${reducedPrompt.length} chars).`);
+      return await sendOnce(params.responseFormat === 'json', reducedPrompt, 3072);
     }
-    // Some OpenAI-compatible endpoints / models reject response_format: json_object with HTTP 400
+    if (err instanceof HttpStatusError && err.status === 400 && /json_validate_failed|max completion tokens|incomplete/i.test(err.message)) {
+      const reducedPrompt = params.prompt.slice(0, Math.floor(params.prompt.length * 0.75));
+      console.warn(`[AI] Caught JSON generation limit error. Retrying once with shorter prompt and higher completion limit (4096 tokens).`);
+      return await sendOnce(params.responseFormat === 'json', reducedPrompt, 4096);
+    }
+    if (params.responseFormat === 'json' && err instanceof Error && /did not return valid JSON|Unexpected token/i.test(err.message)) {
+      const reducedPrompt = params.prompt.slice(0, Math.floor(params.prompt.length * 0.75));
+      console.warn(`[AI] JSON parse failed. Retrying once with concise prompt and 4096 tokens.`);
+      return await sendOnce(params.responseFormat === 'json', reducedPrompt, 4096);
+    }
     if (
       params.responseFormat === 'json' &&
       err instanceof HttpStatusError &&
       err.status === 400 &&
       /response_format|json_object/i.test(err.message)
     ) {
-      return await sendOnce(false);
+      return await sendOnce(false, params.prompt, 3072);
     }
     throw err;
   }
