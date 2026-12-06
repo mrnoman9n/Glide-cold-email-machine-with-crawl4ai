@@ -201,6 +201,17 @@ export interface KnowledgeEntry {
   updated_at: string;
 }
 
+export type AIProvider =
+  | 'gemini'
+  | 'openai'
+  | 'anthropic'
+  | 'openrouter'
+  | 'groq'
+  | 'deepseek'
+  | 'custom';
+
+export type AgentProviderSetting = 'auto' | AIProvider;
+
 export interface AgentWithConfig {
   id: string;
   slug: 'research' | 'copywriter' | 'quality_control' | 'reply_classifier' | 'optimizer';
@@ -210,7 +221,9 @@ export interface AgentWithConfig {
   config: {
     id: string;
     agent_id: string;
+    provider: AgentProviderSetting;
     model: string;
+    fallback_provider: AgentProviderSetting;
     fallback_model: string;
     key_pool_mode: 'all_eligible' | 'specific_keys';
     assigned_key_ids: string[];
@@ -354,6 +367,9 @@ export interface SafeGeminiApiKey {
   id: string;
   organization_id: string;
   name: string;
+  provider: AIProvider;
+  base_url: string;
+  default_model: string;
   key_hint: string;
   google_cloud_project: string;
   is_enabled: boolean;
@@ -398,6 +414,15 @@ export interface GeminiUsageResponse {
   }>;
   byModel: Array<{
     model: string;
+    provider?: string;
+    requests_today: number;
+    total_7d: number;
+    success_today: number;
+    failed_today: number;
+    rate_limits_today: number;
+  }>;
+  byProvider?: Array<{
+    provider: string;
     requests_today: number;
     total_7d: number;
     success_today: number;
@@ -415,6 +440,8 @@ export interface GeminiUsageResponse {
   byKey: Array<{
     id: string;
     name: string;
+    provider?: AIProvider;
+    base_url?: string;
     key_hint: string;
     google_cloud_project: string;
     status: string;
@@ -442,6 +469,7 @@ export interface GeminiUsageResponse {
   recentLogs: Array<{
     id: string;
     key_name: string;
+    provider?: AIProvider;
     google_cloud_project: string;
     agent_slug: string;
     model: string;

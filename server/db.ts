@@ -8,8 +8,10 @@ import type {
   ActivityLog,
   AgentConfiguration,
   AgentKeyPoolMode,
+  AgentProviderSetting,
   AgentSlug,
   AIAgent,
+  AIProvider,
   ApplicationSettings,
   BackgroundJob,
   Campaign,
@@ -332,7 +334,9 @@ CREATE TABLE IF NOT EXISTS agent_configurations (
   id TEXT PRIMARY KEY,
   organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
   agent_id TEXT NOT NULL UNIQUE REFERENCES ai_agents(id) ON DELETE CASCADE,
+  provider TEXT NOT NULL DEFAULT 'auto',
   model TEXT NOT NULL DEFAULT 'gemini-4-hydrogen',
+  fallback_provider TEXT NOT NULL DEFAULT 'auto',
   system_instructions TEXT NOT NULL,
   temperature REAL NOT NULL DEFAULT 0.4,
   thinking_level TEXT NOT NULL DEFAULT 'LOW',
@@ -430,6 +434,9 @@ CREATE TABLE IF NOT EXISTS gemini_api_keys (
   id TEXT PRIMARY KEY,
   organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
   name TEXT NOT NULL,
+  provider TEXT NOT NULL DEFAULT 'gemini',
+  base_url TEXT NOT NULL DEFAULT '',
+  default_model TEXT NOT NULL DEFAULT '',
   key_enc TEXT NOT NULL,
   key_fingerprint TEXT NOT NULL,
   key_hint TEXT NOT NULL,
@@ -466,6 +473,7 @@ CREATE TABLE IF NOT EXISTS gemini_usage_logs (
   organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
   key_id TEXT,
   key_name TEXT NOT NULL,
+  provider TEXT NOT NULL DEFAULT 'gemini',
   google_cloud_project TEXT NOT NULL DEFAULT '',
   agent_slug TEXT NOT NULL,
   model TEXT NOT NULL,
@@ -501,6 +509,12 @@ ensureColumn('agent_configurations', 'last_model_check_status', "last_model_chec
 ensureColumn('agent_configurations', 'last_model_checked_at', 'last_model_checked_at TEXT');
 ensureColumn('application_settings', 'crawl4ai_base_url', "crawl4ai_base_url TEXT NOT NULL DEFAULT ''");
 ensureColumn('application_settings', 'crawl4ai_token_enc', "crawl4ai_token_enc TEXT NOT NULL DEFAULT ''");
+ensureColumn('agent_configurations', 'provider', "provider TEXT NOT NULL DEFAULT 'auto'");
+ensureColumn('agent_configurations', 'fallback_provider', "fallback_provider TEXT NOT NULL DEFAULT 'auto'");
+ensureColumn('gemini_api_keys', 'provider', "provider TEXT NOT NULL DEFAULT 'gemini'");
+ensureColumn('gemini_api_keys', 'base_url', "base_url TEXT NOT NULL DEFAULT ''");
+ensureColumn('gemini_api_keys', 'default_model', "default_model TEXT NOT NULL DEFAULT ''");
+ensureColumn('gemini_usage_logs', 'provider', "provider TEXT NOT NULL DEFAULT 'gemini'");
 
 function syncUpgradedDefaultsForSqlite(): void {
   const orgs = sqlite.prepare('SELECT id FROM organizations').all() as Array<{ id: string }>;
@@ -2848,7 +2862,9 @@ export const db = {
       id: String(raw.id),
       organization_id: String(raw.organization_id),
       agent_id: String(raw.agent_id),
+      provider: (String(raw.provider || 'auto') as AgentProviderSetting) || 'auto',
       model: String(raw.model || 'gemini-4-hydrogen'),
+      fallback_provider: (String(raw.fallback_provider || 'auto') as AgentProviderSetting) || 'auto',
       fallback_model: raw.fallback_model !== undefined && raw.fallback_model !== null ? String(raw.fallback_model) : 'gemini-3.1-flash-lite',
       key_pool_mode: (raw.key_pool_mode === 'specific_keys' ? 'specific_keys' : 'all_eligible') as AgentKeyPoolMode,
       assigned_key_ids: parseJson<string[]>(raw.assigned_key_ids, []),
@@ -2930,7 +2946,9 @@ export const db = {
     agentId: string,
     input: {
       is_enabled?: boolean;
+      provider?: AgentProviderSetting;
       model?: string;
+      fallback_provider?: AgentProviderSetting;
       fallback_model?: string;
       key_pool_mode?: AgentKeyPoolMode;
       assigned_key_ids?: string[];
@@ -2951,7 +2969,9 @@ export const db = {
     if (!target || !target.config) throw new Error('Agent not found.');
 
     const nextVersion = target.config.active_version + 1;
+    const nextProvider = input.provider ?? target.config.provider ?? 'auto';
     const nextModel = input.model ?? target.config.model;
+    const nextFallbackProvider = input.fallback_provider ?? target.config.fallback_provider ?? 'auto';
     const nextFallbackModel = input.fallback_model !== undefined ? input.fallback_model : target.config.fallback_model;
     const nextPoolMode = input.key_pool_mode ?? target.config.key_pool_mode;
     const nextAssignedKeyIds = input.assigned_key_ids ?? target.config.assigned_key_ids;
@@ -2979,7 +2999,9 @@ export const db = {
       await supabaseClient
         .from('agent_configurations')
         .update({
+          provider: nextProvider,
           model: nextModel,
+          fallback_provider: nextFallbackProvider,
           fallback_model: nextFallbackModel,
           key_pool_mode: nextPoolMode,
           assigned_key_ids: nextAssignedKeyIds,
@@ -3015,11 +3037,13 @@ export const db = {
     sqlite
       .prepare(
         `UPDATE agent_configurations
-         SET model=?, fallback_model=?, key_pool_mode=?, assigned_key_ids=?, max_retries=?, retry_backoff_ms=?, last_model_check_status=?, last_model_checked_at=?, system_instructions=?, temperature=?, thinking_level=?, active_version=?, updated_at=?
+         SET provider=?, model=?, fallback_provider=?, fallback_model=?, key_pool_mode=?, assigned_key_ids=?, max_retries=?, retry_backoff_ms=?, last_model_check_status=?, last_model_checked_at=?, system_instructions=?, temperature=?, thinking_level=?, active_version=?, updated_at=?
          WHERE agent_id=?`
       )
       .run(
+        nextProvider,
         nextModel,
+        nextFallbackProvider,
         nextFallbackModel,
         nextPoolMode,
         JSON.stringify(nextAssignedKeyIds),
@@ -3472,12 +3496,15 @@ export const db = {
     });
   },
 
-  // ===== Multi-Gemini API Key Management, Rate Limits & Usage Telemetry =====
+  // ===== Universal AI API Key Management, Rate Limits & Usage Telemetry =====
   async listGeminiKeys(organizationId: string): Promise<GeminiApiKey[]> {
     const mapRow = (r: Record<string, unknown>): GeminiApiKey => ({
       id: String(r.id),
       organization_id: String(r.organization_id),
       name: String(r.name),
+      provider: ((r.provider as AIProvider) || 'gemini'),
+      base_url: String(r.base_url || ''),
+      default_model: String(r.default_model || ''),
       key_enc: String(r.key_enc),
       key_fingerprint: String(r.key_fingerprint),
       key_hint: String(r.key_hint),
@@ -3519,6 +3546,9 @@ export const db = {
     organizationId: string,
     input: {
       name: string;
+      provider?: AIProvider;
+      base_url?: string;
+      default_model?: string;
       key_enc: string;
       key_fingerprint: string;
       key_hint: string;
@@ -3528,14 +3558,19 @@ export const db = {
   ): Promise<GeminiApiKey> {
     const now = nowIso();
     const existing = await this.listGeminiKeys(organizationId);
-    if (existing.some((k) => k.key_fingerprint === input.key_fingerprint)) {
-      throw new Error('This Gemini API key is already registered in this workspace.');
+    const nextProvider: AIProvider = input.provider || 'gemini';
+    const nextBaseUrl = (input.base_url || '').trim().replace(/\/+$/, '');
+    if (existing.some((k) => k.key_fingerprint === input.key_fingerprint && k.provider === nextProvider && k.base_url === nextBaseUrl)) {
+      throw new Error('This API key is already registered for that provider in this workspace.');
     }
 
     const rec: GeminiApiKey = {
       id: newId(),
       organization_id: organizationId,
       name: input.name.trim(),
+      provider: nextProvider,
+      base_url: nextBaseUrl,
+      default_model: (input.default_model || '').trim(),
       key_enc: input.key_enc,
       key_fingerprint: input.key_fingerprint,
       key_hint: input.key_hint,
@@ -3562,13 +3597,16 @@ export const db = {
     sqlite
       .prepare(
         `INSERT INTO gemini_api_keys
-         (id, organization_id, name, key_enc, key_fingerprint, key_hint, google_cloud_project, is_enabled, status, supported_models, last_error, last_tested_at, request_count, success_count, error_count, rate_limit_count, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, ?)`
+         (id, organization_id, name, provider, base_url, default_model, key_enc, key_fingerprint, key_hint, google_cloud_project, is_enabled, status, supported_models, last_error, last_tested_at, request_count, success_count, error_count, rate_limit_count, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, 0, ?, ?)`
       )
       .run(
         rec.id,
         rec.organization_id,
         rec.name,
+        rec.provider,
+        rec.base_url,
+        rec.default_model,
         rec.key_enc,
         rec.key_fingerprint,
         rec.key_hint,
@@ -3591,6 +3629,9 @@ export const db = {
       Pick<
         GeminiApiKey,
         | 'name'
+        | 'provider'
+        | 'base_url'
+        | 'default_model'
         | 'key_enc'
         | 'key_fingerprint'
         | 'key_hint'
@@ -3609,6 +3650,8 @@ export const db = {
     const next: GeminiApiKey = {
       ...existing,
       ...patch,
+      base_url: patch.base_url !== undefined ? patch.base_url.trim().replace(/\/+$/, '') : existing.base_url,
+      default_model: patch.default_model !== undefined ? patch.default_model.trim() : existing.default_model,
       updated_at: now,
     };
 
@@ -3617,6 +3660,9 @@ export const db = {
         .from('gemini_api_keys')
         .update({
           name: next.name,
+          provider: next.provider,
+          base_url: next.base_url,
+          default_model: next.default_model,
           key_enc: next.key_enc,
           key_fingerprint: next.key_fingerprint,
           key_hint: next.key_hint,
@@ -3637,11 +3683,14 @@ export const db = {
     sqlite
       .prepare(
         `UPDATE gemini_api_keys
-         SET name=?, key_enc=?, key_fingerprint=?, key_hint=?, google_cloud_project=?, is_enabled=?, status=?, supported_models=?, last_error=?, last_tested_at=?, updated_at=?
+         SET name=?, provider=?, base_url=?, default_model=?, key_enc=?, key_fingerprint=?, key_hint=?, google_cloud_project=?, is_enabled=?, status=?, supported_models=?, last_error=?, last_tested_at=?, updated_at=?
          WHERE organization_id=? AND id=?`
       )
       .run(
         next.name,
+        next.provider,
+        next.base_url,
+        next.default_model,
         next.key_enc,
         next.key_fingerprint,
         next.key_hint,
@@ -3796,10 +3845,13 @@ export const db = {
     sqlite.prepare('DELETE FROM gemini_rate_limits WHERE id = ?').run(id);
   },
 
-  async logGeminiUsage(input: Omit<GeminiUsageLog, 'id' | 'created_at'>): Promise<GeminiUsageLog> {
+  async logGeminiUsage(
+    input: Omit<GeminiUsageLog, 'id' | 'created_at' | 'provider'> & { provider?: AIProvider }
+  ): Promise<GeminiUsageLog> {
     const rec: GeminiUsageLog = {
       id: newId(),
       ...input,
+      provider: input.provider || 'gemini',
       error_message: (input.error_message || '').slice(0, 500),
       created_at: nowIso(),
     };
@@ -3810,14 +3862,15 @@ export const db = {
     sqlite
       .prepare(
         `INSERT INTO gemini_usage_logs
-         (id, organization_id, key_id, key_name, google_cloud_project, agent_slug, model, operation, status, http_status, latency_ms, error_message, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         (id, organization_id, key_id, key_name, provider, google_cloud_project, agent_slug, model, operation, status, http_status, latency_ms, error_message, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         rec.id,
         rec.organization_id,
         rec.key_id,
         rec.key_name,
+        rec.provider,
         rec.google_cloud_project,
         rec.agent_slug,
         rec.model,
@@ -3836,6 +3889,12 @@ export const db = {
     sinceIso?: string,
     limit = 2000
   ): Promise<GeminiUsageLog[]> {
+    const normalize = (rows: Array<Record<string, unknown>>): GeminiUsageLog[] =>
+      rows.map((r) => ({
+        ...(r as unknown as GeminiUsageLog),
+        provider: ((r.provider as AIProvider) || 'gemini'),
+      }));
+
     if (supabaseClient && activeDriver === 'supabase') {
       let query = supabaseClient
         .from('gemini_usage_logs')
@@ -3843,17 +3902,19 @@ export const db = {
         .eq('organization_id', organizationId);
       if (sinceIso) query = query.gte('created_at', sinceIso);
       const { data } = await query.order('created_at', { ascending: false }).limit(limit);
-      return (data || []) as GeminiUsageLog[];
+      return normalize((data || []) as Array<Record<string, unknown>>);
     }
     if (sinceIso) {
-      return sqlite
+      const rows = sqlite
         .prepare(
           'SELECT * FROM gemini_usage_logs WHERE organization_id = ? AND created_at >= ? ORDER BY created_at DESC LIMIT ?'
         )
-        .all(organizationId, sinceIso, limit) as GeminiUsageLog[];
+        .all(organizationId, sinceIso, limit) as Array<Record<string, unknown>>;
+      return normalize(rows);
     }
-    return sqlite
+    const rows = sqlite
       .prepare('SELECT * FROM gemini_usage_logs WHERE organization_id = ? ORDER BY created_at DESC LIMIT ?')
-      .all(organizationId, limit) as GeminiUsageLog[];
+      .all(organizationId, limit) as Array<Record<string, unknown>>;
+    return normalize(rows);
   },
 };

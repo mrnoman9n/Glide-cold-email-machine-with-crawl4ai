@@ -4,14 +4,15 @@ import fs from 'node:fs';
 import http from 'node:http';
 import path from 'node:path';
 import {
-  ALLOWED_MODELS,
   ENV_GEMINI_KEY_ID,
   generateAndScoreVariations,
   generateCampaignInsights,
   hasAvailableGeminiKey,
   indexKnowledgeEntry,
+  PROVIDER_DEFAULT_BASE_URLS,
   retrieveRelevantKnowledge,
   runAutoLearnCycle,
+  SUGGESTED_MODELS_BY_PROVIDER,
   testAgentPrompt,
   testGeminiApiKey,
   toSafeGeminiKey,
@@ -42,7 +43,7 @@ import {
   researchLeadWebsite,
   testCrawl4AIConnection,
 } from './server/research.ts';
-import type { SafeMailbox, SafeUser, User } from './server/types.ts';
+import type { AgentProviderSetting, AIProvider, SafeMailbox, SafeUser, User } from './server/types.ts';
 import { attachWebSocketServer, broadcastToOrg, getConnectedClientCount } from './server/ws.ts';
 import { launchCampaignLeads, runWorkerTick, startAutonomousWorker, triggerAsyncWorkerTick } from './server/worker.ts';
 
@@ -1382,31 +1383,49 @@ async function startServer() {
     res.json({ agents });
   });
 
+  const VALID_PROVIDERS = new Set<string>([
+    'gemini',
+    'openai',
+    'anthropic',
+    'openrouter',
+    'groq',
+    'deepseek',
+    'custom',
+  ]);
+  const VALID_AGENT_PROVIDERS = new Set<string>(['auto', ...VALID_PROVIDERS]);
+
   app.put('/api/agents/:id', requireAuth, async (req: AuthedRequest, res) => {
     try {
       const orgId = req.user!.organization_id;
       const body = req.body as Record<string, unknown>;
-      if (typeof body.model === 'string' && !ALLOWED_MODELS.has(body.model)) {
-        res.status(400).json({ error: `Model '${body.model}' is not an allowed active Gemini model.` });
+      if (typeof body.model === 'string' && !body.model.trim()) {
+        res.status(400).json({ error: 'Primary model ID cannot be empty.' });
         return;
       }
-      if (
-        typeof body.fallback_model === 'string' &&
-        body.fallback_model !== '' &&
-        body.fallback_model !== 'none' &&
-        !ALLOWED_MODELS.has(body.fallback_model)
-      ) {
-        res.status(400).json({ error: `Fallback model '${body.fallback_model}' is not an allowed active Gemini model.` });
+      if (typeof body.provider === 'string' && !VALID_AGENT_PROVIDERS.has(body.provider)) {
+        res.status(400).json({ error: `Unsupported AI provider '${body.provider}'.` });
+        return;
+      }
+      if (typeof body.fallback_provider === 'string' && !VALID_AGENT_PROVIDERS.has(body.fallback_provider)) {
+        res.status(400).json({ error: `Unsupported fallback AI provider '${body.fallback_provider}'.` });
         return;
       }
       await db.updateAgentConfig(orgId, String(req.params.id), {
         is_enabled: body.is_enabled !== undefined ? Boolean(body.is_enabled) : undefined,
-        model: typeof body.model === 'string' ? body.model : undefined,
+        provider:
+          typeof body.provider === 'string' && VALID_AGENT_PROVIDERS.has(body.provider)
+            ? (body.provider as AgentProviderSetting)
+            : undefined,
+        model: typeof body.model === 'string' ? body.model.trim() : undefined,
+        fallback_provider:
+          typeof body.fallback_provider === 'string' && VALID_AGENT_PROVIDERS.has(body.fallback_provider)
+            ? (body.fallback_provider as AgentProviderSetting)
+            : undefined,
         fallback_model:
           typeof body.fallback_model === 'string'
             ? body.fallback_model === 'none'
               ? ''
-              : body.fallback_model
+              : body.fallback_model.trim()
             : undefined,
         key_pool_mode:
           body.key_pool_mode === 'specific_keys' || body.key_pool_mode === 'all_eligible'
@@ -1444,7 +1463,9 @@ async function startServer() {
   app.post('/api/agents/:id/test', requireAuth, async (req: AuthedRequest, res) => {
     try {
       const {
+        provider,
         model,
+        fallback_provider,
         fallback_model,
         key_pool_mode,
         assigned_key_ids,
@@ -1452,9 +1473,12 @@ async function startServer() {
         retry_backoff_ms,
         system_instructions,
         thinking_level,
+        temperature,
         testInput,
       } = req.body as {
+        provider?: AgentProviderSetting;
         model: string;
+        fallback_provider?: AgentProviderSetting;
         fallback_model?: string;
         key_pool_mode?: 'all_eligible' | 'specific_keys';
         assigned_key_ids?: string[];
@@ -1462,6 +1486,7 @@ async function startServer() {
         retry_backoff_ms?: number;
         system_instructions: string;
         thinking_level: string;
+        temperature?: number;
         testInput: string;
       };
       if (!testInput?.trim()) {
@@ -1471,7 +1496,9 @@ async function startServer() {
       const output = await testAgentPrompt({
         organizationId: req.user!.organization_id,
         agentId: String(req.params.id),
+        provider,
         model,
+        fallbackProvider: fallback_provider,
         fallbackModel: fallback_model,
         keyPoolMode: key_pool_mode,
         assignedKeyIds: assigned_key_ids,
@@ -1479,6 +1506,7 @@ async function startServer() {
         retryBackoffMs: retry_backoff_ms,
         systemInstructions: system_instructions,
         thinkingLevel: thinking_level,
+        temperature,
         testInput: testInput.trim(),
       });
       res.json({ output });
@@ -1489,7 +1517,12 @@ async function startServer() {
 
   app.post('/api/agents/:id/verify-model', requireAuth, async (req: AuthedRequest, res) => {
     try {
-      const { model, fallback_model } = req.body as { model?: string; fallback_model?: string };
+      const { provider, model, fallback_provider, fallback_model } = req.body as {
+        provider?: AgentProviderSetting;
+        model?: string;
+        fallback_provider?: AgentProviderSetting;
+        fallback_model?: string;
+      };
       const agents = await db.listAgentsWithConfigs(req.user!.organization_id);
       const target = agents.find((a) => a.id === String(req.params.id));
       if (!target) {
@@ -1500,7 +1533,9 @@ async function startServer() {
         req.user!.organization_id,
         target.id,
         model || target.config.model,
-        fallback_model !== undefined ? fallback_model : target.config.fallback_model
+        fallback_model !== undefined ? fallback_model : target.config.fallback_model,
+        provider ?? target.config.provider ?? 'auto',
+        fallback_provider ?? target.config.fallback_provider ?? 'auto'
       );
       const updatedAgents = await db.listAgentsWithConfigs(req.user!.organization_id);
       res.json({ ...result, agents: updatedAgents });
@@ -1556,8 +1591,8 @@ async function startServer() {
     res.json({ ok });
   });
 
-  // ===== Multi-Gemini API Key Management & Usage Telemetry =====
-  app.get('/api/gemini-keys', requireAuth, async (req: AuthedRequest, res) => {
+  // ===== Universal AI API Key Management & Usage Telemetry =====
+  const handleListAiKeys = async (req: AuthedRequest, res: Response) => {
     const orgId = req.user!.organization_id;
     const [keys, rateLimits] = await Promise.all([db.listGeminiKeys(orgId), db.listRateLimits(orgId)]);
     const envRaw = process.env.GEMINI_API_KEY?.trim() || '';
@@ -1566,16 +1601,23 @@ async function startServer() {
       envKeyConfigured: Boolean(envRaw),
       envKeyId: ENV_GEMINI_KEY_ID,
       envKeyHint: envRaw ? `••••${envRaw.slice(-4)}` : null,
+      providerDefaults: PROVIDER_DEFAULT_BASE_URLS,
+      suggestedModels: SUGGESTED_MODELS_BY_PROVIDER,
       projectMetadataNote:
-        'Standard Gemini Developer API keys do not disclose Google Cloud Project IDs or remaining RPM/RPD quota headers via SDK responses. Assign the same Google Cloud Project ID to keys created in the same project so GLIDE AI shares their cooldown pool accurately.',
+        'Add API keys from any provider (Google Gemini, OpenAI, Anthropic Claude, OpenRouter, Groq, DeepSeek, or custom OpenAI-compatible endpoints). For keys sharing a Google Cloud project or account quota, assign the same Project / Account Label so cooldowns apply accurately.',
     });
-  });
+  };
+  app.get('/api/gemini-keys', requireAuth, handleListAiKeys);
+  app.get('/api/ai-keys', requireAuth, handleListAiKeys);
 
-  app.post('/api/gemini-keys', requireAuth, requireAdminOrOwner, async (req: AuthedRequest, res) => {
+  const handleCreateAiKey = async (req: AuthedRequest, res: Response) => {
     try {
       const orgId = req.user!.organization_id;
-      const { name, apiKey, google_cloud_project, is_enabled, autoTest } = req.body as {
+      const { name, provider, base_url, default_model, apiKey, google_cloud_project, is_enabled, autoTest } = req.body as {
         name?: string;
+        provider?: string;
+        base_url?: string;
+        default_model?: string;
         apiKey?: string;
         google_cloud_project?: string;
         is_enabled?: boolean;
@@ -1583,13 +1625,31 @@ async function startServer() {
       };
       const cleanName = (name || '').trim();
       const cleanKey = (apiKey || '').trim();
-      if (!cleanName || cleanKey.length < 16) {
-        res.status(400).json({ error: 'Provide a custom key name and a valid Gemini API key.' });
+      const chosenProvider: AIProvider =
+        typeof provider === 'string' && VALID_PROVIDERS.has(provider) ? (provider as AIProvider) : 'gemini';
+      const cleanBaseUrl = (base_url || PROVIDER_DEFAULT_BASE_URLS[chosenProvider] || '').trim().replace(/\/+$/, '');
+
+      if (!cleanName || cleanKey.length < 6) {
+        res.status(400).json({ error: 'Provide a custom key name and a valid API key.' });
         return;
+      }
+      if (chosenProvider === 'custom' && !cleanBaseUrl) {
+        res.status(400).json({ error: 'Base URL is required for custom OpenAI-compatible providers.' });
+        return;
+      }
+      if (cleanBaseUrl) {
+        const parsed = new URL(cleanBaseUrl);
+        if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+          res.status(400).json({ error: 'API Base URL must start with http:// or https://.' });
+          return;
+        }
       }
 
       const created = await db.createGeminiKey(orgId, {
         name: cleanName,
+        provider: chosenProvider,
+        base_url: cleanBaseUrl,
+        default_model: (default_model || '').trim(),
         key_enc: encryptSecret(cleanKey),
         key_fingerprint: hashToken(cleanKey),
         key_hint: `••••${cleanKey.slice(-4)}`,
@@ -1602,8 +1662,8 @@ async function startServer() {
         actor_id: req.user!.id,
         entity_type: 'gemini_key',
         entity_id: created.id,
-        action: 'gemini_key_added',
-        summary: `Added Gemini API key "${created.name}" (${created.key_hint})`,
+        action: 'ai_key_added',
+        summary: `Added ${chosenProvider.toUpperCase()} API key "${created.name}" (${created.key_hint})`,
         level: 'info',
       });
       broadcastToOrg(orgId, 'activity:logged', log);
@@ -1617,35 +1677,55 @@ async function startServer() {
       const rateLimits = await db.listRateLimits(orgId);
       res.status(201).json({ key: toSafeGeminiKey(created, rateLimits) });
     } catch (err) {
-      const msg = err instanceof Error ? err.message : 'Failed to add Gemini API key.';
+      const msg = err instanceof Error ? err.message : 'Failed to add API key.';
       const status = /already registered/i.test(msg) ? 409 : 400;
       res.status(status).json({ error: msg });
     }
-  });
+  };
+  app.post('/api/gemini-keys', requireAuth, requireAdminOrOwner, handleCreateAiKey);
+  app.post('/api/ai-keys', requireAuth, requireAdminOrOwner, handleCreateAiKey);
 
-  app.patch('/api/gemini-keys/:id', requireAuth, requireAdminOrOwner, async (req: AuthedRequest, res) => {
+  const handleUpdateAiKey = async (req: AuthedRequest, res: Response) => {
     try {
       const orgId = req.user!.organization_id;
       const id = String(req.params.id);
       const existing = await db.getGeminiKey(orgId, id);
       if (!existing) {
-        res.status(404).json({ error: 'Gemini API key not found.' });
+        res.status(404).json({ error: 'API key not found.' });
         return;
       }
       const b = req.body as {
         name?: string;
+        provider?: string;
+        base_url?: string;
+        default_model?: string;
         apiKey?: string;
         google_cloud_project?: string;
         is_enabled?: boolean;
       };
       const patch: Parameters<typeof db.updateGeminiKey>[2] = {};
       if (typeof b.name === 'string' && b.name.trim()) patch.name = b.name.trim();
+      if (typeof b.provider === 'string' && VALID_PROVIDERS.has(b.provider)) {
+        patch.provider = b.provider as AIProvider;
+      }
+      if (typeof b.base_url === 'string') {
+        const trimmedUrl = b.base_url.trim().replace(/\/+$/, '');
+        if (trimmedUrl) {
+          const parsed = new URL(trimmedUrl);
+          if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+            res.status(400).json({ error: 'API Base URL must start with http:// or https://.' });
+            return;
+          }
+        }
+        patch.base_url = trimmedUrl;
+      }
+      if (typeof b.default_model === 'string') patch.default_model = b.default_model.trim();
       if (typeof b.google_cloud_project === 'string') patch.google_cloud_project = b.google_cloud_project.trim();
       if (typeof b.is_enabled === 'boolean') {
         patch.is_enabled = b.is_enabled;
         patch.status = b.is_enabled ? (existing.last_tested_at ? 'active' : 'untested') : 'disabled';
       }
-      if (typeof b.apiKey === 'string' && b.apiKey.trim().length >= 16) {
+      if (typeof b.apiKey === 'string' && b.apiKey.trim().length >= 6) {
         const rawKey = b.apiKey.trim();
         patch.key_enc = encryptSecret(rawKey);
         patch.key_fingerprint = hashToken(rawKey);
@@ -1659,17 +1739,19 @@ async function startServer() {
       const rateLimits = await db.listRateLimits(orgId);
       res.json({ key: updated ? toSafeGeminiKey(updated, rateLimits) : null });
     } catch (err) {
-      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to update Gemini API key.' });
+      res.status(400).json({ error: err instanceof Error ? err.message : 'Failed to update API key.' });
     }
-  });
+  };
+  app.patch('/api/gemini-keys/:id', requireAuth, requireAdminOrOwner, handleUpdateAiKey);
+  app.patch('/api/ai-keys/:id', requireAuth, requireAdminOrOwner, handleUpdateAiKey);
 
-  app.delete('/api/gemini-keys/:id', requireAuth, requireAdminOrOwner, async (req: AuthedRequest, res) => {
+  const handleDeleteAiKey = async (req: AuthedRequest, res: Response) => {
     const orgId = req.user!.organization_id;
     const id = String(req.params.id);
     const existing = await db.getGeminiKey(orgId, id);
     const ok = await db.deleteGeminiKey(orgId, id);
     if (!ok) {
-      res.status(404).json({ error: 'Gemini API key not found.' });
+      res.status(404).json({ error: 'API key not found.' });
       return;
     }
     const log = await db.logActivity({
@@ -1677,24 +1759,28 @@ async function startServer() {
       actor_id: req.user!.id,
       entity_type: 'gemini_key',
       entity_id: id,
-      action: 'gemini_key_removed',
-      summary: `Removed Gemini API key "${existing?.name || id}"`,
+      action: 'ai_key_removed',
+      summary: `Removed ${existing?.provider?.toUpperCase() || 'AI'} API key "${existing?.name || id}"`,
       level: 'info',
     });
     broadcastToOrg(orgId, 'activity:logged', log);
     res.json({ ok: true });
-  });
+  };
+  app.delete('/api/gemini-keys/:id', requireAuth, requireAdminOrOwner, handleDeleteAiKey);
+  app.delete('/api/ai-keys/:id', requireAuth, requireAdminOrOwner, handleDeleteAiKey);
 
-  app.post('/api/gemini-keys/:id/test', requireAuth, requireAdminOrOwner, async (req: AuthedRequest, res) => {
+  const handleTestAiKey = async (req: AuthedRequest, res: Response) => {
     try {
       const result = await testGeminiApiKey(req.user!.organization_id, String(req.params.id));
       res.json(result);
     } catch (err) {
       res.status(400).json({ ok: false, message: err instanceof Error ? err.message : 'Key test failed.' });
     }
-  });
+  };
+  app.post('/api/gemini-keys/:id/test', requireAuth, requireAdminOrOwner, handleTestAiKey);
+  app.post('/api/ai-keys/:id/test', requireAuth, requireAdminOrOwner, handleTestAiKey);
 
-  app.get('/api/gemini-usage', requireAuth, async (req: AuthedRequest, res) => {
+  const handleAiUsage = async (req: AuthedRequest, res: Response) => {
     try {
       const orgId = req.user!.organization_id;
       const since7d = new Date(Date.now() - 7 * 86_400_000).toISOString();
@@ -1715,7 +1801,11 @@ async function startServer() {
       >();
       const modelMap = new Map<
         string,
-        { model: string; requests_today: number; total_7d: number; success_today: number; failed_today: number; rate_limits_today: number }
+        { model: string; provider: string; requests_today: number; total_7d: number; success_today: number; failed_today: number; rate_limits_today: number }
+      >();
+      const providerMap = new Map<
+        string,
+        { provider: string; requests_today: number; total_7d: number; success_today: number; failed_today: number; rate_limits_today: number }
       >();
       const projectMap = new Map<
         string,
@@ -1727,6 +1817,7 @@ async function startServer() {
         const isSucc = l.status === 'success';
         const isRl = l.status === 'rate_limited';
         const isFail = !isSucc;
+        const prov = l.provider || 'gemini';
 
         const aEntry = agentMap.get(l.agent_slug) || {
           agent_slug: l.agent_slug,
@@ -1745,8 +1836,10 @@ async function startServer() {
         }
         agentMap.set(l.agent_slug, aEntry);
 
-        const mEntry = modelMap.get(l.model) || {
+        const mKey = `${prov}:${l.model}`;
+        const mEntry = modelMap.get(mKey) || {
           model: l.model,
+          provider: prov,
           requests_today: 0,
           total_7d: 0,
           success_today: 0,
@@ -1760,9 +1853,28 @@ async function startServer() {
           if (isFail) mEntry.failed_today++;
           if (isRl) mEntry.rate_limits_today++;
         }
-        modelMap.set(l.model, mEntry);
+        modelMap.set(mKey, mEntry);
 
-        const projLabel = l.google_cloud_project.trim() || (l.key_id === ENV_GEMINI_KEY_ID ? 'env-default' : 'Unassigned Project');
+        const provEntry = providerMap.get(prov) || {
+          provider: prov,
+          requests_today: 0,
+          total_7d: 0,
+          success_today: 0,
+          failed_today: 0,
+          rate_limits_today: 0,
+        };
+        provEntry.total_7d++;
+        if (isToday) {
+          provEntry.requests_today++;
+          if (isSucc) provEntry.success_today++;
+          if (isFail) provEntry.failed_today++;
+          if (isRl) provEntry.rate_limits_today++;
+        }
+        providerMap.set(prov, provEntry);
+
+        const projLabel =
+          l.google_cloud_project.trim() ||
+          (l.key_id === ENV_GEMINI_KEY_ID ? 'env-default' : `${prov} (unscoped)`);
         const pEntry = projectMap.get(projLabel) || {
           project: projLabel,
           requests_today: 0,
@@ -1787,6 +1899,8 @@ async function startServer() {
         return {
           id: k.id,
           name: k.name,
+          provider: k.provider,
+          base_url: k.base_url,
           key_hint: k.key_hint,
           google_cloud_project: k.google_cloud_project || 'Unassigned',
           status: k.status,
@@ -1807,6 +1921,8 @@ async function startServer() {
         byKey.push({
           id: ENV_GEMINI_KEY_ID,
           name: 'Server Environment (GEMINI_API_KEY)',
+          provider: 'gemini',
+          base_url: PROVIDER_DEFAULT_BASE_URLS.gemini,
           key_hint: envRaw ? `••••${envRaw.slice(-4)}` : 'Not set',
           google_cloud_project: 'env-default',
           status: envRaw ? 'active' : 'disabled',
@@ -1817,7 +1933,7 @@ async function startServer() {
           error_count: envLogs7d.filter((l) => l.status !== 'success').length,
           rate_limit_count: envLogs7d.filter((l) => l.status === 'rate_limited').length,
           active_cooldowns: rateLimits
-            .filter((r) => r.project_scope === 'env:default' && r.cooldown_until && new Date(r.cooldown_until).getTime() > nowMs)
+            .filter((r) => r.project_scope === 'env:gemini' && r.cooldown_until && new Date(r.cooldown_until).getTime() > nowMs)
             .map((r) => ({
               model: r.model,
               cooldown_until: r.cooldown_until!,
@@ -1853,6 +1969,7 @@ async function startServer() {
         },
         byAgent: Array.from(agentMap.values()).sort((a, b) => b.requests_today - a.requests_today || b.total_7d - a.total_7d),
         byModel: Array.from(modelMap.values()).sort((a, b) => b.requests_today - a.requests_today || b.total_7d - a.total_7d),
+        byProvider: Array.from(providerMap.values()).sort((a, b) => b.requests_today - a.requests_today || b.total_7d - a.total_7d),
         byProject: Array.from(projectMap.values()).sort((a, b) => b.requests_today - a.requests_today || b.total_7d - a.total_7d),
         byKey,
         activeCooldowns,
@@ -1862,13 +1979,15 @@ async function startServer() {
           googleQuotaExposed: false,
           remainingQuotaAvailable: false,
           explanation:
-            'Counts above reflect local requests tracked by GLIDE AI. Google Gemini Developer API responses do not include remaining RPM/RPD quota headers—check https://aistudio.google.com/rate-limit for account-level quota ceilings.',
+            'Counts above reflect local requests tracked by GLIDE AI across all configured AI providers (Gemini, OpenAI, Anthropic, OpenRouter, Groq, DeepSeek, Custom). Check your provider dashboard for account-level quota ceilings.',
         },
       });
     } catch (err) {
-      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load Gemini API usage telemetry.' });
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load AI API usage telemetry.' });
     }
-  });
+  };
+  app.get('/api/gemini-usage', requireAuth, handleAiUsage);
+  app.get('/api/ai-usage', requireAuth, handleAiUsage);
 
   // ===== Settings, Integrations & Team =====
   app.get('/api/settings', requireAuth, async (req: AuthedRequest, res) => {

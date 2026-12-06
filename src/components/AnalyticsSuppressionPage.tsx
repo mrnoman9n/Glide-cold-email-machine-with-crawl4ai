@@ -95,7 +95,7 @@ export function AnalyticsPage({ data }: { data: OverviewResponse | null }) {
         <div>
           <h1 className="text-xl font-semibold text-white tracking-tight">Analytics, API Telemetry & Optimization</h1>
           <p className="text-sm text-slate-400 mt-0.5">
-            Real delivery, reply, A/B copy performance, Gemini API key telemetry, and AI Optimization diagnostics.
+            Real delivery, reply, A/B copy performance, multi-provider AI API telemetry, and AI Optimization diagnostics.
           </p>
         </div>
         <div className="flex items-center gap-2.5">
@@ -137,25 +137,25 @@ export function AnalyticsPage({ data }: { data: OverviewResponse | null }) {
         </div>
       )}
 
-      {/* Gemini API Usage & Rate-Limit Dashboard */}
+      {/* Universal AI API Usage & Rate-Limit Dashboard */}
       <div className="bg-[#0B101E] border border-slate-800/80 rounded-lg p-5 space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex items-center gap-2">
             <Activity className="w-4 h-4 text-blue-400" />
-            <h2 className="text-sm font-semibold text-white">Gemini API Usage Dashboard</h2>
+            <h2 className="text-sm font-semibold text-white">AI Provider & API Key Usage Dashboard</h2>
           </div>
           <span className="text-[11px] font-mono text-slate-400">
             Source: Local App Telemetry (Last 7 days: {geminiUsage?.summary.total7d ?? 0} requests)
           </span>
         </div>
 
-        {/* Honest Telemetry vs Google-Reported Quota Notice */}
+        {/* Honest Telemetry vs Provider Quota Notice */}
         <div className="flex items-start gap-2.5 text-xs bg-[#060913] border border-slate-800/80 rounded-lg p-3.5 text-slate-300">
           <Info className="w-4 h-4 text-blue-400 shrink-0 mt-0.5" />
           <div className="leading-relaxed">
-            <span className="font-medium text-white">Local Tracked Usage vs Google Quota: </span>
+            <span className="font-medium text-white">Local Tracked Usage vs Provider Quota: </span>
             {geminiUsage?.quotaInfo.explanation ||
-              'Counts reflect requests tracked by GLIDE AI. Google Gemini Developer API responses do not return remaining RPM/RPD quota headers.'}
+              'Counts reflect requests tracked by GLIDE AI across all configured providers.'}
           </div>
         </div>
 
@@ -275,7 +275,7 @@ export function AnalyticsPage({ data }: { data: OverviewResponse | null }) {
               {!geminiUsage?.byKey.length ? (
                 <tr>
                   <td colSpan={8} className="py-6 text-center text-slate-500">
-                    No Gemini API keys configured yet.
+                    No AI API keys configured yet.
                   </td>
                 </tr>
               ) : (
@@ -283,6 +283,11 @@ export function AnalyticsPage({ data }: { data: OverviewResponse | null }) {
                   <tr key={k.id}>
                     <td className="py-2.5 px-3">
                       <span className="font-medium text-slate-200">{k.name}</span>
+                      {k.provider && (
+                        <span className="ml-1.5 px-1.5 py-0.5 rounded bg-blue-500/15 border border-blue-500/30 text-[10px] font-mono uppercase text-blue-300">
+                          {k.provider}
+                        </span>
+                      )}
                       <span className="font-mono text-slate-500 ml-2">{k.key_hint}</span>
                     </td>
                     <td className="py-2.5 px-3 font-mono text-slate-400">{k.google_cloud_project}</td>

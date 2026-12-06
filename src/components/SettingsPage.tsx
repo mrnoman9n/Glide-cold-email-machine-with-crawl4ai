@@ -13,7 +13,65 @@ import {
   Webhook,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
-import type { SafeGeminiApiKey } from '../types.ts';
+import type { AIProvider, SafeGeminiApiKey } from '../types.ts';
+
+const AI_PROVIDERS: Array<{
+  id: AIProvider;
+  label: string;
+  defaultBaseUrl: string;
+  keyPlaceholder: string;
+  modelPlaceholder: string;
+}> = [
+  {
+    id: 'gemini',
+    label: 'Google Gemini',
+    defaultBaseUrl: 'https://generativelanguage.googleapis.com',
+    keyPlaceholder: 'AIza...',
+    modelPlaceholder: 'gemini-4-hydrogen',
+  },
+  {
+    id: 'openai',
+    label: 'OpenAI',
+    defaultBaseUrl: 'https://api.openai.com/v1',
+    keyPlaceholder: 'sk-...',
+    modelPlaceholder: 'gpt-4o-mini',
+  },
+  {
+    id: 'anthropic',
+    label: 'Anthropic Claude',
+    defaultBaseUrl: 'https://api.anthropic.com/v1',
+    keyPlaceholder: 'sk-ant-...',
+    modelPlaceholder: 'claude-sonnet-4-5',
+  },
+  {
+    id: 'openrouter',
+    label: 'OpenRouter',
+    defaultBaseUrl: 'https://openrouter.ai/api/v1',
+    keyPlaceholder: 'sk-or-...',
+    modelPlaceholder: 'openai/gpt-4o-mini',
+  },
+  {
+    id: 'groq',
+    label: 'Groq',
+    defaultBaseUrl: 'https://api.groq.com/openai/v1',
+    keyPlaceholder: 'gsk_...',
+    modelPlaceholder: 'llama-3.3-70b-versatile',
+  },
+  {
+    id: 'deepseek',
+    label: 'DeepSeek',
+    defaultBaseUrl: 'https://api.deepseek.com',
+    keyPlaceholder: 'sk-...',
+    modelPlaceholder: 'deepseek-chat',
+  },
+  {
+    id: 'custom',
+    label: 'Custom OpenAI-Compatible',
+    defaultBaseUrl: '',
+    keyPlaceholder: 'Any API key or bearer token',
+    modelPlaceholder: 'e.g. llama3.2 or custom-model',
+  },
+];
 
 interface SettingsPayload {
   settings: {
@@ -56,6 +114,9 @@ export function SettingsPage() {
   const [geminiKeysData, setGeminiKeysData] = useState<GeminiKeysPayload | null>(null);
 
   const [newKeyName, setNewKeyName] = useState('');
+  const [newKeyProvider, setNewKeyProvider] = useState<AIProvider>('gemini');
+  const [newKeyBaseUrl, setNewKeyBaseUrl] = useState('https://generativelanguage.googleapis.com');
+  const [newKeyDefaultModel, setNewKeyDefaultModel] = useState('');
   const [newKeySecret, setNewKeySecret] = useState('');
   const [newKeyProject, setNewKeyProject] = useState('');
   const [autoTestKey, setAutoTestKey] = useState(true);
@@ -105,6 +166,12 @@ export function SettingsPage() {
     load();
   }, []);
 
+  const handleProviderChange = (prov: AIProvider) => {
+    setNewKeyProvider(prov);
+    const meta = AI_PROVIDERS.find((p) => p.id === prov);
+    setNewKeyBaseUrl(meta?.defaultBaseUrl || '');
+  };
+
   const handleAddGeminiKey = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newKeyName.trim() || !newKeySecret.trim()) return;
@@ -118,6 +185,9 @@ export function SettingsPage() {
         method: 'POST',
         body: JSON.stringify({
           name: newKeyName.trim(),
+          provider: newKeyProvider,
+          base_url: newKeyBaseUrl.trim(),
+          default_model: newKeyDefaultModel.trim(),
           apiKey: newKeySecret.trim(),
           google_cloud_project: newKeyProject.trim(),
           autoTest: autoTestKey,
@@ -126,6 +196,7 @@ export function SettingsPage() {
       setNewKeyName('');
       setNewKeySecret('');
       setNewKeyProject('');
+      setNewKeyDefaultModel('');
       await load();
       if (res.testResult) {
         setBanner({
@@ -135,10 +206,10 @@ export function SettingsPage() {
             : `Saved "${res.key.name}" (${res.key.key_hint}), but test failed: ${res.testResult.message}`,
         });
       } else {
-        setBanner({ type: 'ok', text: `Gemini API key "${res.key.name}" saved encrypted.` });
+        setBanner({ type: 'ok', text: `API key "${res.key.name}" saved encrypted.` });
       }
     } catch (err) {
-      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Failed to add Gemini API key.' });
+      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Failed to add API key.' });
     } finally {
       setAddingKey(false);
     }
@@ -231,30 +302,38 @@ export function SettingsPage() {
 
   const handleTestCrawl4AI = async () => {
     setBanner(null);
-    const res = await apiFetch<{ ok: boolean; message: string }>('/api/settings/test-crawl4ai', {
-      method: 'POST',
-      body: JSON.stringify({
-        baseUrl: crawl4aiBaseUrl.trim() || undefined,
-        apiToken: crawl4aiApiToken.trim() || undefined,
-      }),
-    });
-    setCrawl4aiApiToken('');
-    await load();
-    setBanner({ type: res.ok ? 'ok' : 'err', text: res.message });
+    try {
+      const res = await apiFetch<{ ok: boolean; message: string }>('/api/settings/test-crawl4ai', {
+        method: 'POST',
+        body: JSON.stringify({
+          baseUrl: crawl4aiBaseUrl.trim() || undefined,
+          apiToken: crawl4aiApiToken.trim() || undefined,
+        }),
+      });
+      setCrawl4aiApiToken('');
+      await load();
+      setBanner({ type: res.ok ? 'ok' : 'err', text: res.message });
+    } catch (err) {
+      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Crawl4AI test failed.' });
+    }
   };
 
   const handleTestDiscord = async () => {
     setBanner(null);
-    const res = await apiFetch<{ sent: boolean; error?: string }>('/api/settings/test-discord', {
-      method: 'POST',
-      body: JSON.stringify({ webhookUrl: discordWebhook.trim() || undefined }),
-    });
-    setDiscordWebhook('');
-    await load();
-    setBanner({
-      type: res.sent ? 'ok' : 'err',
-      text: res.sent ? 'Discord test alert delivered.' : res.error || 'Discord webhook test failed.',
-    });
+    try {
+      const res = await apiFetch<{ sent: boolean; error?: string }>('/api/settings/test-discord', {
+        method: 'POST',
+        body: JSON.stringify({ webhookUrl: discordWebhook.trim() || undefined }),
+      });
+      setDiscordWebhook('');
+      await load();
+      setBanner({
+        type: res.sent ? 'ok' : 'err',
+        text: res.sent ? 'Discord test alert delivered.' : res.error || 'Discord webhook test failed.',
+      });
+    } catch (err) {
+      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Discord webhook test failed.' });
+    }
   };
 
   const handleVerifySupabase = async () => {
@@ -320,7 +399,7 @@ export function SettingsPage() {
       <div>
         <h1 className="text-xl font-semibold text-white tracking-tight">Settings & Infrastructure</h1>
         <p className="text-sm text-slate-400 mt-0.5">
-          Manage Multi-Gemini API keys, rotation pools, Supabase PostgreSQL, Crawl4AI, Discord webhooks, and team access.
+          Manage universal AI provider API keys, rotation pools, Supabase PostgreSQL, Crawl4AI, Discord webhooks, and team access.
         </p>
       </div>
 
@@ -344,13 +423,13 @@ export function SettingsPage() {
         </div>
         <div className="grid grid-cols-1 sm:grid-cols-3 gap-4 pt-2">
           <div className="border border-slate-800/70 rounded-lg p-3.5">
-            <div className="text-slate-400">Google Gemini API Pool</div>
+            <div className="text-slate-400">Universal AI Key Pool</div>
             <div className={`mt-1 font-medium ${data?.settings.geminiConfigured ? 'text-emerald-400' : 'text-amber-400'}`}>
               {data?.settings.geminiConfigured
                 ? `${keys.filter((k) => k.is_enabled).length} workspace key(s)${
                     geminiKeysData?.envKeyConfigured ? ' + env fallback ready' : ' active'
                   }`
-                : 'No enabled Gemini API key configured'}
+                : 'No enabled AI API key configured'}
             </div>
             <div className="text-[11px] text-slate-500 mt-1">
               Encrypted server-side with AES-256-GCM; never exposed to browser clients.
@@ -371,16 +450,16 @@ export function SettingsPage() {
         </div>
       </div>
 
-      {/* Gemini API Key Management */}
+      {/* Universal AI Provider & API Key Management */}
       <div className="bg-[#0B101E] border border-slate-800/80 rounded-lg p-5 space-y-5 text-xs">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
             <div className="flex items-center gap-2 text-sm font-semibold text-white">
               <KeyRound className="w-4 h-4 text-blue-400" />
-              <h2>Gemini API Key Management</h2>
+              <h2>Universal AI Provider & API Key Management</h2>
             </div>
             <p className="text-slate-400 mt-1 max-w-3xl leading-relaxed">
-              Connect multiple Gemini API keys from Google AI Studio across separate Google Cloud projects. Requests rotate across eligible keys and automatically enter project-scoped cooldown on HTTP 429 or 503 errors.
+              Connect any API key across Google Gemini, OpenAI, Anthropic Claude, OpenRouter, Groq, DeepSeek, or custom OpenAI-compatible endpoints. Requests rotate across eligible keys and automatically enter scoped cooldown on HTTP 429 or 503 errors.
             </p>
           </div>
           <div className="text-right font-mono tabular-nums text-[11px] text-slate-400">
@@ -395,32 +474,70 @@ export function SettingsPage() {
         <form onSubmit={handleAddGeminiKey} className="border border-slate-800/70 rounded-lg bg-[#060913] p-4 space-y-3">
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
             <div>
+              <label className="block text-slate-400 mb-1">Provider</label>
+              <select
+                value={newKeyProvider}
+                onChange={(e) => handleProviderChange(e.target.value as AIProvider)}
+                className="w-full bg-[#0B101E] border border-slate-800 rounded-lg px-3 py-2 text-white"
+              >
+                {AI_PROVIDERS.map((p) => (
+                  <option key={p.id} value={p.id}>
+                    {p.label}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div>
               <label className="block text-slate-400 mb-1">Custom Key Name</label>
               <input
                 required
                 value={newKeyName}
                 onChange={(e) => setNewKeyName(e.target.value)}
-                placeholder="e.g. Project Alpha Key"
+                placeholder="e.g. OpenAI Primary or Groq Free"
                 className="w-full bg-[#0B101E] border border-slate-800 rounded-lg px-3 py-2 text-white"
               />
             </div>
             <div>
-              <label className="block text-slate-400 mb-1">Gemini API Key</label>
+              <label className="block text-slate-400 mb-1">API Key</label>
               <input
                 type="password"
                 required
                 value={newKeySecret}
                 onChange={(e) => setNewKeySecret(e.target.value)}
-                placeholder="AIza..."
+                placeholder={AI_PROVIDERS.find((p) => p.id === newKeyProvider)?.keyPlaceholder || 'API key...'}
+                className="w-full bg-[#0B101E] border border-slate-800 rounded-lg px-3 py-2 text-white font-mono"
+              />
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+            <div>
+              <label className="block text-slate-400 mb-1">
+                API Base URL {newKeyProvider === 'custom' ? '(Required)' : '(Auto-filled / Editable)'}
+              </label>
+              <input
+                required={newKeyProvider === 'custom'}
+                value={newKeyBaseUrl}
+                onChange={(e) => setNewKeyBaseUrl(e.target.value)}
+                placeholder="https://api.openai.com/v1"
                 className="w-full bg-[#0B101E] border border-slate-800 rounded-lg px-3 py-2 text-white font-mono"
               />
             </div>
             <div>
-              <label className="block text-slate-400 mb-1">Google Cloud Project ID (Optional)</label>
+              <label className="block text-slate-400 mb-1">Default Model (Optional)</label>
+              <input
+                value={newKeyDefaultModel}
+                onChange={(e) => setNewKeyDefaultModel(e.target.value)}
+                placeholder={AI_PROVIDERS.find((p) => p.id === newKeyProvider)?.modelPlaceholder || 'model-id'}
+                className="w-full bg-[#0B101E] border border-slate-800 rounded-lg px-3 py-2 text-white font-mono"
+              />
+            </div>
+            <div>
+              <label className="block text-slate-400 mb-1">Project / Account Label (Optional)</label>
               <input
                 value={newKeyProject}
                 onChange={(e) => setNewKeyProject(e.target.value)}
-                placeholder="e.g. glide-prod-1 (for shared quota grouping)"
+                placeholder="e.g. gcp-prod-1 or team-account"
                 className="w-full bg-[#0B101E] border border-slate-800 rounded-lg px-3 py-2 text-white font-mono"
               />
             </div>
@@ -441,12 +558,12 @@ export function SettingsPage() {
               className="px-4 py-2 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-medium rounded-lg inline-flex items-center gap-2 whitespace-nowrap"
             >
               <KeyRound className="w-3.5 h-3.5" />
-              <span>{addingKey ? 'Encrypting & Testing...' : 'Add Gemini API Key'}</span>
+              <span>{addingKey ? 'Encrypting & Testing...' : 'Add API Key'}</span>
             </button>
           </div>
         </form>
 
-        {/* Transparency notice about GCP Project IDs */}
+        {/* Transparency notice about Project/Account Labels */}
         <p className="text-[11px] text-slate-400 leading-relaxed">
           {geminiKeysData?.projectMetadataNote}
         </p>
@@ -456,8 +573,8 @@ export function SettingsPage() {
           <table className="w-full text-left text-xs">
             <thead>
               <tr className="border-b border-slate-800/80 text-slate-400 bg-[#060913]/70">
-                <th className="py-2.5 px-3 font-medium">Name & Key</th>
-                <th className="py-2.5 px-3 font-medium">Google Cloud Project</th>
+                <th className="py-2.5 px-3 font-medium">Name & Provider</th>
+                <th className="py-2.5 px-3 font-medium">Project / Scope</th>
                 <th className="py-2.5 px-3 font-medium">Status</th>
                 <th className="py-2.5 px-3 font-medium">Supported Models</th>
                 <th className="py-2.5 px-3 font-medium text-right">Usage / 429s</th>
@@ -468,7 +585,7 @@ export function SettingsPage() {
               {keys.length === 0 ? (
                 <tr>
                   <td colSpan={6} className="py-8 px-4 text-center text-slate-500">
-                    No workspace Gemini API keys added yet.
+                    No workspace AI API keys added yet.
                     {geminiKeysData?.envKeyConfigured
                       ? ` Requests currently fall back to server environment GEMINI_API_KEY (${geminiKeysData.envKeyHint}).`
                       : ' Add at least one key above to enable AI Research, Copywriting, and Reply Classification.'}
@@ -490,8 +607,18 @@ export function SettingsPage() {
                   return (
                     <tr key={k.id} className="align-top">
                       <td className="py-3 px-3">
-                        <div className="font-medium text-white">{k.name}</div>
+                        <div className="flex items-center gap-2">
+                          <span className="font-medium text-white">{k.name}</span>
+                          <span className="px-1.5 py-0.5 rounded bg-blue-500/15 border border-blue-500/30 text-[10px] font-mono uppercase text-blue-300">
+                            {k.provider || 'gemini'}
+                          </span>
+                        </div>
                         <div className="font-mono text-slate-400 mt-0.5">{k.key_hint}</div>
+                        {k.base_url && (
+                          <div className="font-mono text-[10px] text-slate-500 mt-0.5 truncate max-w-[230px]">
+                            {k.base_url}
+                          </div>
+                        )}
                       </td>
                       <td className="py-3 px-3">
                         {editingProjectKeyId === k.id ? (

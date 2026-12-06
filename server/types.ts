@@ -37,6 +37,17 @@ export type UsageAgentSlug = AgentSlug | 'knowledge_embedding' | 'system_test';
 export type GeminiKeyStatus = 'untested' | 'active' | 'rate_limited' | 'error' | 'disabled';
 export type AgentKeyPoolMode = 'all_eligible' | 'specific_keys';
 
+export type AIProvider =
+  | 'gemini'
+  | 'openai'
+  | 'anthropic'
+  | 'openrouter'
+  | 'groq'
+  | 'deepseek'
+  | 'custom';
+
+export type AgentProviderSetting = 'auto' | AIProvider;
+
 export type ReplyClassification =
   | 'Interested'
   | 'Positive'
@@ -333,7 +344,9 @@ export interface AgentConfiguration {
   id: string;
   organization_id: string;
   agent_id: string;
+  provider: AgentProviderSetting;
   model: string;
+  fallback_provider: AgentProviderSetting;
   fallback_model: string;
   key_pool_mode: AgentKeyPoolMode;
   assigned_key_ids: string[];
@@ -365,6 +378,9 @@ export interface GeminiApiKey {
   id: string;
   organization_id: string;
   name: string;
+  provider: AIProvider;
+  base_url: string;
+  default_model: string;
   key_enc: string;
   key_fingerprint: string;
   key_hint: string;
@@ -410,6 +426,7 @@ export interface GeminiUsageLog {
   organization_id: string;
   key_id: string | null;
   key_name: string;
+  provider: AIProvider;
   google_cloud_project: string;
   agent_slug: UsageAgentSlug;
   model: string;

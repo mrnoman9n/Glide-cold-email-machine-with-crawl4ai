@@ -103,7 +103,7 @@ export function KnowledgeBasePage() {
     setBanner(null);
     try {
       const res = await apiFetch<{ chunks: number }>(`/api/knowledge/${id}/reindex`, { method: 'POST' });
-      setBanner(`Embedded ${res.chunks} semantic vector chunk(s) using gemini-embedding-2.`);
+      setBanner(`Indexed ${res.chunks} Knowledge Base chunk(s).`);
       await load();
     } catch (err) {
       setBanner(err instanceof Error ? err.message : 'Reindexing failed.');
@@ -111,8 +111,13 @@ export function KnowledgeBasePage() {
   };
 
   const handleDelete = async (id: string) => {
-    await apiFetch(`/api/knowledge/${id}`, { method: 'DELETE' });
-    await load();
+    setBanner(null);
+    try {
+      await apiFetch(`/api/knowledge/${id}`, { method: 'DELETE' });
+      await load();
+    } catch (err) {
+      setBanner(err instanceof Error ? err.message : 'Delete failed.');
+    }
   };
 
   const handleSemanticSearch = async (e: React.FormEvent) => {
@@ -176,7 +181,7 @@ export function KnowledgeBasePage() {
 
       {/* Semantic Retrieval Sandbox */}
       <div className="bg-[#0B101E] border border-slate-800/80 rounded-lg p-5 space-y-3">
-        <div className="text-xs font-semibold text-white">Semantic Vector Retrieval Tester (pgvector / gemini-embedding-2)</div>
+        <div className="text-xs font-semibold text-white">Knowledge Base Retrieval Tester (Neural Embeddings / Local Fallback)</div>
         <form onSubmit={handleSemanticSearch} className="flex gap-2">
           <div className="relative flex-1">
             <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-2.5" />

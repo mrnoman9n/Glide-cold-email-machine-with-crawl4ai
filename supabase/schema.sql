@@ -306,7 +306,9 @@ CREATE TABLE IF NOT EXISTS agent_configurations (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
   agent_id UUID NOT NULL UNIQUE REFERENCES ai_agents(id) ON DELETE CASCADE,
+  provider TEXT NOT NULL DEFAULT 'auto',
   model TEXT NOT NULL DEFAULT 'gemini-4-hydrogen',
+  fallback_provider TEXT NOT NULL DEFAULT 'auto',
   fallback_model TEXT NOT NULL DEFAULT 'gemini-3.1-flash-lite',
   key_pool_mode TEXT NOT NULL DEFAULT 'all_eligible' CHECK (key_pool_mode IN ('all_eligible', 'specific_keys')),
   assigned_key_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
@@ -405,11 +407,14 @@ CREATE TABLE IF NOT EXISTS learning_insights (
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
--- 25. Multi-Gemini API Keys (AES-256-GCM encrypted at rest)
+-- 25. Universal AI API Keys (AES-256-GCM encrypted at rest)
 CREATE TABLE IF NOT EXISTS gemini_api_keys (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
   name TEXT NOT NULL,
+  provider TEXT NOT NULL DEFAULT 'gemini',
+  base_url TEXT NOT NULL DEFAULT '',
+  default_model TEXT NOT NULL DEFAULT '',
   key_enc TEXT NOT NULL,
   key_fingerprint TEXT NOT NULL,
   key_hint TEXT NOT NULL,
@@ -442,12 +447,13 @@ CREATE TABLE IF NOT EXISTS gemini_rate_limits (
   UNIQUE (organization_id, project_scope, model)
 );
 
--- 27. Gemini API Usage Telemetry Logs
+-- 27. AI API Usage Telemetry Logs
 CREATE TABLE IF NOT EXISTS gemini_usage_logs (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
   key_id TEXT,
   key_name TEXT NOT NULL,
+  provider TEXT NOT NULL DEFAULT 'gemini',
   google_cloud_project TEXT NOT NULL DEFAULT '',
   agent_slug TEXT NOT NULL,
   model TEXT NOT NULL,
