@@ -381,9 +381,28 @@ export async function researchLeadWebsite(
       throw new Error(`Crawl4AI could not extract readable content from ${targetUrl}.`);
     }
 
-    const combinedMarkdown = scrapedPages
+    const rawCombinedMarkdown = scrapedPages
       .map((p) => `### SOURCE: ${p.url}\n\n${p.markdown}`)
       .join('\n\n---\n\n');
+
+    // Clean, sanitize and limit content to ~18,000 characters (~4,500 tokens) to safely stay below Groq 8,000 TPM limit
+    let combinedMarkdown = rawCombinedMarkdown
+      .replace(/<nav[\s\S]*?>[\s\S]*?<\/nav>/gi, ' ')
+      .replace(/<footer[\s\S]*?>[\s\S]*?<\/footer>/gi, ' ')
+      .replace(/<script[\s\S]*?>[\s\S]*?<\/script>/gi, ' ')
+      .replace(/<style[\s\S]*?>[\s\S]*?<\/style>/gi, ' ')
+      .replace(/<svg[\s\S]*?>[\s\S]*?<\/svg>/gi, ' ')
+      .replace(/cookie consent|accept all cookies|privacy policy|terms of service|all rights reserved/gi, ' ')
+      .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '$1')
+      .replace(/[ \t]+/g, ' ')
+      .replace(/\n\s*\n\s*\n/g, '\n\n')
+      .trim();
+
+    if (combinedMarkdown.length > 18000) {
+      const head = combinedMarkdown.slice(0, 13000);
+      const tail = combinedMarkdown.slice(combinedMarkdown.length - 5000);
+      combinedMarkdown = `${head}\n\n[...truncated for token budget safety...]\n\n${tail}`;
+    }
 
     const analysis = await runResearchAnalysis(
       organizationId,

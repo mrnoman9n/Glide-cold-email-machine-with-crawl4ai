@@ -622,12 +622,13 @@ async function invokeOpenAICompatibleModel(
     headers['X-Title'] = 'GLIDE AI';
   }
 
-  const sendOnce = async (useResponseFormat: boolean) => {
+  const sendOnce = async (useResponseFormat: boolean, currentPrompt = params.prompt) => {
     const body: Record<string, unknown> = {
       model: params.model,
+      max_completion_tokens: 1024,
       messages: [
         { role: 'system', content: systemText },
-        { role: 'user', content: params.prompt },
+        { role: 'user', content: currentPrompt },
       ],
     };
     if (params.temperature !== undefined && !/^o[134]/i.test(params.model)) {
@@ -646,6 +647,10 @@ async function invokeOpenAICompatibleModel(
 
     if (!res.ok) {
       const txt = await res.text();
+      // If HTTP 413 (Request Too Large), throw specialized error to trigger auto-truncation retry
+      if (res.status === 413 || /413|too large|TPM|tokens per minute/i.test(txt)) {
+        throw new HttpStatusError(413, `${candidate.provider} 413 Request Too Large / TPM limit exceeded: ${txt.slice(0, 200)}`);
+      }
       throw new HttpStatusError(res.status, `${candidate.provider} returned ${res.status}: ${txt.slice(0, 260)}`);
     }
 
@@ -665,6 +670,12 @@ async function invokeOpenAICompatibleModel(
   try {
     return await sendOnce(params.responseFormat === 'json');
   } catch (err) {
+    // If Groq or proxy returned 413 Request Too Large / TPM limit error, auto-truncate prompt by 40% and retry once
+    if (err instanceof HttpStatusError && err.status === 413) {
+      const reducedPrompt = params.prompt.slice(0, Math.floor(params.prompt.length * 0.6));
+      console.warn(`[AI] Caught 413 Request Too Large. Automatically reducing input prompt length from ${params.prompt.length} to ${reducedPrompt.length} chars and retrying.`);
+      return await sendOnce(params.responseFormat === 'json', reducedPrompt);
+    }
     // Some OpenAI-compatible endpoints / models reject response_format: json_object with HTTP 400
     if (
       params.responseFormat === 'json' &&

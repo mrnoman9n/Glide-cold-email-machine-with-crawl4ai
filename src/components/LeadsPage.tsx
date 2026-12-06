@@ -428,6 +428,25 @@ export function LeadsPage({ refreshSignal }: LeadsPageProps) {
               <Send className="w-3 h-3" />
               <span>Assign to Campaign</span>
             </button>
+            <button
+              onClick={async () => {
+                if (!window.confirm(`Are you sure you want to delete ${selectedIds.length} selected lead(s)?`)) return;
+                try {
+                  for (const id of selectedIds) {
+                    await apiFetch(`/api/leads/${id}`, { method: 'DELETE' });
+                  }
+                  setLeads((prev) => prev.filter((l) => !selectedIds.includes(l.id)));
+                  setSelectedIds([]);
+                  setBanner({ type: 'ok', text: `Successfully deleted selected leads.` });
+                } catch (err) {
+                  setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Bulk delete failed.' });
+                }
+              }}
+              className="px-3 py-1.5 text-xs font-medium bg-rose-950/80 hover:bg-rose-900 border border-rose-500/40 text-rose-200 rounded-lg flex items-center gap-1.5 whitespace-nowrap"
+            >
+              <Trash2 className="w-3 h-3 text-rose-300" />
+              <span>Delete Selected</span>
+            </button>
           </div>
         )}
       </div>
