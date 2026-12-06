@@ -3,6 +3,7 @@ import {
   BarChart3,
   BookOpen,
   Bot,
+  History,
   Inbox,
   LayoutDashboard,
   LogOut,
@@ -19,6 +20,7 @@ import { AgentStudioPage } from './components/AgentStudioPage.tsx';
 import { AnalyticsPage, SuppressionPage } from './components/AnalyticsSuppressionPage.tsx';
 import { AuthGate } from './components/AuthGate.tsx';
 import { CampaignsPage } from './components/CampaignsPage.tsx';
+import { EmailHistoryPage } from './components/EmailHistoryPage.tsx';
 import { InboxPage } from './components/InboxPage.tsx';
 import { KnowledgeBasePage } from './components/KnowledgeBasePage.tsx';
 import { LeadsPage } from './components/LeadsPage.tsx';
@@ -39,6 +41,7 @@ const NAV_SECTIONS: Array<{
       { key: 'overview', label: 'Overview', icon: LayoutDashboard },
       { key: 'leads', label: 'Leads', icon: Users },
       { key: 'campaigns', label: 'Campaigns', icon: Send },
+      { key: 'history', label: 'Email History', icon: History },
       { key: 'inbox', label: 'Unified Inbox', icon: Inbox },
     ],
   },
@@ -317,6 +320,7 @@ export default function App() {
           )}
           {activePage === 'leads' && <LeadsPage refreshSignal={refreshSignal} />}
           {activePage === 'campaigns' && <CampaignsPage refreshSignal={refreshSignal} />}
+          {activePage === 'history' && <EmailHistoryPage refreshSignal={refreshSignal} />}
           {activePage === 'inbox' && <InboxPage refreshSignal={refreshSignal} />}
           {activePage === 'mailboxes' && <MailboxesPage refreshSignal={refreshSignal} />}
           {activePage === 'knowledge' && <KnowledgeBasePage />}

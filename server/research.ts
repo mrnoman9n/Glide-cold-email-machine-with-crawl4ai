@@ -301,12 +301,23 @@ export async function testCrawl4AIConnection(
   }
 }
 
-export async function researchLeadWebsite(organizationId: string, leadId: string): Promise<LeadResearch> {
+export async function researchLeadWebsite(
+  organizationId: string,
+  leadId: string,
+  options?: { force?: boolean }
+): Promise<LeadResearch> {
   const lead = await db.getLead(organizationId, leadId);
   if (!lead) throw new Error('Lead not found.');
   if (!lead.website) {
     await db.updateLead(organizationId, leadId, { research_status: 'skipped' });
     throw new Error('Lead has no website URL to crawl.');
+  }
+
+  if (!options?.force && lead.research_status === 'completed') {
+    const existingResearch = await db.getLeadResearch(organizationId, leadId);
+    if (existingResearch) {
+      return existingResearch;
+    }
   }
 
   const parsedUrl = validateExternalHttpUrl(lead.website);

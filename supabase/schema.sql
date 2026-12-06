@@ -128,6 +128,13 @@ CREATE TABLE IF NOT EXISTS campaigns (
   track_opens BOOLEAN NOT NULL DEFAULT FALSE,
   auto_reply_policy TEXT NOT NULL DEFAULT 'manual_approval' CHECK (auto_reply_policy IN ('manual_approval', 'notify_only')),
   ab_testing_mode TEXT NOT NULL DEFAULT 'auto_ai_decide' CHECK (ab_testing_mode IN ('auto_ai_decide', 'ab_split_rotate')),
+  autonomous_approval BOOLEAN NOT NULL DEFAULT TRUE,
+  min_quality_score INTEGER NOT NULL DEFAULT 75,
+  max_regeneration_attempts INTEGER NOT NULL DEFAULT 2,
+  variation_count INTEGER NOT NULL DEFAULT 3 CHECK (variation_count IN (2, 3)),
+  auto_send BOOLEAN NOT NULL DEFAULT TRUE,
+  priority INTEGER NOT NULL DEFAULT 5,
+  ab_testing_guidelines TEXT NOT NULL DEFAULT '',
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -151,16 +158,18 @@ CREATE TABLE IF NOT EXISTS campaign_leads (
   campaign_id UUID NOT NULL REFERENCES campaigns(id) ON DELETE CASCADE,
   lead_id UUID NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
   current_step INTEGER NOT NULL DEFAULT 1,
-  status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'copy_generating', 'scheduled', 'in_sequence', 'replied', 'completed', 'bounced', 'unsubscribed', 'suppressed', 'paused')),
+  status TEXT NOT NULL DEFAULT 'queued' CHECK (status IN ('queued', 'waiting_eligibility', 'copy_generating', 'scheduled', 'in_sequence', 'replied', 'completed', 'bounced', 'unsubscribed', 'suppressed', 'paused', 'needs_attention')),
   assigned_mailbox_id UUID REFERENCES mailboxes(id) ON DELETE SET NULL,
   next_send_at TIMESTAMPTZ,
   last_sent_at TIMESTAMPTZ,
+  attention_reason TEXT NOT NULL DEFAULT '',
+  regeneration_count INTEGER NOT NULL DEFAULT 0,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   UNIQUE (campaign_id, lead_id)
 );
 
--- 10. Email Variations (3 AI-generated A/B/C variations + QC scoring per step)
+-- 10. Email Variations (AI-generated A/B/C variations + QC scoring per step)
 CREATE TABLE IF NOT EXISTS email_variations (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
@@ -173,6 +182,8 @@ CREATE TABLE IF NOT EXISTS email_variations (
   body TEXT NOT NULL,
   score INTEGER NOT NULL DEFAULT 0,
   evaluation_notes TEXT NOT NULL DEFAULT '',
+  evaluation_breakdown JSONB,
+  selection_reason TEXT NOT NULL DEFAULT '',
   is_selected BOOLEAN NOT NULL DEFAULT FALSE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   UNIQUE (campaign_lead_id, step_number, variation_index)
@@ -193,6 +204,12 @@ CREATE TABLE IF NOT EXISTS scheduled_emails (
   body TEXT NOT NULL,
   scheduled_for_utc TIMESTAMPTZ NOT NULL,
   status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'processing', 'sent', 'failed', 'cancelled')),
+  approval_status TEXT NOT NULL DEFAULT 'approved' CHECK (approval_status IN ('approved', 'pending_review', 'rejected')),
+  approved_by TEXT CHECK (approved_by IN ('ai_autonomous', 'manual')),
+  approved_at TIMESTAMPTZ,
+  quality_score INTEGER NOT NULL DEFAULT 0,
+  selection_reason TEXT NOT NULL DEFAULT '',
+  sent_snapshot JSONB,
   idempotency_key TEXT NOT NULL UNIQUE,
   unsubscribe_token TEXT NOT NULL UNIQUE,
   retry_count INTEGER NOT NULL DEFAULT 0,

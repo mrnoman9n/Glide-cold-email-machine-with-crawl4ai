@@ -2,6 +2,7 @@ export type PageKey =
   | 'overview'
   | 'leads'
   | 'campaigns'
+  | 'history'
   | 'inbox'
   | 'mailboxes'
   | 'knowledge'
@@ -86,6 +87,30 @@ export interface SafeMailbox {
   has_imap_password: boolean;
 }
 
+export interface EvaluationBreakdown {
+  personalization: number;
+  research_accuracy: number;
+  relevance: number;
+  natural_language: number;
+  subject_quality: number;
+  clarity: number;
+  value_proposition: number;
+  cta_quality: number;
+  spam_risk_safety: number;
+  compliance: number;
+  compliance_passed: boolean;
+  issues: string[];
+}
+
+export interface SentEmailSnapshot {
+  subject: string;
+  body: string;
+  mailbox_email: string;
+  sent_at: string;
+  variant_code: VariantCode;
+  message_id: string;
+}
+
 export interface Campaign {
   id: string;
   name: string;
@@ -101,6 +126,13 @@ export interface Campaign {
   track_opens: boolean;
   auto_reply_policy: 'manual_approval' | 'notify_only';
   ab_testing_mode: AbTestingMode;
+  autonomous_approval: boolean;
+  min_quality_score: number;
+  max_regeneration_attempts: number;
+  variation_count: number;
+  auto_send: boolean;
+  priority: number;
+  ab_testing_guidelines: string;
   leads_count?: number;
   sent_count?: number;
   replies_count?: number;
@@ -128,6 +160,8 @@ export interface EmailVariation {
   body: string;
   score: number;
   evaluation_notes: string;
+  evaluation_breakdown: EvaluationBreakdown | null;
+  selection_reason: string;
   is_selected: boolean;
 }
 
@@ -140,6 +174,8 @@ export interface CampaignLeadDetail {
   assigned_mailbox_id: string | null;
   next_send_at: string | null;
   last_sent_at: string | null;
+  attention_reason?: string;
+  regeneration_count?: number;
   lead: Lead | null;
   variations: EmailVariation[];
 }
@@ -147,6 +183,7 @@ export interface CampaignLeadDetail {
 export interface ScheduledEmail {
   id: string;
   campaign_id: string;
+  campaign_lead_id?: string;
   lead_id: string;
   mailbox_id: string | null;
   step_number: number;
@@ -156,9 +193,72 @@ export interface ScheduledEmail {
   body: string;
   scheduled_for_utc: string;
   status: 'pending' | 'processing' | 'sent' | 'failed' | 'cancelled';
+  approval_status?: 'approved' | 'pending_review' | 'rejected';
+  approved_by?: 'ai_autonomous' | 'manual' | null;
+  approved_at?: string | null;
+  quality_score?: number;
+  selection_reason?: string;
+  sent_snapshot?: SentEmailSnapshot | null;
   retry_count: number;
   last_error: string;
   sent_at: string | null;
+}
+
+export interface CampaignMetrics {
+  total_leads: number;
+  research_completed: number;
+  research_pending: number;
+  waiting_for_eligibility: number;
+  needs_attention: number;
+  emails_generated: number;
+  ai_approved: number;
+  pending_manual_review: number;
+  scheduled_for_sending: number;
+  sent_today: number;
+  remaining_daily_capacity: number;
+  queued_for_tomorrow: number;
+  failed_emails: number;
+  replies: number;
+  interested_prospects: number;
+}
+
+export interface EmailHistoryItem extends ScheduledEmail {
+  lead_name: string;
+  lead_email: string;
+  company_name: string;
+  campaign_name: string;
+  mailbox_email: string;
+}
+
+export interface LeadDetailResponse {
+  lead: Lead;
+  research: LeadResearch | null;
+  campaignLeads: Array<{
+    id: string;
+    campaign_id: string;
+    lead_id: string;
+    current_step: number;
+    status: string;
+    assigned_mailbox_id: string | null;
+    next_send_at: string | null;
+    last_sent_at: string | null;
+    attention_reason: string;
+    regeneration_count: number;
+    campaign_name: string;
+    campaign_status: string;
+  }>;
+  variations: EmailVariation[];
+  scheduledEmails: EmailHistoryItem[];
+  activityLogs: Array<{
+    id: string;
+    entity_type: string;
+    entity_id: string;
+    action: string;
+    summary: string;
+    level: 'info' | 'warning' | 'error';
+    created_at: string;
+  }>;
+  conversations: Array<Conversation & { messages: Message[] }>;
 }
 
 export interface Conversation {
@@ -355,12 +455,17 @@ export interface VariantPerformance {
   variant_code: VariantCode;
   framework_name: string;
   sent: number;
+  delivered: number;
   opens: number;
   replies: number;
   positive_replies: number;
+  negative_replies: number;
   bounces: number;
   reply_rate: number;
   positive_rate: number;
+  bounce_rate: number;
+  is_statistically_significant: boolean;
+  min_sample_size: number;
 }
 
 export interface SafeGeminiApiKey {

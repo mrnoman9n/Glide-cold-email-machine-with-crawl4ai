@@ -8,6 +8,7 @@ import type {
   AIProvider,
   Campaign,
   EmailSequenceStep,
+  EvaluationBreakdown,
   GeminiApiKey,
   GeminiRateLimit,
   Lead,
@@ -19,6 +20,18 @@ import type {
   VariantCode,
 } from './types.ts';
 import { broadcastToOrg } from './ws.ts';
+
+export type TestAiProviderFn = (input: {
+  agentSlug: UsageAgentSlug;
+  operation: string;
+  prompt: string;
+  systemInstruction: string;
+}) => Promise<string> | string;
+
+let testAiProvider: TestAiProviderFn | null = null;
+export function setTestAiProvider(fn: TestAiProviderFn | null): void {
+  testAiProvider = fn;
+}
 
 export const SUGGESTED_MODELS_BY_PROVIDER: Record<AIProvider, string[]> = {
   gemini: [
@@ -890,8 +903,19 @@ async function executeAiWithRotation<T>(input: {
   maxRetries?: number;
   retryBackoffMs?: number;
   operation: string;
+  testPayload?: { prompt: string; systemInstruction: string };
   fn: (candidate: KeyCandidate, activeModel: string, isFallback: boolean) => Promise<T>;
 }): Promise<T> {
+  if (process.env.GLIDE_TEST_MODE === '1' && testAiProvider && input.testPayload) {
+    const mocked = await testAiProvider({
+      agentSlug: input.agentSlug,
+      operation: input.operation,
+      prompt: input.testPayload.prompt,
+      systemInstruction: input.testPayload.systemInstruction,
+    });
+    return mocked as unknown as T;
+  }
+
   const maxRetries = Math.min(5, Math.max(0, input.maxRetries ?? 2));
   const retryBackoffMs = Math.min(10000, Math.max(250, input.retryBackoffMs ?? 1200));
 
@@ -1716,6 +1740,7 @@ ${extractedMarkdown.slice(0, 28000)}`;
     maxRetries: runtime.maxRetries,
     retryBackoffMs: runtime.retryBackoffMs,
     operation: 'research_analysis',
+    testPayload: { prompt, systemInstruction: runtime.systemInstruction },
     fn: (candidate, activeModel) =>
       dispatchProviderModel(candidate, {
         model: activeModel,
@@ -1797,6 +1822,7 @@ export async function generateAndScoreVariations(
     campaign: Campaign;
     step: EmailSequenceStep;
     previousEmails: Array<{ step_number: number; subject: string; body: string }>;
+    previousCritique?: string;
   }
 ): Promise<
   Array<{
@@ -1807,23 +1833,37 @@ export async function generateAndScoreVariations(
     body: string;
     score: number;
     evaluation_notes: string;
+    evaluation_breakdown: EvaluationBreakdown;
+    selection_reason: string;
     is_selected: boolean;
   }>
 > {
   const copyRuntime = await getAgentRuntime(organizationId, 'copywriter');
   const qcRuntime = await getAgentRuntime(organizationId, 'quality_control');
 
+  const variationCount = input.campaign.variation_count === 2 ? 2 : 3;
   const knowledgeQuery = `${input.lead.industry} ${input.campaign.selected_services.join(' ')} ${input.research?.main_services.join(' ') || ''} ${input.step.angle_guidance}`;
   let knowledgeChunks: Array<{ chunk_text: string; similarity: number }> = [];
+  const allKbEntries = await db.listKnowledge(organizationId);
   try {
-    knowledgeChunks = await retrieveRelevantKnowledge(organizationId, knowledgeQuery, 5);
+    knowledgeChunks = await retrieveRelevantKnowledge(organizationId, knowledgeQuery, 6);
   } catch {
-    const fallbackEntries = await db.listKnowledge(organizationId);
-    knowledgeChunks = fallbackEntries.slice(0, 4).map((e) => ({
-      chunk_text: `${e.title}\n${e.content}`,
-      similarity: 0.5,
-    }));
+    knowledgeChunks = [];
   }
+  // Ensure any recently added or updated Knowledge Base entries immediately inform both generation and QC
+  const chunkTextSet = new Set(knowledgeChunks.map((c) => c.chunk_text));
+  for (const entry of allKbEntries.slice(0, 6)) {
+    const summaryBlock = `${entry.title} (${entry.category})\n${entry.content}`;
+    if (![...chunkTextSet].some((existing) => existing.includes(entry.title))) {
+      knowledgeChunks.push({ chunk_text: summaryBlock, similarity: 0.75 });
+      chunkTextSet.add(summaryBlock);
+    }
+  }
+
+  const kbBlock =
+    knowledgeChunks.length > 0
+      ? knowledgeChunks.slice(0, 8).map((k, idx) => `[KB #${idx + 1}] ${k.chunk_text}`).join('\n\n')
+      : 'No custom knowledge base entries uploaded yet; follow standard B2B respect and factual accuracy.';
 
   const [learnedRules, variantStats] = await Promise.all([
     db.listLearningInsights(organizationId, true),
@@ -1844,24 +1884,37 @@ export async function generateAndScoreVariations(
   const variantStatsBlock = variantStats
     .map(
       (v) =>
-        `Variant ${v.variant_code} (${v.framework_name}): sent=${v.sent}, replies=${v.replies} (${v.reply_rate}%), positive=${v.positive_replies} (${v.positive_rate}%), bounces=${v.bounces}`
+        `Variant ${v.variant_code} (${v.framework_name}): sent=${v.sent}, delivered=${v.delivered}, replies=${v.replies} (${v.reply_rate}%), positive=${v.positive_replies} (${v.positive_rate}%), negative=${v.negative_replies}, bounces=${v.bounces} (${v.bounce_rate}%), sample_sufficient=${v.is_statistically_significant ? 'yes' : `no (<${v.min_sample_size})`}`
     )
     .join('\n');
 
-  const copyPrompt = `Write 3 distinct, high-converting A/B/C cold email variations for Step ${input.step.step_number} of 4.
-Variation 1 MUST have variant_code="A" (Hyper-Personalized Research + Bottleneck Audit: personal opening, specific operational/website problem, real verified data/observations when available, why it matters, natural GLIDE Media intro, simple "you focus on jobs, we handle calls/follow-up" model, low-pressure CTA).
-Variation 2 MUST have variant_code="B" (Sharp AIDA / Operational Outcome).
-Variation 3 MUST have variant_code="C" (Ultra-Short Pattern Interrupt under 55 words).
+  const variationSpecs =
+    variationCount === 2
+      ? `Write 2 distinct A/B cold email variations for Step ${input.step.step_number} of 4:
+- Variation 1 MUST have variant_code="A" (Direct Outcome: Hyper-personalized research + genuine bottleneck audit + low-pressure close).
+- Variation 2 MUST have variant_code="B" (Value First: Sharp operational value-first observation with concrete trade-specific upside).`
+      : `Write 3 distinct A/B/C cold email variations for Step ${input.step.step_number} of 4:
+- Variation 1 MUST have variant_code="A" (Direct Outcome: Hyper-personalized research + genuine bottleneck audit + low-pressure close).
+- Variation 2 MUST have variant_code="B" (Value First: Sharp operational value-first observation with concrete trade-specific upside).
+- Variation 3 MUST have variant_code="C" (Operational Opportunity: Ultra-short pattern interrupt under 55 words highlighting an uncaptured operational trigger).`;
 
-PROSPECT:
-- First Name: ${input.lead.first_name || 'there'}
-- Last Name: ${input.lead.last_name}
-- Company: ${input.lead.company_name || 'your team'}
-- Industry: ${input.lead.industry || 'Home Services'}
-- Location: ${input.lead.location || input.lead.country}
-- Website: ${input.lead.website || 'Not provided'}
+  const copyPrompt = `${variationSpecs}
 
-VERIFIED PROSPECT RESEARCH:
+DECISION HIERARCHY (STRICT PRIORITY ORDER — NEVER VIOLATE HIGHER LEVELS FOR LOWER ONES):
+1. LEGAL & COMPLIANCE REQUIREMENTS: Follow CAN-SPAM, UK GDPR, and PECR. Never use deceptive headers or fake "Re:" on Step 1. Respect opt-out boundaries.
+2. GLOBAL SYSTEM SAFETY RULES: NEVER invent case studies, client names, fake customer results, guarantees, revenue promises, or unverified website claims. Never mention Crawl4AI, Semrush, scrapers, or internal AI tools.
+3. EXPLICIT USER OUTREACH GUIDELINES & KNOWLEDGE BASE (AUTHORITATIVE):
+${kbBlock}
+4. CAMPAIGN-SPECIFIC INSTRUCTIONS:
+- Campaign: ${input.campaign.name}
+- Target Audience: ${input.campaign.target_audience}
+- Services to highlight: ${input.campaign.selected_services.join(', ')}
+- A/B Testing Mode: ${input.campaign.ab_testing_mode}
+- A/B Testing Guidelines: ${input.campaign.ab_testing_guidelines || 'Optimize for genuine, relevant replies and clear differentiation across variants.'}
+- Step ${input.step.step_number} Subject Guidance: ${input.step.subject_guidance}
+- Step ${input.step.angle_guidance}
+5. VERIFIED PROSPECT RESEARCH:
+- Prospect: ${input.lead.first_name || 'there'} ${input.lead.last_name} | Company: ${input.lead.company_name || 'your team'} | Industry: ${input.lead.industry || 'Home Services'} | Location: ${input.lead.location || input.lead.country} | Website: ${input.lead.website || 'Not provided'}
 ${
   input.research
     ? `Overview: ${input.research.company_overview}
@@ -1874,40 +1927,27 @@ Opportunities: ${input.research.opportunities.join(' | ')}
 Personalization Angles: ${input.research.personalization_angles.join(' | ')}`
     : 'No website crawl report available. Keep observations general to their trade without pretending you read their website.'
 }
-
-CAMPAIGN CONTEXT:
-- Campaign: ${input.campaign.name}
-- A/B Testing Mode: ${input.campaign.ab_testing_mode}
-- Services to highlight: ${input.campaign.selected_services.join(', ')}
-- Step ${input.step.step_number} Subject Guidance: ${input.step.subject_guidance}
-- Step ${input.step.angle_guidance}
-
-PREVIOUS EMAILS IN THIS THREAD:
+6. AI-GENERATED RECOMMENDATIONS & THREAD CONTEXT:
+Previous Emails In Thread:
 ${
   input.previousEmails.length > 0
     ? input.previousEmails.map((p) => `Step ${p.step_number} Subject: ${p.subject}\nBody:\n${p.body}`).join('\n---\n')
-    : 'None (this is the initial email).'
+    : 'None (initial email).'
+}
+Auto-Learned Insights:
+${learnedRulesBlock}
+Historical Variant Stats:
+${variantStatsBlock}
+${
+  input.previousCritique
+    ? `\nPREVIOUS QUALITY CONTROL REJECTION CRITIQUE — YOU MUST RESOLVE ALL POINTS BELOW:\n${input.previousCritique}`
+    : ''
 }
 
-AUTO-LEARNED RULES & MISTAKES TO AVOID (MANDATORY):
-${learnedRulesBlock}
-
-HISTORICAL A/B VARIANT PERFORMANCE:
-${variantStatsBlock}
-
-RETRIEVED GLIDE MEDIA KNOWLEDGE BASE & COPYWRITING PLAYBOOK:
-${knowledgeChunks.map((k, idx) => `[KB #${idx + 1}] ${k.chunk_text}`).join('\n\n')}
-
-Strict Copy & Subject Line Constraints:
-- NEVER write an email simply to promote GLIDE Media. Start by showing you understand the prospect's business, point out a genuine operational or website problem, explain why it costs them jobs, and naturally introduce how GLIDE Media helps—like one business owner talking to another, not a marketing agency.
-- AVOID THE WORD "AI" in contractor-facing email bodies and subject lines unless explicitly requested; use plain trade terms (after-hours call answering, missed-call text-back, 24/7 receptionist coverage, live booking).
-- NON-VIDEO WORKFLOW: Never offer a video, Loom, or video walkthrough. Offer a quick text example, a live test call number to try, or a simple "Let me know what you think." / "Worth a quick look?".
-- 50 to 100 words per email body (under 55 words for Variant C). Plain prose paragraphs only—no HTML tags, no bullet lists, no excessive colons. Skip "Hi, my name is..." self-intros.
-- Use real verified numbers/observations from research or notes when present; NEVER invent stats, competitor metrics, or fake testimonials.
-- Never mention research/SEO/AI tools (Semrush, Crawl4AI, Gemini, or scrapers) or generic buzzwords ("cutting-edge", "synergy", "leverage", "AI automation solutions").
-- SUBJECT LINE RULES (30-50 chars max, mobile-safe, Body Line 1 MUST connect immediately to the subject):
-  * On Step 1, NEVER use fake "Re:" / "Re: our thread", marketing jargon, generic greetings ("Let's connect"), fake urgency ("Urgent", "Time-sensitive"), ALL CAPS, or exclamation marks.
-  * Test 3 distinct high-reply subject styles: Variant A = question about company / company + gap ("question about [Company]" or "[Company] after-hours calls"), Variant B = first-name or operational hook ("[FirstName], missed calls after 5" or "dispatch coverage at [Company]"), Variant C = ultra-short lowercase open loop ("quick question" or "after-hours calls?").`;
+Formatting & Tone Constraints:
+- Start by showing genuine understanding of the prospect's business, point out a concrete operational/website problem, explain why it matters, and naturally introduce how we help.
+- Plain prose paragraphs only (50-100 words for A/B, under 55 words for C). No HTML tags, no bullet lists, no fabricated metrics/case studies.
+- Subject lines 30-50 chars max, mobile-safe, Body Line 1 must connect immediately to the subject.`;
 
   const copySchemaHint = `{
   "variations": [
@@ -1933,6 +1973,7 @@ Strict Copy & Subject Line Constraints:
     maxRetries: copyRuntime.maxRetries,
     retryBackoffMs: copyRuntime.retryBackoffMs,
     operation: 'generate_variations',
+    testPayload: { prompt: copyPrompt, systemInstruction: copyRuntime.systemInstruction },
     fn: (candidate, activeModel) =>
       dispatchProviderModel(candidate, {
         model: activeModel,
@@ -1974,29 +2015,29 @@ Strict Copy & Subject Line Constraints:
       body: string;
     }>;
   };
-  const rawVars = (copyParsed.variations || []).slice(0, 3);
+  const rawVars = (copyParsed.variations || []).slice(0, variationCount);
   if (rawVars.length === 0) {
     throw new Error('Copywriter agent failed to generate variations.');
   }
 
-  const qcPrompt = `Evaluate these 3 A/B/C email variations for ${input.lead.company_name || input.lead.email} (${input.lead.industry || 'Home Services'}).
-Select the SINGLE strongest variation best suited for this specific prospect's research profile and historical performance.
-Heavily PENALIZE any variation that:
-- Sounds like a marketing agency pitching GLIDE Media upfront instead of an owner-to-owner problem-first note.
-- Mentions "AI" unnecessarily to a traditional contractor, offers a video / "video walkthrough" instead of a live test call number or quick text example, or uses AI buzzwords / tool name-drops (Semrush, Crawl4AI, Gemini).
-- Uses excessive colons, structured bullet lists, invented stats/testimonials, or an aggressive meeting-demand CTA instead of a low-pressure human close ("Let me know what you think." / soft ask).
-- Uses a weak, deceptive, or spammy subject line (e.g. fake "Re:" on Step 1, corporate jargon, generic "Let's connect", urgency traps, ALL CAPS, or >50 chars). Reward 2-6 word peer/company/open-loop subject lines that match Body Line 1.
+  const qcPrompt = `Independently evaluate these ${rawVars.length} cold email variations for ${input.lead.company_name || input.lead.email} (${input.lead.industry || 'Home Services'}) using the 6-LEVEL DECISION HIERARCHY and 10-CRITERIA QUALITY RUBRIC.
 
-PROSPECT RESEARCH SIGNAL:
-- Recommended Framework from Research: Variant ${input.research?.recommended_framework || 'A'} (${input.research?.recommended_reason || 'Default bottleneck fit'})
-- Bottleneck Hypotheses: ${input.research?.bottleneck_hypotheses.join(' | ') || 'Standard after-hours / missed call leak'}
-- Verified Facts Available: ${input.research?.verified_facts.join(' | ') || 'No website crawl verified facts; ensure zero fabricated website claims.'}
-
-AUTO-LEARNED RULES TO ENFORCE:
+DECISION HIERARCHY TO ENFORCE:
+1. Legal & compliance requirements (CAN-SPAM, UK GDPR, PECR, no deceptive Step-1 "Re:" headers).
+2. Global safety rules (zero invented stats, fake case studies, guarantees, or tool name-drops).
+3. User Knowledge Base & Brand Guidelines (CRITICAL — reject or mark compliance_passed=false if forbidden words/phrases or explicit KB rules are violated):
+${kbBlock}
+4. Campaign instructions (${input.campaign.name} | min threshold=${input.campaign.min_quality_score}/100 | guidelines: ${input.campaign.ab_testing_guidelines || 'none'}).
+5. Verified Prospect Research:
+- Recommended Framework: Variant ${input.research?.recommended_framework || 'A'} (${input.research?.recommended_reason || 'Default fit'})
+- Verified Facts: ${input.research?.verified_facts.join(' | ') || 'No verified website facts — ensure zero invented website claims.'}
+- Bottlenecks: ${input.research?.bottleneck_hypotheses.join(' | ') || 'General operational responsiveness'}
+6. Auto-Learned Rules:
 ${learnedRulesBlock}
 
-HISTORICAL A/B STATS:
-${variantStatsBlock}
+10-CRITERIA SCORING RUBRIC (each 0-100):
+- personalization, research_accuracy, relevance, natural_language, subject_quality, clarity, value_proposition, cta_quality, spam_risk_safety (100 = zero spam risk), compliance (100 = fully compliant).
+Set compliance_passed=false if ANY Level 1/2/3 rule or fabricated fact is violated.
 
 VARIATIONS TO EVALUATE:
 ${rawVars
@@ -2012,7 +2053,25 @@ ${v.body}`
   "selected_variation_index": 1,
   "decision_rationale": "string",
   "evaluations": [
-    { "variation_index": 1, "score": 0..100, "evaluation_notes": "string" }
+    {
+      "variation_index": 1,
+      "score": 0..100,
+      "compliance_passed": true,
+      "issues": ["string"],
+      "evaluation_notes": "string",
+      "breakdown": {
+        "personalization": 0..100,
+        "research_accuracy": 0..100,
+        "relevance": 0..100,
+        "natural_language": 0..100,
+        "subject_quality": 0..100,
+        "clarity": 0..100,
+        "value_proposition": 0..100,
+        "cta_quality": 0..100,
+        "spam_risk_safety": 0..100,
+        "compliance": 0..100
+      }
+    }
   ]
 }`;
 
@@ -2028,6 +2087,7 @@ ${v.body}`
     maxRetries: qcRuntime.maxRetries,
     retryBackoffMs: qcRuntime.retryBackoffMs,
     operation: 'quality_control_score',
+    testPayload: { prompt: qcPrompt, systemInstruction: qcRuntime.systemInstruction },
     fn: (candidate, activeModel) =>
       dispatchProviderModel(candidate, {
         model: activeModel,
@@ -2049,7 +2109,24 @@ ${v.body}`
                 properties: {
                   variation_index: { type: Type.INTEGER },
                   score: { type: Type.INTEGER },
+                  compliance_passed: { type: Type.BOOLEAN },
+                  issues: { type: Type.ARRAY, items: { type: Type.STRING } },
                   evaluation_notes: { type: Type.STRING },
+                  breakdown: {
+                    type: Type.OBJECT,
+                    properties: {
+                      personalization: { type: Type.INTEGER },
+                      research_accuracy: { type: Type.INTEGER },
+                      relevance: { type: Type.INTEGER },
+                      natural_language: { type: Type.INTEGER },
+                      subject_quality: { type: Type.INTEGER },
+                      clarity: { type: Type.INTEGER },
+                      value_proposition: { type: Type.INTEGER },
+                      cta_quality: { type: Type.INTEGER },
+                      spam_risk_safety: { type: Type.INTEGER },
+                      compliance: { type: Type.INTEGER },
+                    },
+                  },
                 },
                 required: ['variation_index', 'score', 'evaluation_notes'],
               },
@@ -2063,31 +2140,80 @@ ${v.body}`
   const qcParsed = parseJsonFromModelText(qcRawText) as {
     selected_variation_index?: number;
     decision_rationale?: string;
-    evaluations?: Array<{ variation_index: number; score: number; evaluation_notes: string }>;
+    evaluations?: Array<{
+      variation_index: number;
+      score: number;
+      compliance_passed?: boolean;
+      issues?: string[];
+      evaluation_notes: string;
+      breakdown?: Partial<EvaluationBreakdown>;
+    }>;
   };
 
-  const selectedIdx = qcParsed.selected_variation_index || rawVars[0].variation_index || 1;
   const evalMap = new Map((qcParsed.evaluations || []).map((e) => [e.variation_index, e]));
+  const clamp = (n: unknown, fallback: number) => Math.min(100, Math.max(0, Math.round(Number(n ?? fallback))));
 
-  return rawVars.map((v, i) => {
+  const enriched = rawVars.map((v, i) => {
     const idx = v.variation_index || i + 1;
     const fallbackCode: VariantCode = i === 1 ? 'B' : i === 2 ? 'C' : 'A';
     const vCode: VariantCode =
       v.variant_code === 'A' || v.variant_code === 'B' || v.variant_code === 'C' ? v.variant_code : fallbackCode;
     const ev = evalMap.get(idx);
-    const rationalePrefix =
-      idx === selectedIdx && qcParsed.decision_rationale ? `AI Auto-Pick: ${qcParsed.decision_rationale} — ` : '';
+    const overallScore = clamp(ev?.score, 80);
+    const compliancePassed = ev?.compliance_passed !== false;
+    const bd = ev?.breakdown || {};
+    const breakdown: EvaluationBreakdown = {
+      personalization: clamp(bd.personalization, overallScore),
+      research_accuracy: clamp(bd.research_accuracy, overallScore),
+      relevance: clamp(bd.relevance, overallScore),
+      natural_language: clamp(bd.natural_language, overallScore),
+      subject_quality: clamp(bd.subject_quality, overallScore),
+      clarity: clamp(bd.clarity, overallScore),
+      value_proposition: clamp(bd.value_proposition, overallScore),
+      cta_quality: clamp(bd.cta_quality, overallScore),
+      spam_risk_safety: clamp(bd.spam_risk_safety, compliancePassed ? overallScore : 20),
+      compliance: clamp(bd.compliance, compliancePassed ? overallScore : 0),
+      compliance_passed: compliancePassed,
+      issues: Array.isArray(ev?.issues) ? ev!.issues.map(String) : [],
+    };
     return {
       variation_index: idx,
       variant_code: vCode,
       angle_name: v.angle_name,
       subject: v.subject,
       body: v.body,
-      score: Math.min(100, Math.max(0, Number(ev?.score ?? 80))),
-      evaluation_notes: `${rationalePrefix}${ev?.evaluation_notes || 'Evaluated by Quality Control Agent.'}`,
-      is_selected: idx === selectedIdx,
+      score: overallScore,
+      evaluation_notes: ev?.evaluation_notes || 'Evaluated by Quality Control Agent.',
+      evaluation_breakdown: breakdown,
+      compliance_passed: compliancePassed,
     };
   });
+
+  // Always prefer highest-scoring compliant variation; honor QC selection if it ties or is compliant highest
+  const compliant = enriched.filter((e) => e.compliance_passed);
+  const pool = compliant.length > 0 ? compliant : enriched;
+  const sortedPool = [...pool].sort((a, b) => b.score - a.score);
+  const topCandidate = sortedPool[0];
+  const qcChosen = enriched.find((e) => e.variation_index === qcParsed.selected_variation_index);
+  const winner =
+    qcChosen && qcChosen.compliance_passed && qcChosen.score >= topCandidate.score
+      ? qcChosen
+      : topCandidate;
+
+  const rationale = qcParsed.decision_rationale || `Selected Variant ${winner.variant_code} (highest compliant score: ${winner.score}/100).`;
+
+  return enriched.map((item) => ({
+    variation_index: item.variation_index,
+    variant_code: item.variant_code,
+    angle_name: item.angle_name,
+    subject: item.subject,
+    body: item.body,
+    score: item.score,
+    evaluation_notes: item.variation_index === winner.variation_index ? `AI Auto-Pick: ${rationale} — ${item.evaluation_notes}` : item.evaluation_notes,
+    evaluation_breakdown: item.evaluation_breakdown,
+    selection_reason: item.variation_index === winner.variation_index ? rationale : '',
+    is_selected: item.variation_index === winner.variation_index,
+  }));
 }
 
 export async function classifyInboundReply(

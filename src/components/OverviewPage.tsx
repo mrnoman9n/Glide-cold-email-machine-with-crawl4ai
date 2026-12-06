@@ -104,11 +104,11 @@ export function OverviewPage({ data, loading, onRefresh, onNavigate }: OverviewP
     },
     {
       num: '04',
-      title: 'Generate & Send Copy',
-      hint: 'Review Variants A/B/C and launch sequence.',
+      title: 'Autonomous Copy & Send',
+      hint: 'AI scores variations, approves compliant winners, and sends on schedule.',
       done: (k?.emailsSent ?? 0) > 0 || (k?.scheduledEmails ?? 0) > 0,
-      target: 'campaigns',
-      actionLabel: 'Review Drafts',
+      target: 'history',
+      actionLabel: 'Inspect Email History',
     },
     {
       num: '05',

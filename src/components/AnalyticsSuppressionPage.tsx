@@ -383,7 +383,12 @@ export function AnalyticsPage({ data }: { data: OverviewResponse | null }) {
       {/* A/B Copywriting Variant Performance */}
       <div className="bg-[#0B101E] border border-slate-800/80 rounded-lg p-5">
         <div className="flex flex-wrap items-center justify-between gap-2 mb-4">
-          <h2 className="text-sm font-semibold text-white">A/B Testing Performance (Variant A vs B vs C)</h2>
+          <div>
+            <h2 className="text-sm font-semibold text-white">A/B Testing Performance (Variant A vs B vs C)</h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Requires 30+ sent emails per variant for statistically significant comparison.
+            </p>
+          </div>
           <span className="text-xs text-slate-400">
             Fed directly into Copywriter + QC Auto-Decision Engine
           </span>
@@ -395,10 +400,12 @@ export function AnalyticsPage({ data }: { data: OverviewResponse | null }) {
                 <th className="py-2.5 font-medium">Variant</th>
                 <th className="py-2.5 font-medium">Copywriting Framework</th>
                 <th className="py-2.5 font-medium text-right">Sent</th>
+                <th className="py-2.5 font-medium text-right">Delivered</th>
                 <th className="py-2.5 font-medium text-right">Replies</th>
-                <th className="py-2.5 font-medium text-right">Reply Rate</th>
                 <th className="py-2.5 font-medium text-right">Positive</th>
+                <th className="py-2.5 font-medium text-right">Negative</th>
                 <th className="py-2.5 font-medium text-right">Bounces</th>
+                <th className="py-2.5 font-medium text-right">Sample</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/60">
@@ -407,12 +414,26 @@ export function AnalyticsPage({ data }: { data: OverviewResponse | null }) {
                   <td className="py-2.5 font-mono font-semibold text-blue-400">Variant {v.variant_code}</td>
                   <td className="py-2.5 text-slate-200">{v.framework_name}</td>
                   <td className="py-2.5 text-right font-mono tabular-nums text-slate-300">{v.sent}</td>
-                  <td className="py-2.5 text-right font-mono tabular-nums text-blue-400">{v.replies}</td>
-                  <td className="py-2.5 text-right font-mono tabular-nums text-slate-200">{v.reply_rate}%</td>
+                  <td className="py-2.5 text-right font-mono tabular-nums text-slate-300">{v.delivered ?? v.sent}</td>
+                  <td className="py-2.5 text-right font-mono tabular-nums text-blue-400">
+                    {v.replies} ({v.reply_rate}%)
+                  </td>
                   <td className="py-2.5 text-right font-mono tabular-nums text-emerald-400">
                     {v.positive_replies} ({v.positive_rate}%)
                   </td>
-                  <td className="py-2.5 text-right font-mono tabular-nums text-rose-400">{v.bounces}</td>
+                  <td className="py-2.5 text-right font-mono tabular-nums text-amber-400">
+                    {v.negative_replies ?? 0}
+                  </td>
+                  <td className="py-2.5 text-right font-mono tabular-nums text-rose-400">
+                    {v.bounces} ({v.bounce_rate ?? 0}%)
+                  </td>
+                  <td className="py-2.5 text-right text-[11px] whitespace-nowrap">
+                    {v.is_statistically_significant ? (
+                      <span className="text-emerald-400">Significant</span>
+                    ) : (
+                      <span className="text-slate-500">Low sample (&lt;{v.min_sample_size ?? 30})</span>
+                    )}
+                  </td>
                 </tr>
               ))}
             </tbody>

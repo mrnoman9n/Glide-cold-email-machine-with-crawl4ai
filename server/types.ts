@@ -15,6 +15,7 @@ export type OutreachStatus =
 export type CampaignStatus = 'draft' | 'active' | 'paused' | 'completed' | 'stopped';
 export type CampaignLeadStatus =
   | 'queued'
+  | 'waiting_eligibility'
   | 'copy_generating'
   | 'scheduled'
   | 'in_sequence'
@@ -23,7 +24,8 @@ export type CampaignLeadStatus =
   | 'bounced'
   | 'unsubscribed'
   | 'suppressed'
-  | 'paused';
+  | 'paused'
+  | 'needs_attention';
 
 export type AgentSlug =
   | 'research'
@@ -166,6 +168,30 @@ export type SafeMailbox = Omit<Mailbox, 'smtp_pass_enc' | 'imap_pass_enc'> & {
   has_imap_password: boolean;
 };
 
+export interface EvaluationBreakdown {
+  personalization: number;
+  research_accuracy: number;
+  relevance: number;
+  natural_language: number;
+  subject_quality: number;
+  clarity: number;
+  value_proposition: number;
+  cta_quality: number;
+  spam_risk_safety: number;
+  compliance: number;
+  compliance_passed: boolean;
+  issues: string[];
+}
+
+export interface SentEmailSnapshot {
+  subject: string;
+  body: string;
+  mailbox_email: string;
+  sent_at: string;
+  variant_code: VariantCode;
+  message_id: string;
+}
+
 export interface Campaign {
   id: string;
   organization_id: string;
@@ -182,6 +208,13 @@ export interface Campaign {
   track_opens: boolean;
   auto_reply_policy: 'manual_approval' | 'notify_only';
   ab_testing_mode: AbTestingMode;
+  autonomous_approval: boolean;
+  min_quality_score: number;
+  max_regeneration_attempts: number;
+  variation_count: number;
+  auto_send: boolean;
+  priority: number;
+  ab_testing_guidelines: string;
   created_at: string;
   updated_at: string;
 }
@@ -206,6 +239,8 @@ export interface CampaignLead {
   assigned_mailbox_id: string | null;
   next_send_at: string | null;
   last_sent_at: string | null;
+  attention_reason: string;
+  regeneration_count: number;
   created_at: string;
   updated_at: string;
 }
@@ -222,6 +257,8 @@ export interface EmailVariation {
   body: string;
   score: number;
   evaluation_notes: string;
+  evaluation_breakdown: EvaluationBreakdown | null;
+  selection_reason: string;
   is_selected: boolean;
   created_at: string;
 }
@@ -240,6 +277,12 @@ export interface ScheduledEmail {
   body: string;
   scheduled_for_utc: string;
   status: 'pending' | 'processing' | 'sent' | 'failed' | 'cancelled';
+  approval_status: 'approved' | 'pending_review' | 'rejected';
+  approved_by: 'ai_autonomous' | 'manual' | null;
+  approved_at: string | null;
+  quality_score: number;
+  selection_reason: string;
+  sent_snapshot: SentEmailSnapshot | null;
   idempotency_key: string;
   unsubscribe_token: string;
   retry_count: number;
@@ -507,10 +550,51 @@ export interface VariantPerformance {
   variant_code: VariantCode;
   framework_name: string;
   sent: number;
+  delivered: number;
   opens: number;
   replies: number;
   positive_replies: number;
+  negative_replies: number;
   bounces: number;
   reply_rate: number;
   positive_rate: number;
+  bounce_rate: number;
+  is_statistically_significant: boolean;
+  min_sample_size: number;
+}
+
+export interface CampaignMetrics {
+  total_leads: number;
+  research_completed: number;
+  research_pending: number;
+  waiting_for_eligibility: number;
+  needs_attention: number;
+  emails_generated: number;
+  ai_approved: number;
+  pending_manual_review: number;
+  scheduled_for_sending: number;
+  sent_today: number;
+  remaining_daily_capacity: number;
+  queued_for_tomorrow: number;
+  failed_emails: number;
+  replies: number;
+  interested_prospects: number;
+}
+
+export interface EmailHistoryItem extends ScheduledEmail {
+  lead_name: string;
+  lead_email: string;
+  company_name: string;
+  campaign_name: string;
+  mailbox_email: string;
+}
+
+export interface LeadDetailResponse {
+  lead: Lead;
+  research: LeadResearch | null;
+  campaignLeads: Array<CampaignLead & { campaign_name: string; campaign_status: CampaignStatus }>;
+  variations: EmailVariation[];
+  scheduledEmails: EmailHistoryItem[];
+  activityLogs: ActivityLog[];
+  conversations: Array<Conversation & { messages: Message[] }>;
 }

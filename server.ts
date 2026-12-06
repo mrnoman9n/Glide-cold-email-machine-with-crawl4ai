@@ -45,7 +45,13 @@ import {
 } from './server/research.ts';
 import type { AgentProviderSetting, AIProvider, SafeMailbox, SafeUser, User } from './server/types.ts';
 import { attachWebSocketServer, broadcastToOrg, getConnectedClientCount } from './server/ws.ts';
-import { launchCampaignLeads, runWorkerTick, startAutonomousWorker, triggerAsyncWorkerTick } from './server/worker.ts';
+import {
+  enqueueLeadResearchIfNeeded,
+  launchCampaignLeads,
+  runWorkerTick,
+  startAutonomousWorker,
+  triggerAsyncWorkerTick,
+} from './server/worker.ts';
 
 interface AuthedRequest extends Request {
   user?: User & { organization_name: string };
@@ -562,8 +568,27 @@ async function startServer() {
         res.status(409).json({ error: `Duplicate lead detected for ${lead.email}.`, lead });
         return;
       }
+      let shouldTick = false;
       if (lead.website) {
         await db.enqueueJob(orgId, 'research_lead', { leadId: lead.id });
+        shouldTick = true;
+      }
+      if (body.campaignId) {
+        const camp = await db.getCampaign(orgId, body.campaignId);
+        if (camp && !(await db.isSuppressed(orgId, lead.email, camp.id))) {
+          const enrolled = await db.addLeadToCampaign(orgId, camp.id, lead.id);
+          if (enrolled.created && camp.status === 'active') {
+            await db.enqueueJob(orgId, 'generate_sequence', {
+              campaignId: camp.id,
+              campaignLeadId: enrolled.record.id,
+              stepNumber: 1,
+              scheduleSend: true,
+            });
+            shouldTick = true;
+          }
+        }
+      }
+      if (shouldTick) {
         triggerAsyncWorkerTick();
       }
       const log = await db.logActivity({
@@ -595,9 +620,11 @@ async function startServer() {
         return;
       }
 
+      const targetCampaign = campaignId ? await db.getCampaign(orgId, campaignId) : null;
       let createdCount = 0;
       let duplicateCount = 0;
       let invalidCount = 0;
+      let queuedForCampaign = 0;
       const importedLeads = [];
 
       for (const raw of rows) {
@@ -616,12 +643,22 @@ async function startServer() {
             await db.enqueueJob(orgId, 'research_lead', { leadId: lead.id });
           }
         }
-        if (campaignId) {
-          await db.addLeadToCampaign(orgId, campaignId, lead.id);
+        if (targetCampaign && !(await db.isSuppressed(orgId, lead.email, targetCampaign.id))) {
+          const enrolled = await db.addLeadToCampaign(orgId, targetCampaign.id, lead.id);
+          if (enrolled.created && targetCampaign.status === 'active') {
+            await enqueueLeadResearchIfNeeded(orgId, lead.id);
+            await db.enqueueJob(orgId, 'generate_sequence', {
+              campaignId: targetCampaign.id,
+              campaignLeadId: enrolled.record.id,
+              stepNumber: 1,
+              scheduleSend: true,
+            });
+            queuedForCampaign++;
+          }
         }
       }
 
-      if (createdCount > 0) {
+      if (createdCount > 0 || queuedForCampaign > 0) {
         triggerAsyncWorkerTick();
       }
 
@@ -663,6 +700,15 @@ async function startServer() {
     res.json({ ok: true });
   });
 
+  app.get('/api/leads/:id/detail', requireAuth, async (req: AuthedRequest, res) => {
+    const detail = await db.getLeadDetail(req.user!.organization_id, String(req.params.id));
+    if (!detail) {
+      res.status(404).json({ error: 'Lead not found.' });
+      return;
+    }
+    res.json(detail);
+  });
+
   app.get('/api/leads/:id/research', requireAuth, async (req: AuthedRequest, res) => {
     const orgId = req.user!.organization_id;
     const lead = await db.getLead(orgId, String(req.params.id));
@@ -676,7 +722,7 @@ async function startServer() {
 
   app.post('/api/leads/:id/research', requireAuth, async (req: AuthedRequest, res) => {
     try {
-      const research = await researchLeadWebsite(req.user!.organization_id, String(req.params.id));
+      const research = await researchLeadWebsite(req.user!.organization_id, String(req.params.id), { force: true });
       res.json({ research });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Lead research failed.' });
@@ -747,11 +793,13 @@ async function startServer() {
       res.status(404).json({ error: 'Campaign not found.' });
       return;
     }
-    const [sequences, campaignLeads, allLeads, scheduledEmails] = await Promise.all([
+    const [sequences, campaignLeads, allLeads, scheduledEmails, metrics, activityLogs] = await Promise.all([
       db.listCampaignSequences(orgId, campaign.id),
       db.listCampaignLeads(orgId, campaign.id),
       db.listLeads(orgId),
       db.listScheduledEmails(orgId, campaign.id),
+      db.getCampaignDashboardMetrics(orgId, campaign.id),
+      db.listActivityLogsForCampaign(orgId, campaign.id, 80),
     ]);
 
     const leadMap = new Map(allLeads.map((l) => [l.id, l]));
@@ -763,7 +811,7 @@ async function startServer() {
       }))
     );
 
-    res.json({ campaign, sequences, campaignLeads: enrichedLeads, scheduledEmails });
+    res.json({ campaign, sequences, campaignLeads: enrichedLeads, scheduledEmails, metrics, activityLogs });
   });
 
   app.patch('/api/campaigns/:id', requireAuth, async (req: AuthedRequest, res) => {
@@ -841,6 +889,7 @@ async function startServer() {
       }
 
       let added = 0;
+      let researchQueued = 0;
       for (const leadId of leadIds) {
         const lead = await db.getLead(orgId, leadId);
         if (!lead) continue;
@@ -848,6 +897,9 @@ async function startServer() {
         const result = await db.addLeadToCampaign(orgId, campaignId, leadId);
         if (result.created) {
           added++;
+          if (await enqueueLeadResearchIfNeeded(orgId, leadId)) {
+            researchQueued++;
+          }
           if (campaign.status === 'active') {
             await db.enqueueJob(orgId, 'generate_sequence', {
               campaignId,
@@ -859,13 +911,42 @@ async function startServer() {
         }
       }
 
-      if (campaign.status === 'active' && added > 0) {
+      if ((campaign.status === 'active' && added > 0) || researchQueued > 0) {
         triggerAsyncWorkerTick();
       }
       broadcastToOrg(orgId, 'campaign:updated', { campaignId });
-      res.json({ added });
+      res.json({ added, researchQueued });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to enroll leads.' });
+    }
+  });
+
+  app.post('/api/campaigns/:id/leads/:campaignLeadId/retry', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const campaignId = String(req.params.id);
+      const campaignLeadId = String(req.params.campaignLeadId);
+      const campaign = await db.getCampaign(orgId, campaignId);
+      const campLead = await db.getCampaignLead(orgId, campaignLeadId);
+      if (!campaign || !campLead || campLead.campaign_id !== campaignId) {
+        res.status(404).json({ error: 'Campaign or enrolled lead not found.' });
+        return;
+      }
+      await enqueueLeadResearchIfNeeded(orgId, campLead.lead_id);
+      await db.updateCampaignLead(orgId, campaignLeadId, {
+        status: 'queued',
+        attention_reason: '',
+      });
+      await db.enqueueJob(orgId, 'generate_sequence', {
+        campaignId,
+        campaignLeadId,
+        stepNumber: campLead.current_step || 1,
+        scheduleSend: campaign.status === 'active',
+      });
+      triggerAsyncWorkerTick();
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Retry failed.' });
     }
   });
 
@@ -926,6 +1007,88 @@ async function startServer() {
       return;
     }
     res.json({ variation: updated });
+  });
+
+  // ===== Email History Inspection & Optional Manual Approval =====
+  app.get('/api/emails/history', requireAuth, async (req: AuthedRequest, res) => {
+    const orgId = req.user!.organization_id;
+    const campaignId = req.query.campaignId ? String(req.query.campaignId) : undefined;
+    const status = req.query.status ? String(req.query.status) : undefined;
+    const approvalStatus = req.query.approvalStatus ? String(req.query.approvalStatus) : undefined;
+    const leadId = req.query.leadId ? String(req.query.leadId) : undefined;
+    const emails = await db.listEmailsWithContext(orgId, { campaignId, status, approvalStatus, leadId });
+    res.json({ emails });
+  });
+
+  app.post('/api/emails/:id/approve', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const emailId = String(req.params.id);
+      const { action } = req.body as { action?: 'approve' | 'reject' };
+      if (action !== 'approve' && action !== 'reject') {
+        res.status(400).json({ error: "Action must be 'approve' or 'reject'." });
+        return;
+      }
+
+      const emailRow = await db.findScheduledEmailById(emailId);
+      if (!emailRow || emailRow.organization_id !== orgId) {
+        res.status(404).json({ error: 'Scheduled email not found.' });
+        return;
+      }
+      if (emailRow.status === 'sent') {
+        res.status(409).json({ error: 'Sent emails are immutable and cannot be modified.' });
+        return;
+      }
+
+      const now = new Date().toISOString();
+      if (action === 'approve') {
+        await db.updateScheduledEmail(emailId, {
+          approval_status: 'approved',
+          approved_by: 'manual',
+          approved_at: now,
+        });
+        await db.updateCampaignLead(orgId, emailRow.campaign_lead_id, {
+          status: 'scheduled',
+          attention_reason: '',
+        });
+        const log = await db.logActivity({
+          organization_id: orgId,
+          actor_id: req.user!.id,
+          entity_type: 'email',
+          entity_id: emailId,
+          action: 'email_manual_approved',
+          summary: `Manually approved Step ${emailRow.step_number} (${emailRow.subject})`,
+          level: 'info',
+        });
+        broadcastToOrg(orgId, 'activity:logged', log);
+        triggerAsyncWorkerTick();
+      } else {
+        await db.updateScheduledEmail(emailId, {
+          approval_status: 'rejected',
+          status: 'cancelled',
+          last_error: 'Rejected during optional manual review.',
+        });
+        await db.updateCampaignLead(orgId, emailRow.campaign_lead_id, {
+          status: 'needs_attention',
+          attention_reason: 'Email was rejected during optional manual review.',
+        });
+        const log = await db.logActivity({
+          organization_id: orgId,
+          actor_id: req.user!.id,
+          entity_type: 'email',
+          entity_id: emailId,
+          action: 'email_manual_rejected',
+          summary: `Manually rejected Step ${emailRow.step_number} (${emailRow.subject})`,
+          level: 'warning',
+        });
+        broadcastToOrg(orgId, 'activity:logged', log);
+      }
+
+      const updated = await db.findScheduledEmailById(emailId);
+      res.json({ email: updated });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Approval update failed.' });
+    }
   });
 
   // ===== Mailboxes (SpaceMail SMTP/IMAP) =====
@@ -2158,7 +2321,7 @@ async function startServer() {
   if (process.env.NODE_ENV !== 'production') {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true, hmr: false },
+      server: { middlewareMode: true, hmr: false, allowedHosts: true },
       appType: 'spa',
     });
     app.use(vite.middlewares);

@@ -262,23 +262,8 @@ export function AgentStudioPage() {
       <div>
         <h1 className="text-xl font-semibold text-white tracking-tight">AI Agent Studio</h1>
         <p className="text-sm text-slate-400 mt-0.5">
-          Configure any AI provider & model (Gemini, OpenAI, Anthropic, OpenRouter, Groq, DeepSeek, or Custom), API key pools, retry budgets, and versioned prompts for all 5 autonomous agents.
+          Configure provider routing, API key pools, retry budgets, and versioned prompts across all 5 autonomous agents.
         </p>
-      </div>
-
-      {/* Agent Tabs */}
-      <div className="flex flex-wrap items-center gap-1.5 p-1 bg-[#0B101E] border border-slate-800/80 rounded-lg">
-        {agents.map((a) => (
-          <button
-            key={a.id}
-            onClick={() => handleSelectAgent(a)}
-            className={`px-3.5 py-2 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
-              activeId === a.id ? 'bg-blue-600 text-white' : 'text-slate-400 hover:text-slate-200'
-            }`}
-          >
-            {a.name}
-          </button>
-        ))}
       </div>
 
       {banner && (
@@ -293,379 +278,420 @@ export function AgentStudioPage() {
         </div>
       )}
 
-      {currentAgent && (
-        <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
-          {/* Prompt, Model & Retry Editor */}
-          <div className="lg:col-span-2 bg-[#0B101E] border border-slate-800/80 rounded-lg p-5 space-y-4 text-xs">
-            <div className="flex flex-wrap items-center justify-between gap-3 pb-3 border-b border-slate-800/70">
-              <div>
-                <h2 className="text-sm font-semibold text-white">{currentAgent.name}</h2>
-                <p className="text-slate-400 mt-0.5">{currentAgent.description}</p>
-              </div>
-              <label className="flex items-center gap-2 text-slate-200 cursor-pointer shrink-0">
-                <input
-                  type="checkbox"
-                  checked={isEnabled}
-                  onChange={(e) => setIsEnabled(e.target.checked)}
-                />
-                <span>{isEnabled ? 'Enabled' : 'Disabled'}</span>
-              </label>
-            </div>
-
-            {/* Primary Provider + Model + Thinking */}
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-              <div>
-                <label className="block text-slate-400 mb-1">Primary Provider</label>
-                <select
-                  value={provider}
-                  onChange={(e) => setProvider(e.target.value as AgentProviderSetting)}
-                  className="w-full bg-[#060913] border border-slate-800 rounded-lg px-3 py-2 text-white"
-                >
-                  {PROVIDER_LABELS.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-              <div className="sm:col-span-2">
-                <div className="flex items-center justify-between mb-1">
-                  <label className="text-slate-400">Primary Model ID (Any Model)</label>
-                  <select
-                    value=""
-                    onChange={(e) => {
-                      if (e.target.value) setModel(e.target.value);
-                    }}
-                    className="bg-[#060913] border border-slate-800 rounded px-2 py-0.5 text-[11px] text-blue-300"
-                  >
-                    <option value="">Quick-pick preset...</option>
-                    {primaryPresets.map((m) => (
-                      <option key={m} value={m}>
-                        {m}
-                      </option>
-                    ))}
-                  </select>
+      <div className="flex flex-col lg:flex-row gap-6 items-start">
+        {/* Left Agent Rail (240px) */}
+        <aside className="w-full lg:w-[240px] shrink-0 bg-[#0B101E] border border-slate-800/80 rounded-lg p-2 space-y-1">
+          <div className="px-2.5 py-1.5 text-[11px] font-medium text-slate-500">Autonomous Agents</div>
+          {agents.map((a) => {
+            const active = activeId === a.id;
+            return (
+              <button
+                key={a.id}
+                onClick={() => handleSelectAgent(a)}
+                className={`w-full text-left px-3 py-2.5 rounded-md transition-colors ${
+                  active ? 'bg-blue-600/15 text-blue-300' : 'text-slate-300 hover:bg-slate-900/60 hover:text-white'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2 text-xs font-medium">
+                  <span className="truncate">{a.name}</span>
+                  <span className={`text-[10px] font-mono ${a.is_enabled ? 'text-emerald-400' : 'text-slate-500'}`}>
+                    {a.is_enabled ? 'ON' : 'OFF'}
+                  </span>
                 </div>
-                <input
-                  type="text"
-                  value={model}
-                  onChange={(e) => setModel(e.target.value)}
-                  placeholder="e.g. gemini-4-hydrogen, gpt-4o-mini, claude-sonnet-4-5"
-                  className="w-full bg-[#060913] border border-slate-800 rounded-lg px-3 py-2 text-white font-mono"
-                />
-              </div>
-            </div>
+                <div className="text-[11px] font-mono text-slate-500 truncate mt-0.5">
+                  {a.config.model} · v{a.config.active_version}
+                </div>
+              </button>
+            );
+          })}
+        </aside>
 
-            {/* Fallback Provider + Fallback Model + Reasoning / Temperature */}
-            <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
-              <div>
-                <label className="block text-slate-400 mb-1">Fallback Provider</label>
-                <select
-                  value={fallbackProvider}
-                  onChange={(e) => setFallbackProvider(e.target.value as AgentProviderSetting)}
-                  className="w-full bg-[#060913] border border-slate-800 rounded-lg px-3 py-2 text-white"
-                >
-                  {PROVIDER_LABELS.map((p) => (
-                    <option key={p.id} value={p.id}>
-                      {p.label}
-                    </option>
-                  ))}
-                </select>
+        {/* Right Agent Workbench */}
+        {currentAgent && (
+          <div className="flex-1 min-w-0 w-full space-y-6">
+            <div className="bg-[#0B101E] border border-slate-800/80 rounded-lg divide-y divide-slate-800/70 text-xs">
+              {/* Workbench Header */}
+              <div className="p-5 flex flex-wrap items-center justify-between gap-4">
+                <div className="min-w-0">
+                  <div className="flex items-center gap-3">
+                    <h2 className="text-base font-semibold text-white">{currentAgent.name}</h2>
+                    <span className="font-mono text-[11px] text-slate-400">
+                      Active v{currentAgent.config.active_version}
+                    </span>
+                  </div>
+                  <p className="text-slate-400 mt-0.5">{currentAgent.description}</p>
+                </div>
+                <div className="flex items-center gap-4 shrink-0">
+                  <label className="flex items-center gap-2 text-slate-200 cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={isEnabled}
+                      onChange={(e) => setIsEnabled(e.target.checked)}
+                    />
+                    <span>{isEnabled ? 'Enabled' : 'Disabled'}</span>
+                  </label>
+                  <button
+                    onClick={handleSave}
+                    disabled={saving}
+                    className="px-4 py-2 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-medium rounded-lg inline-flex items-center gap-2 whitespace-nowrap"
+                  >
+                    <Save className="w-3.5 h-3.5" />
+                    <span>{saving ? 'Saving...' : 'Save Configuration'}</span>
+                  </button>
+                </div>
               </div>
-              <div className="sm:col-span-2">
-                <div className="flex items-center justify-between mb-1">
-                  <label className="text-slate-400">Fallback Model (On 429/503)</label>
-                  <div className="flex items-center gap-2">
+
+              {/* Model & Provider Routing */}
+              <div className="p-5 space-y-4">
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                  <div>
+                    <label className="block text-slate-400 mb-1">Primary Provider</label>
                     <select
-                      value=""
-                      onChange={(e) => {
-                        if (e.target.value) setFallbackModel(e.target.value);
-                      }}
-                      className="bg-[#060913] border border-slate-800 rounded px-2 py-0.5 text-[11px] text-blue-300"
+                      value={provider}
+                      onChange={(e) => setProvider(e.target.value as AgentProviderSetting)}
+                      className="w-full bg-[#060913] border border-slate-800 rounded-lg px-3 py-2 text-white"
                     >
-                      <option value="">Preset...</option>
-                      {fallbackPresets.map((m) => (
-                        <option key={m} value={m}>
-                          {m}
+                      {PROVIDER_LABELS.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.label}
                         </option>
                       ))}
                     </select>
-                    {fallbackModel && (
-                      <button
-                        type="button"
-                        onClick={() => setFallbackModel('')}
-                        className="text-[11px] text-slate-400 hover:text-white"
+                  </div>
+                  <div className="sm:col-span-2">
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="text-slate-400">Primary Model ID</label>
+                      <select
+                        value=""
+                        onChange={(e) => {
+                          if (e.target.value) setModel(e.target.value);
+                        }}
+                        className="bg-[#060913] border border-slate-800 rounded px-2 py-0.5 text-[11px] text-blue-300"
                       >
-                        Clear
-                      </button>
-                    )}
-                  </div>
-                </div>
-                <input
-                  type="text"
-                  value={fallbackModel}
-                  onChange={(e) => setFallbackModel(e.target.value)}
-                  placeholder="Leave blank to fail fast (or enter model ID)"
-                  className="w-full bg-[#060913] border border-slate-800 rounded-lg px-3 py-2 text-white font-mono"
-                />
-              </div>
-              <div>
-                <label className="block text-slate-400 mb-1">Reasoning Depth</label>
-                <select
-                  value={thinkingLevel}
-                  onChange={(e) => setThinkingLevel(e.target.value as 'LOW' | 'MEDIUM' | 'HIGH')}
-                  className="w-full bg-[#060913] border border-slate-800 rounded-lg px-3 py-2 text-white"
-                >
-                  <option value="LOW">LOW (Fast)</option>
-                  <option value="MEDIUM">MEDIUM (Balanced)</option>
-                  <option value="HIGH">HIGH (Deep)</option>
-                </select>
-              </div>
-            </div>
-
-            {/* Retry Settings & API Key Pool Assignment */}
-            <div className="border border-slate-800/70 rounded-lg bg-[#060913] p-4 space-y-3">
-              <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
-                <div>
-                  <label className="block text-slate-400 mb-1">API Key Pool Policy</label>
-                  <select
-                    value={keyPoolMode}
-                    onChange={(e) => setKeyPoolMode(e.target.value as 'all_eligible' | 'specific_keys')}
-                    className="w-full bg-[#0B101E] border border-slate-800 rounded-lg px-3 py-2 text-white"
-                  >
-                    <option value="all_eligible">All Eligible Keys (Auto-Rotate)</option>
-                    <option value="specific_keys">Specific Assigned Keys Only</option>
-                  </select>
-                </div>
-                <div>
-                  <label className="block text-slate-400 mb-1">Temperature</label>
-                  <input
-                    type="number"
-                    min={0}
-                    max={1.5}
-                    step={0.1}
-                    value={temperature}
-                    onChange={(e) => setTemperature(Number(e.target.value))}
-                    className="w-full bg-[#0B101E] border border-slate-800 rounded-lg px-3 py-2 text-white font-mono tabular-nums"
-                  />
-                </div>
-                <div>
-                  <label className="block text-slate-400 mb-1">Max Retries / Key Switches</label>
-                  <input
-                    type="number"
-                    min={0}
-                    max={5}
-                    value={maxRetries}
-                    onChange={(e) => setMaxRetries(Number(e.target.value))}
-                    className="w-full bg-[#0B101E] border border-slate-800 rounded-lg px-3 py-2 text-white font-mono tabular-nums"
-                  />
-                </div>
-                <div>
-                  <label className="block text-slate-400 mb-1">Base Retry Backoff (ms)</label>
-                  <input
-                    type="number"
-                    min={250}
-                    max={10000}
-                    step={100}
-                    value={retryBackoffMs}
-                    onChange={(e) => setRetryBackoffMs(Number(e.target.value))}
-                    className="w-full bg-[#0B101E] border border-slate-800 rounded-lg px-3 py-2 text-white font-mono tabular-nums"
-                  />
-                </div>
-              </div>
-
-              {keyPoolMode === 'specific_keys' && (
-                <div className="pt-2 border-t border-slate-800/70 space-y-2">
-                  <div className="text-slate-400">Select API keys allowed for this agent:</div>
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                    {(keysInfo?.keys || []).map((k) => (
-                      <label
-                        key={k.id}
-                        className="flex items-center justify-between gap-2 px-3 py-2 rounded border border-slate-800 bg-[#0B101E] cursor-pointer"
-                      >
-                        <span className="flex items-center gap-2 min-w-0">
-                          <input
-                            type="checkbox"
-                            checked={assignedKeyIds.includes(k.id)}
-                            onChange={() => toggleAssignedKey(k.id)}
-                          />
-                          <span className="px-1 py-0.5 rounded bg-blue-500/15 text-[10px] font-mono uppercase text-blue-300 shrink-0">
-                            {k.provider || 'gemini'}
-                          </span>
-                          <span className="truncate text-slate-200">{k.name}</span>
-                        </span>
-                        <span className="font-mono text-[11px] text-slate-400 shrink-0">{k.key_hint}</span>
-                      </label>
-                    ))}
-                    {keysInfo?.envKeyConfigured && (
-                      <label className="flex items-center justify-between gap-2 px-3 py-2 rounded border border-slate-800 bg-[#0B101E] cursor-pointer">
-                        <span className="flex items-center gap-2 min-w-0">
-                          <input
-                            type="checkbox"
-                            checked={assignedKeyIds.includes(keysInfo.envKeyId)}
-                            onChange={() => toggleAssignedKey(keysInfo.envKeyId)}
-                          />
-                          <span className="px-1 py-0.5 rounded bg-blue-500/15 text-[10px] font-mono uppercase text-blue-300 shrink-0">
-                            gemini
-                          </span>
-                          <span className="truncate text-slate-200">Server Env (GEMINI_API_KEY)</span>
-                        </span>
-                        <span className="font-mono text-[11px] text-slate-400 shrink-0">{keysInfo.envKeyHint}</span>
-                      </label>
-                    )}
-                  </div>
-                </div>
-              )}
-
-              {/* Live Model Availability Verification */}
-              <div className="pt-2 border-t border-slate-800/70 flex flex-wrap items-center justify-between gap-3">
-                <div className="text-[11px] text-slate-400">
-                  Last model check:{' '}
-                  <span className="font-mono text-slate-200">
-                    {currentAgent.config.last_model_check_status || 'unverified'}
-                  </span>
-                  {currentAgent.config.last_model_checked_at &&
-                    ` · ${new Date(currentAgent.config.last_model_checked_at).toLocaleString()}`}
-                </div>
-                <button
-                  type="button"
-                  onClick={handleVerifyModel}
-                  disabled={verifyingModel}
-                  className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 rounded-lg inline-flex items-center gap-1.5"
-                >
-                  <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-                  <span>{verifyingModel ? 'Checking AI API...' : 'Verify Model Availability'}</span>
-                </button>
-              </div>
-
-              {verifyResult && (
-                <div
-                  className={`p-3 rounded border text-[11px] space-y-1 ${
-                    verifyResult.ok
-                      ? 'bg-emerald-950/20 border-emerald-500/30 text-emerald-200'
-                      : 'bg-rose-950/20 border-rose-500/30 text-rose-200'
-                  }`}
-                >
-                  <div className="font-medium flex items-center gap-1.5">
-                    {verifyResult.ok ? (
-                      <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
-                    ) : (
-                      <ShieldAlert className="w-3.5 h-3.5 text-rose-400" />
-                    )}
-                    <span>Verified via {verifyResult.checkedWithKeyName}</span>
-                  </div>
-                  <div className="font-mono">
-                    Primary ({verifyResult.primary.provider ? `${verifyResult.primary.provider}: ` : ''}
-                    {verifyResult.primary.model}):{' '}
-                    {verifyResult.primary.available
-                      ? `Available (${verifyResult.primary.displayName || 'OK'}${
-                          verifyResult.primary.inputTokenLimit ? `, in: ${verifyResult.primary.inputTokenLimit}` : ''
-                        }${verifyResult.primary.outputTokenLimit ? `, out: ${verifyResult.primary.outputTokenLimit}` : ''})`
-                      : `Unavailable — ${verifyResult.primary.error}`}
-                  </div>
-                  {verifyResult.fallback && (
-                    <div className="font-mono">
-                      Fallback ({verifyResult.fallback.provider ? `${verifyResult.fallback.provider}: ` : ''}
-                      {verifyResult.fallback.model}):{' '}
-                      {verifyResult.fallback.available
-                        ? `Available (${verifyResult.fallback.displayName || 'OK'})`
-                        : `Unavailable — ${verifyResult.fallback.error}`}
+                        <option value="">Quick-pick preset...</option>
+                        {primaryPresets.map((m) => (
+                          <option key={m} value={m}>
+                            {m}
+                          </option>
+                        ))}
+                      </select>
                     </div>
-                  )}
+                    <input
+                      type="text"
+                      value={model}
+                      onChange={(e) => setModel(e.target.value)}
+                      placeholder="e.g. gemini-4-hydrogen, gpt-4o-mini, claude-sonnet-4-5"
+                      className="w-full bg-[#060913] border border-slate-800 rounded-lg px-3 py-2 text-white font-mono"
+                    />
+                  </div>
                 </div>
-              )}
-            </div>
 
-            <div>
-              <div className="flex items-center justify-between mb-1">
-                <label className="text-slate-400">System Instructions (Prompt)</label>
-                <span className="font-mono text-[11px] text-slate-500">
-                  Active v{currentAgent.config.active_version}
-                </span>
-              </div>
-              <textarea
-                rows={12}
-                value={instructions}
-                onChange={(e) => setInstructions(e.target.value)}
-                className="w-full bg-[#060913] border border-slate-800 rounded-lg px-3.5 py-3 text-slate-100 font-mono text-[12px] leading-relaxed focus:outline-none focus:border-blue-500"
-              />
-            </div>
-
-            <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
-              <input
-                value={changeNote}
-                onChange={(e) => setChangeNote(e.target.value)}
-                placeholder="Version change note (e.g. 'Switched to OpenAI gpt-4o-mini')"
-                className="flex-1 min-w-[200px] bg-[#060913] border border-slate-800 rounded-lg px-3 py-2 text-white"
-              />
-              <button
-                onClick={handleSave}
-                disabled={saving}
-                className="px-4 py-2 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-medium rounded-lg inline-flex items-center gap-2 whitespace-nowrap"
-              >
-                <Save className="w-3.5 h-3.5" />
-                <span>{saving ? 'Saving...' : 'Save Configuration'}</span>
-              </button>
-            </div>
-          </div>
-
-          {/* Right Column: Live Test Sandbox + Version History */}
-          <div className="space-y-6">
-            <div className="bg-[#0B101E] border border-slate-800/80 rounded-lg p-5 space-y-3 text-xs">
-              <h3 className="text-sm font-semibold text-white">Live Prompt Sandbox</h3>
-              <textarea
-                rows={4}
-                value={testInput}
-                onChange={(e) => setTestInput(e.target.value)}
-                className="w-full bg-[#060913] border border-slate-800 rounded-lg px-3 py-2 text-slate-200"
-                placeholder="Enter test prospect or email reply payload..."
-              />
-              <button
-                onClick={handleTest}
-                disabled={testing}
-                className="w-full py-2 bg-slate-800 hover:bg-slate-700 text-white font-medium rounded-lg inline-flex items-center justify-center gap-2"
-              >
-                <Play className="w-3.5 h-3.5 text-blue-400" />
-                <span>{testing ? 'Running AI...' : 'Run Test Prompt'}</span>
-              </button>
-              {testOutput && (
-                <div className="bg-[#060913] border border-slate-800 rounded-lg p-3 max-h-60 overflow-y-auto text-slate-300 whitespace-pre-wrap leading-relaxed">
-                  {testOutput}
-                </div>
-              )}
-            </div>
-
-            <div className="bg-[#0B101E] border border-slate-800/80 rounded-lg p-5 space-y-3 text-xs">
-              <div className="flex items-center gap-2">
-                <History className="w-4 h-4 text-slate-400" />
-                <h3 className="text-sm font-semibold text-white">Prompt Version History</h3>
-              </div>
-              <div className="divide-y divide-slate-800/60 max-h-64 overflow-y-auto">
-                {currentAgent.versions.map((v) => (
-                  <div key={v.id} className="py-2.5 flex items-start justify-between gap-2">
-                    <div>
-                      <div className="font-mono text-slate-200">
-                        v{v.version_number} · {v.model}
-                      </div>
-                      <div className="text-slate-400 mt-0.5">{v.change_note}</div>
-                      <div className="text-[11px] text-slate-500">
-                        {v.created_by} · {new Date(v.created_at).toLocaleDateString()}
-                      </div>
-                    </div>
-                    <button
-                      onClick={() => restoreVersion(v)}
-                      className="text-blue-400 hover:text-blue-300 inline-flex items-center gap-1 shrink-0"
+                <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
+                  <div>
+                    <label className="block text-slate-400 mb-1">Fallback Provider</label>
+                    <select
+                      value={fallbackProvider}
+                      onChange={(e) => setFallbackProvider(e.target.value as AgentProviderSetting)}
+                      className="w-full bg-[#060913] border border-slate-800 rounded-lg px-3 py-2 text-white"
                     >
-                      <RotateCcw className="w-3 h-3" />
-                      <span>Load</span>
-                    </button>
+                      {PROVIDER_LABELS.map((p) => (
+                        <option key={p.id} value={p.id}>
+                          {p.label}
+                        </option>
+                      ))}
+                    </select>
                   </div>
-                ))}
+                  <div className="sm:col-span-2">
+                    <div className="flex items-center justify-between mb-1">
+                      <label className="text-slate-400">Fallback Model (On 429/503)</label>
+                      <div className="flex items-center gap-2">
+                        <select
+                          value=""
+                          onChange={(e) => {
+                            if (e.target.value) setFallbackModel(e.target.value);
+                          }}
+                          className="bg-[#060913] border border-slate-800 rounded px-2 py-0.5 text-[11px] text-blue-300"
+                        >
+                          <option value="">Preset...</option>
+                          {fallbackPresets.map((m) => (
+                            <option key={m} value={m}>
+                              {m}
+                            </option>
+                          ))}
+                        </select>
+                        {fallbackModel && (
+                          <button
+                            type="button"
+                            onClick={() => setFallbackModel('')}
+                            className="text-[11px] text-slate-400 hover:text-white"
+                          >
+                            Clear
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                    <input
+                      type="text"
+                      value={fallbackModel}
+                      onChange={(e) => setFallbackModel(e.target.value)}
+                      placeholder="Leave blank to fail fast (or enter model ID)"
+                      className="w-full bg-[#060913] border border-slate-800 rounded-lg px-3 py-2 text-white font-mono"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-slate-400 mb-1">Reasoning Depth</label>
+                    <select
+                      value={thinkingLevel}
+                      onChange={(e) => setThinkingLevel(e.target.value as 'LOW' | 'MEDIUM' | 'HIGH')}
+                      className="w-full bg-[#060913] border border-slate-800 rounded-lg px-3 py-2 text-white"
+                    >
+                      <option value="LOW">LOW (Fast)</option>
+                      <option value="MEDIUM">MEDIUM (Balanced)</option>
+                      <option value="HIGH">HIGH (Deep)</option>
+                    </select>
+                  </div>
+                </div>
+              </div>
+
+              {/* Key Pool, Retry & Model Availability Check */}
+              <div className="p-5 space-y-4">
+                <div className="grid grid-cols-1 sm:grid-cols-4 gap-4">
+                  <div>
+                    <label className="block text-slate-400 mb-1">API Key Pool Policy</label>
+                    <select
+                      value={keyPoolMode}
+                      onChange={(e) => setKeyPoolMode(e.target.value as 'all_eligible' | 'specific_keys')}
+                      className="w-full bg-[#060913] border border-slate-800 rounded-lg px-3 py-2 text-white"
+                    >
+                      <option value="all_eligible">All Eligible Keys (Auto-Rotate)</option>
+                      <option value="specific_keys">Specific Assigned Keys Only</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label className="block text-slate-400 mb-1">Temperature</label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={1.5}
+                      step={0.1}
+                      value={temperature}
+                      onChange={(e) => setTemperature(Number(e.target.value))}
+                      className="w-full bg-[#060913] border border-slate-800 rounded-lg px-3 py-2 text-white font-mono tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-slate-400 mb-1">Max Retries / Key Switches</label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={5}
+                      value={maxRetries}
+                      onChange={(e) => setMaxRetries(Number(e.target.value))}
+                      className="w-full bg-[#060913] border border-slate-800 rounded-lg px-3 py-2 text-white font-mono tabular-nums"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-slate-400 mb-1">Base Retry Backoff (ms)</label>
+                    <input
+                      type="number"
+                      min={250}
+                      max={10000}
+                      step={100}
+                      value={retryBackoffMs}
+                      onChange={(e) => setRetryBackoffMs(Number(e.target.value))}
+                      className="w-full bg-[#060913] border border-slate-800 rounded-lg px-3 py-2 text-white font-mono tabular-nums"
+                    />
+                  </div>
+                </div>
+
+                {keyPoolMode === 'specific_keys' && (
+                  <div className="pt-2 border-t border-slate-800/60 space-y-2">
+                    <div className="text-slate-400">Allowed API keys for this agent:</div>
+                    <div className="divide-y divide-slate-800/60 border border-slate-800/70 rounded-lg bg-[#060913]">
+                      {(keysInfo?.keys || []).map((k) => (
+                        <label
+                          key={k.id}
+                          className="flex items-center justify-between gap-3 px-3 py-2 cursor-pointer hover:bg-slate-900/40"
+                        >
+                          <span className="flex items-center gap-2.5 min-w-0">
+                            <input
+                              type="checkbox"
+                              checked={assignedKeyIds.includes(k.id)}
+                              onChange={() => toggleAssignedKey(k.id)}
+                            />
+                            <span className="font-mono uppercase text-[11px] text-blue-400 shrink-0">
+                              {k.provider || 'gemini'}
+                            </span>
+                            <span className="truncate text-slate-200">{k.name}</span>
+                          </span>
+                          <span className="font-mono text-[11px] text-slate-500 shrink-0">{k.key_hint}</span>
+                        </label>
+                      ))}
+                      {keysInfo?.envKeyConfigured && (
+                        <label className="flex items-center justify-between gap-3 px-3 py-2 cursor-pointer hover:bg-slate-900/40">
+                          <span className="flex items-center gap-2.5 min-w-0">
+                            <input
+                              type="checkbox"
+                              checked={assignedKeyIds.includes(keysInfo.envKeyId)}
+                              onChange={() => toggleAssignedKey(keysInfo.envKeyId)}
+                            />
+                            <span className="font-mono uppercase text-[11px] text-blue-400 shrink-0">gemini</span>
+                            <span className="truncate text-slate-200">Server Env (GEMINI_API_KEY)</span>
+                          </span>
+                          <span className="font-mono text-[11px] text-slate-500 shrink-0">{keysInfo.envKeyHint}</span>
+                        </label>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
+                  <div className="text-[11px] text-slate-400">
+                    Last check:{' '}
+                    <span className="font-mono text-slate-200">
+                      {currentAgent.config.last_model_check_status || 'unverified'}
+                    </span>
+                    {currentAgent.config.last_model_checked_at &&
+                      ` · ${new Date(currentAgent.config.last_model_checked_at).toLocaleString()}`}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleVerifyModel}
+                    disabled={verifyingModel}
+                    className="px-3 py-1.5 bg-[#0F1629] hover:bg-slate-800 border border-slate-700/80 disabled:opacity-50 text-slate-200 rounded-lg inline-flex items-center gap-1.5"
+                  >
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                    <span>{verifyingModel ? 'Checking AI API...' : 'Verify Model Availability'}</span>
+                  </button>
+                </div>
+
+                {verifyResult && (
+                  <div
+                    className={`p-3 rounded-lg border text-[11px] space-y-1 ${
+                      verifyResult.ok
+                        ? 'bg-emerald-950/20 border-emerald-500/30 text-emerald-200'
+                        : 'bg-rose-950/20 border-rose-500/30 text-rose-200'
+                    }`}
+                  >
+                    <div className="font-medium flex items-center gap-1.5">
+                      {verifyResult.ok ? (
+                        <CheckCircle2 className="w-3.5 h-3.5 text-emerald-400" />
+                      ) : (
+                        <ShieldAlert className="w-3.5 h-3.5 text-rose-400" />
+                      )}
+                      <span>Verified via {verifyResult.checkedWithKeyName}</span>
+                    </div>
+                    <div className="font-mono">
+                      Primary ({verifyResult.primary.provider ? `${verifyResult.primary.provider}: ` : ''}
+                      {verifyResult.primary.model}):{' '}
+                      {verifyResult.primary.available
+                        ? `Available (${verifyResult.primary.displayName || 'OK'})`
+                        : `Unavailable — ${verifyResult.primary.error}`}
+                    </div>
+                    {verifyResult.fallback && (
+                      <div className="font-mono">
+                        Fallback ({verifyResult.fallback.provider ? `${verifyResult.fallback.provider}: ` : ''}
+                        {verifyResult.fallback.model}):{' '}
+                        {verifyResult.fallback.available
+                          ? `Available (${verifyResult.fallback.displayName || 'OK'})`
+                          : `Unavailable — ${verifyResult.fallback.error}`}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </div>
+
+              {/* System Instructions Editor */}
+              <div className="p-5 space-y-3">
+                <div className="flex items-center justify-between">
+                  <label className="text-slate-200 font-medium">System Instructions (Prompt)</label>
+                  <span className="font-mono text-[11px] text-slate-500">
+                    Knowledge Base & 6-level compliance rules inject dynamically at runtime
+                  </span>
+                </div>
+                <textarea
+                  rows={12}
+                  value={instructions}
+                  onChange={(e) => setInstructions(e.target.value)}
+                  className="w-full bg-[#060913] border border-slate-800 rounded-lg px-3.5 py-3 text-slate-100 font-mono text-[12px] leading-relaxed focus:outline-none focus:border-blue-500"
+                />
+                <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
+                  <input
+                    value={changeNote}
+                    onChange={(e) => setChangeNote(e.target.value)}
+                    placeholder="Version change note (e.g. 'Tightened CTA clarity rules')"
+                    className="flex-1 min-w-[220px] bg-[#060913] border border-slate-800 rounded-lg px-3 py-2 text-white"
+                  />
+                  <button
+                    onClick={handleSave}
+                    disabled={saving}
+                    className="px-4 py-2 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-medium rounded-lg inline-flex items-center gap-2 whitespace-nowrap"
+                  >
+                    <Save className="w-3.5 h-3.5" />
+                    <span>{saving ? 'Saving...' : 'Save & Version'}</span>
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            {/* Sandbox & Version History */}
+            <div className="grid grid-cols-1 xl:grid-cols-2 gap-6">
+              <div className="bg-[#0B101E] border border-slate-800/80 rounded-lg p-5 space-y-3 text-xs">
+                <h3 className="text-sm font-semibold text-white">Live Prompt Sandbox</h3>
+                <textarea
+                  rows={4}
+                  value={testInput}
+                  onChange={(e) => setTestInput(e.target.value)}
+                  className="w-full bg-[#060913] border border-slate-800 rounded-lg px-3 py-2 text-slate-200"
+                  placeholder="Enter test prospect or email reply payload..."
+                />
+                <button
+                  onClick={handleTest}
+                  disabled={testing}
+                  className="w-full py-2 bg-slate-800 hover:bg-slate-700 text-white font-medium rounded-lg inline-flex items-center justify-center gap-2"
+                >
+                  <Play className="w-3.5 h-3.5 text-blue-400" />
+                  <span>{testing ? 'Running AI...' : 'Run Test Prompt'}</span>
+                </button>
+                {testOutput && (
+                  <div className="bg-[#060913] border border-slate-800 rounded-lg p-3 max-h-60 overflow-y-auto text-slate-300 whitespace-pre-wrap leading-relaxed">
+                    {testOutput}
+                  </div>
+                )}
+              </div>
+
+              <div className="bg-[#0B101E] border border-slate-800/80 rounded-lg p-5 space-y-3 text-xs">
+                <div className="flex items-center gap-2">
+                  <History className="w-4 h-4 text-slate-400" />
+                  <h3 className="text-sm font-semibold text-white">Prompt Version History</h3>
+                </div>
+                <div className="divide-y divide-slate-800/60 max-h-72 overflow-y-auto">
+                  {currentAgent.versions.map((v) => (
+                    <div key={v.id} className="py-2.5 flex items-start justify-between gap-2">
+                      <div>
+                        <div className="font-mono text-slate-200">
+                          v{v.version_number} · {v.model}
+                        </div>
+                        <div className="text-slate-400 mt-0.5">{v.change_note}</div>
+                        <div className="text-[11px] text-slate-500">
+                          {v.created_by} · {new Date(v.created_at).toLocaleDateString()}
+                        </div>
+                      </div>
+                      <button
+                        onClick={() => restoreVersion(v)}
+                        className="text-blue-400 hover:text-blue-300 inline-flex items-center gap-1 shrink-0"
+                      >
+                        <RotateCcw className="w-3 h-3" />
+                        <span>Load</span>
+                      </button>
+                    </div>
+                  ))}
+                </div>
               </div>
             </div>
           </div>
-        </div>
-      )}
+        )}
+      </div>
     </div>
   );
 }

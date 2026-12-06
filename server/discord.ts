@@ -20,6 +20,7 @@ export async function sendDiscordNotification(
       | 'campaign_completed'
       | 'mailbox_error'
       | 'sending_error'
+      | 'quality_attention'
       | 'system_error'
       | 'test';
     title: string;
@@ -36,6 +37,7 @@ export async function sendDiscordNotification(
     campaign_completed: 0x6366f1,
     mailbox_error: 0xef4444,
     sending_error: 0xf59e0b,
+    quality_attention: 0xf59e0b,
     system_error: 0xef4444,
     test: 0x3b82f6,
   };

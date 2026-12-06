@@ -41,12 +41,30 @@ function formatMailboxAuthError(host: string, err: unknown): string {
   return raw;
 }
 
+export interface DryRunSentPayload {
+  from: string;
+  to: string;
+  subject: string;
+  text: string;
+  html: string;
+  mailboxEmail: string;
+  messageId: string;
+}
+
+let dryRunSink: ((payload: DryRunSentPayload) => void) | null = null;
+export function setDryRunMailSink(fn: ((payload: DryRunSentPayload) => void) | null): void {
+  dryRunSink = fn;
+}
+
 export async function testSmtpConnection(input: {
   host: string;
   port: number;
   user: string;
   pass: string;
 }): Promise<{ ok: boolean; message: string }> {
+  if (process.env.GLIDE_SMTP_DRY_RUN === '1') {
+    return { ok: true, message: `SMTP connection verified in dry-run mode (${input.host}:${input.port}).` };
+  }
   const normalizedPass = normalizeMailboxPassword(input.host, input.pass);
   const transporter = nodemailer.createTransport({
     host: input.host,
@@ -78,6 +96,9 @@ export async function testImapConnection(input: {
   user: string;
   pass: string;
 }): Promise<{ ok: boolean; message: string }> {
+  if (process.env.GLIDE_SMTP_DRY_RUN === '1') {
+    return { ok: true, message: `IMAP connection verified in dry-run mode (${input.host}:${input.port}).` };
+  }
   const normalizedPass = normalizeMailboxPassword(input.host, input.pass);
   const client = new ImapFlow({
     host: input.host,
@@ -127,22 +148,9 @@ export async function sendMailViaSmtp(input: {
   inReplyTo?: string;
 }): Promise<{ messageId: string }> {
   const pass = normalizeMailboxPassword(input.mailbox.smtp_host, decryptSecret(input.mailbox.smtp_pass_enc));
-  if (!pass) {
+  if (!pass && process.env.GLIDE_SMTP_DRY_RUN !== '1') {
     throw new Error(`Mailbox ${input.mailbox.email} SMTP password could not be decrypted.`);
   }
-
-  const transporter = nodemailer.createTransport({
-    host: input.mailbox.smtp_host,
-    port: input.mailbox.smtp_port,
-    secure: input.mailbox.smtp_port === 465,
-    requireTLS: input.mailbox.smtp_port === 587,
-    auth: {
-      user: input.mailbox.smtp_user,
-      pass,
-    },
-    connectionTimeout: 15000,
-    greetingTimeout: 15000,
-  });
 
   const baseUrl = getAppBaseUrl();
   const unsubUrl = input.unsubscribeToken ? `${baseUrl}/api/unsubscribe/${input.unsubscribeToken}` : '';
@@ -166,11 +174,41 @@ export async function sendMailViaSmtp(input: {
       : '';
 
   const html = `<div style="font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;font-size:14px;color:#111827;">${htmlParagraphs}${unsubHtml}${trackingPixel}</div>`;
+  const fromField = input.mailbox.display_name
+    ? `"${input.mailbox.display_name.replace(/"/g, '')}" <${input.mailbox.email}>`
+    : input.mailbox.email;
+
+  if (process.env.GLIDE_SMTP_DRY_RUN === '1') {
+    const messageId = `<dryrun-${Date.now()}-${Math.random().toString(36).slice(2, 8)}@${input.mailbox.email.split('@')[1] || 'glide.local'}>`;
+    if (dryRunSink) {
+      dryRunSink({
+        from: fromField,
+        to: input.toEmail,
+        subject: input.subject,
+        text: fullText,
+        html,
+        mailboxEmail: input.mailbox.email,
+        messageId,
+      });
+    }
+    return { messageId };
+  }
+
+  const transporter = nodemailer.createTransport({
+    host: input.mailbox.smtp_host,
+    port: input.mailbox.smtp_port,
+    secure: input.mailbox.smtp_port === 465,
+    requireTLS: input.mailbox.smtp_port === 587,
+    auth: {
+      user: input.mailbox.smtp_user,
+      pass,
+    },
+    connectionTimeout: 15000,
+    greetingTimeout: 15000,
+  });
 
   const info = await transporter.sendMail({
-    from: input.mailbox.display_name
-      ? `"${input.mailbox.display_name.replace(/"/g, '')}" <${input.mailbox.email}>`
-      : input.mailbox.email,
+    from: fromField,
     to: input.toEmail,
     subject: input.subject,
     text: fullText,

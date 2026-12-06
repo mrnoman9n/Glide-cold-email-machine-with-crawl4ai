@@ -1,7 +1,10 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import Papa from 'papaparse';
 import {
+  AlertTriangle,
+  Check,
   ExternalLink,
+  Eye,
   FileSpreadsheet,
   Globe,
   Plus,
@@ -11,11 +14,13 @@ import {
   X,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
-import type { Campaign, Lead, LeadResearch } from '../types.ts';
+import type { Campaign, Lead, LeadDetailResponse } from '../types.ts';
 
 interface LeadsPageProps {
   refreshSignal: number;
 }
+
+type LeadDrawerTab = 'overview' | 'research' | 'generated' | 'sent' | 'activity' | 'replies';
 
 const TIMEZONE_OPTIONS = [
   'America/New_York',
@@ -61,11 +66,13 @@ export function LeadsPage({ refreshSignal }: LeadsPageProps) {
   const [csvCampaignId, setCsvCampaignId] = useState('');
   const [importing, setImporting] = useState(false);
 
-  // Research Drawer
-  const [activeResearchLead, setActiveResearchLead] = useState<Lead | null>(null);
-  const [researchReport, setResearchReport] = useState<LeadResearch | null>(null);
-  const [loadingResearch, setLoadingResearch] = useState(false);
+  // 6-Tab Lead Detail Drawer
+  const [activeLead, setActiveLead] = useState<Lead | null>(null);
+  const [leadDetail, setLeadDetail] = useState<LeadDetailResponse | null>(null);
+  const [drawerTab, setDrawerTab] = useState<LeadDrawerTab>('overview');
+  const [loadingDetail, setLoadingDetail] = useState(false);
   const [runningResearchId, setRunningResearchId] = useState<string | null>(null);
+  const [actingEmailId, setActingEmailId] = useState<string | null>(null);
 
   const loadData = async () => {
     setLoading(true);
@@ -88,7 +95,29 @@ export function LeadsPage({ refreshSignal }: LeadsPageProps) {
 
   useEffect(() => {
     loadData();
+    if (activeLead) {
+      loadLeadDetail(activeLead.id);
+    }
   }, [refreshSignal]);
+
+  const loadLeadDetail = async (leadId: string) => {
+    setLoadingDetail(true);
+    try {
+      const detail = await apiFetch<LeadDetailResponse>(`/api/leads/${leadId}/detail`);
+      setLeadDetail(detail);
+      setActiveLead(detail.lead);
+    } catch {
+      setLeadDetail(null);
+    } finally {
+      setLoadingDetail(false);
+    }
+  };
+
+  const openLeadDrawer = async (lead: Lead, initialTab: LeadDrawerTab = 'overview') => {
+    setActiveLead(lead);
+    setDrawerTab(initialTab);
+    await loadLeadDetail(lead.id);
+  };
 
   const filteredLeads = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -147,7 +176,7 @@ export function LeadsPage({ refreshSignal }: LeadsPageProps) {
         setBanner({
           type: 'ok',
           text: form.website
-            ? `Added ${form.email} and queued Crawl4AI prospect research.`
+            ? `Added ${form.email} and started automatic Crawl4AI prospect research.`
             : `Added ${form.email}.`,
         });
       }
@@ -165,6 +194,10 @@ export function LeadsPage({ refreshSignal }: LeadsPageProps) {
       await apiFetch(`/api/leads/${id}`, { method: 'DELETE' });
       setLeads((prev) => prev.filter((l) => l.id !== id));
       setSelectedIds((prev) => prev.filter((sid) => sid !== id));
+      if (activeLead?.id === id) {
+        setActiveLead(null);
+        setLeadDetail(null);
+      }
     } catch (err) {
       setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Delete failed.' });
     }
@@ -216,7 +249,7 @@ export function LeadsPage({ refreshSignal }: LeadsPageProps) {
       setCsvRows([]);
       setBanner({
         type: 'ok',
-        text: `Imported ${res.createdCount} leads (${res.duplicateCount} duplicates skipped). Research jobs queued.`,
+        text: `Imported ${res.createdCount} leads (${res.duplicateCount} duplicates skipped). Autonomous research & outreach queued.`,
       });
       await loadData();
     } catch (err) {
@@ -233,24 +266,14 @@ export function LeadsPage({ refreshSignal }: LeadsPageProps) {
         method: 'POST',
         body: JSON.stringify({ leadIds: selectedIds }),
       });
-      setBanner({ type: 'ok', text: `Enrolled ${res.added} lead(s) into campaign.` });
+      setBanner({
+        type: 'ok',
+        text: `Enrolled ${res.added} lead(s) into campaign. Autonomous research & outreach pipeline triggered.`,
+      });
       setSelectedIds([]);
+      await loadData();
     } catch (err) {
       setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Campaign assignment failed.' });
-    }
-  };
-
-  const openResearchDrawer = async (lead: Lead) => {
-    setActiveResearchLead(lead);
-    setResearchReport(null);
-    setLoadingResearch(true);
-    try {
-      const res = await apiFetch<{ lead: Lead; research: LeadResearch | null }>(`/api/leads/${lead.id}/research`);
-      setResearchReport(res.research);
-    } catch {
-      setResearchReport(null);
-    } finally {
-      setLoadingResearch(false);
     }
   };
 
@@ -258,16 +281,34 @@ export function LeadsPage({ refreshSignal }: LeadsPageProps) {
     setRunningResearchId(leadId);
     setBanner(null);
     try {
-      const res = await apiFetch<{ research: LeadResearch }>(`/api/leads/${leadId}/research`, {
+      await apiFetch(`/api/leads/${leadId}/research`, {
         method: 'POST',
       });
-      setResearchReport(res.research);
       setBanner({ type: 'ok', text: 'Crawl4AI website research completed.' });
       await loadData();
+      if (activeLead?.id === leadId) {
+        await loadLeadDetail(leadId);
+      }
     } catch (err) {
       setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Research failed.' });
     } finally {
       setRunningResearchId(null);
+    }
+  };
+
+  const handleApproveEmail = async (emailId: string, action: 'approve' | 'reject') => {
+    if (!activeLead) return;
+    setActingEmailId(emailId);
+    try {
+      await apiFetch(`/api/emails/${emailId}/approve`, {
+        method: 'POST',
+        body: JSON.stringify({ action }),
+      });
+      await loadLeadDetail(activeLead.id);
+    } catch (err) {
+      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Action failed.' });
+    } finally {
+      setActingEmailId(null);
     }
   };
 
@@ -279,13 +320,24 @@ export function LeadsPage({ refreshSignal }: LeadsPageProps) {
     }
   };
 
+  const groupedVariations = useMemo(() => {
+    if (!leadDetail?.variations.length) return [];
+    const byStep = new Map<number, typeof leadDetail.variations>();
+    for (const v of leadDetail.variations) {
+      const arr = byStep.get(v.step_number) || [];
+      arr.push(v);
+      byStep.set(v.step_number, arr);
+    }
+    return Array.from(byStep.entries()).sort((a, b) => a[0] - b[0]);
+  }, [leadDetail?.variations]);
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="text-xl font-semibold text-white tracking-tight">Leads & Prospect Intelligence</h1>
           <p className="text-sm text-slate-400 mt-0.5">
-            Supply target home-service leads manually or via CSV. Crawl4AI and Gemini research each website automatically.
+            Leads with websites are researched automatically via Crawl4AI & Gemini and reused across campaigns.
           </p>
         </div>
         <div className="flex items-center gap-3">
@@ -424,8 +476,12 @@ export function LeadsPage({ refreshSignal }: LeadsPageProps) {
               </thead>
               <tbody className="divide-y divide-slate-800/60">
                 {filteredLeads.map((l) => (
-                  <tr key={l.id} className="hover:bg-slate-900/40 transition-colors">
-                    <td className="py-3 px-4">
+                  <tr
+                    key={l.id}
+                    onClick={() => openLeadDrawer(l, 'overview')}
+                    className="hover:bg-slate-900/40 cursor-pointer transition-colors"
+                  >
+                    <td className="py-3 px-4" onClick={(e) => e.stopPropagation()}>
                       <input
                         type="checkbox"
                         checked={selectedIds.includes(l.id)}
@@ -450,7 +506,9 @@ export function LeadsPage({ refreshSignal }: LeadsPageProps) {
                         {l.website && (
                           <>
                             <span aria-hidden="true">·</span>
-                            <span className="truncate max-w-[160px] text-blue-400">{l.website.replace(/^https?:\/\//, '')}</span>
+                            <span className="truncate max-w-[160px] text-blue-400">
+                              {l.website.replace(/^https?:\/\//, '')}
+                            </span>
                           </>
                         )}
                       </div>
@@ -459,10 +517,10 @@ export function LeadsPage({ refreshSignal }: LeadsPageProps) {
                       <div>{[l.location, l.country].filter(Boolean).join(', ') || l.country}</div>
                       <div className="text-[11px] font-mono text-slate-500">{l.timezone}</div>
                     </td>
-                    <td className="py-3 px-3">
+                    <td className="py-3 px-3" onClick={(e) => e.stopPropagation()}>
                       <div className="flex items-center gap-2.5">
                         <button
-                          onClick={() => openResearchDrawer(l)}
+                          onClick={() => openLeadDrawer(l, 'research')}
                           className={`text-xs font-medium hover:underline whitespace-nowrap ${
                             l.research_status === 'completed'
                               ? 'text-emerald-400'
@@ -495,8 +553,15 @@ export function LeadsPage({ refreshSignal }: LeadsPageProps) {
                       </div>
                     </td>
                     <td className="py-3 px-3 capitalize text-slate-300">{l.outreach_status.replace(/_/g, ' ')}</td>
-                    <td className="py-3 px-4 text-right whitespace-nowrap">
+                    <td className="py-3 px-4 text-right whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
                       <div className="inline-flex items-center gap-3">
+                        <button
+                          onClick={() => openLeadDrawer(l, 'overview')}
+                          className="text-blue-400 hover:text-blue-300 inline-flex items-center gap-1"
+                        >
+                          <Eye className="w-3.5 h-3.5" />
+                          <span>Inspect</span>
+                        </button>
                         <button
                           onClick={() => openEditModal(l)}
                           className="text-slate-400 hover:text-white"
@@ -730,42 +795,47 @@ export function LeadsPage({ refreshSignal }: LeadsPageProps) {
         </div>
       )}
 
-      {/* Slide-Over Research Intelligence Drawer */}
-      {activeResearchLead && (
-        <div className="fixed inset-0 z-50 bg-black/60 flex justify-end">
-          <div className="bg-[#0B101E] border-l border-slate-800 w-full max-w-2xl h-full overflow-y-auto p-6 space-y-6">
+      {/* 6-Tab Slide-Over Lead Detail Drawer */}
+      {activeLead && (
+        <div className="fixed inset-0 z-50 bg-black/65 flex justify-end">
+          <div className="bg-[#0B101E] border-l border-slate-800 w-full max-w-3xl h-full overflow-y-auto p-6 space-y-5 text-xs">
             <div className="flex items-start justify-between gap-4 pb-4 border-b border-slate-800/80">
               <div>
                 <h2 className="text-base font-semibold text-white">
-                  {activeResearchLead.company_name || activeResearchLead.email}
+                  {activeLead.company_name || `${activeLead.first_name} ${activeLead.last_name}`.trim() || activeLead.email}
                 </h2>
-                <div className="text-xs text-slate-400 mt-1 flex items-center gap-2">
-                  <span>{activeResearchLead.industry || 'Home Services'}</span>
+                <div className="text-slate-400 mt-1 flex flex-wrap items-center gap-2">
+                  <span className="font-mono text-slate-300">{activeLead.email}</span>
                   <span aria-hidden="true">·</span>
-                  <span>{activeResearchLead.location || activeResearchLead.country}</span>
-                  {activeResearchLead.website && (
+                  <span>{activeLead.industry || 'Home Services'}</span>
+                  <span aria-hidden="true">·</span>
+                  <span className="font-mono">{activeLead.timezone}</span>
+                  {activeLead.website && (
                     <>
                       <span aria-hidden="true">·</span>
-                      <span className="text-blue-400">{activeResearchLead.website}</span>
+                      <span className="text-blue-400">{activeLead.website}</span>
                     </>
                   )}
                 </div>
               </div>
-              <div className="flex items-center gap-2">
-                {activeResearchLead.website && (
+              <div className="flex items-center gap-2 shrink-0">
+                {activeLead.website && (
                   <button
-                    onClick={() => runResearchNow(activeResearchLead.id)}
-                    disabled={runningResearchId === activeResearchLead.id}
-                    className="px-3 py-1.5 text-xs font-medium bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white rounded-lg flex items-center gap-1.5 whitespace-nowrap"
+                    onClick={() => runResearchNow(activeLead.id)}
+                    disabled={runningResearchId === activeLead.id}
+                    className="px-3 py-1.5 font-medium bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white rounded-lg flex items-center gap-1.5 whitespace-nowrap"
                   >
                     <Globe className="w-3.5 h-3.5" />
                     <span>
-                      {runningResearchId === activeResearchLead.id ? 'Crawling Website...' : 'Run Crawl4AI Research'}
+                      {runningResearchId === activeLead.id ? 'Crawling...' : 'Re-Research Site'}
                     </span>
                   </button>
                 )}
                 <button
-                  onClick={() => setActiveResearchLead(null)}
+                  onClick={() => {
+                    setActiveLead(null);
+                    setLeadDetail(null);
+                  }}
                   className="p-1.5 text-slate-400 hover:text-white"
                 >
                   <X className="w-4 h-4" />
@@ -773,115 +843,450 @@ export function LeadsPage({ refreshSignal }: LeadsPageProps) {
               </div>
             </div>
 
-            {loadingResearch ? (
-              <div className="py-12 text-center text-xs text-slate-400">Loading research report...</div>
-            ) : !researchReport ? (
-              <div className="py-12 text-center space-y-3">
-                <p className="text-sm text-slate-300">No Crawl4AI research report generated yet.</p>
-                <p className="text-xs text-slate-500">
-                  {activeResearchLead.website
-                    ? 'Click "Run Crawl4AI Research" to discover pages, extract business content, and generate verified personalization angles.'
-                    : 'Add a website URL to this lead first to enable website research.'}
-                </p>
-              </div>
+            {/* 6-Tab Navigation */}
+            <div className="flex flex-wrap items-center gap-1 p-1 bg-[#060913] border border-slate-800 rounded-lg">
+              {(
+                [
+                  { id: 'overview', label: 'Overview' },
+                  { id: 'research', label: 'Research' },
+                  { id: 'generated', label: `Generated Emails (${leadDetail?.variations.length ?? 0})` },
+                  { id: 'sent', label: `Sent History (${leadDetail?.scheduledEmails.length ?? 0})` },
+                  { id: 'activity', label: `Timeline (${leadDetail?.activityLogs.length ?? 0})` },
+                  { id: 'replies', label: `Replies (${leadDetail?.conversations.length ?? 0})` },
+                ] as Array<{ id: LeadDrawerTab; label: string }>
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  onClick={() => setDrawerTab(tab.id)}
+                  className={`px-3 py-1.5 font-medium rounded-md transition-colors whitespace-nowrap ${
+                    drawerTab === tab.id ? 'bg-slate-800 text-white' : 'text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+
+            {loadingDetail && !leadDetail ? (
+              <div className="py-12 text-center text-slate-400">Loading prospect dossier...</div>
+            ) : !leadDetail ? (
+              <div className="py-12 text-center text-slate-400">Unable to load prospect details.</div>
             ) : (
-              <div className="space-y-5 text-xs">
-                <div className="flex items-center justify-between text-slate-400 pb-3 border-b border-slate-800/60">
-                  <span>Research Confidence Score</span>
-                  <span className="font-mono text-sm font-semibold text-emerald-400 tabular-nums">
-                    {researchReport.confidence_score} / 100
-                  </span>
-                </div>
-
-                <div>
-                  <h3 className="font-semibold text-slate-200 mb-1.5">Company Overview</h3>
-                  <p className="text-slate-300 leading-relaxed">{researchReport.company_overview}</p>
-                </div>
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-slate-800/60">
-                  <div>
-                    <h3 className="font-semibold text-slate-200 mb-1.5">Main Services</h3>
-                    <ul className="space-y-1 text-slate-300 list-disc list-inside">
-                      {researchReport.main_services.map((s, i) => (
-                        <li key={i}>{s}</li>
-                      ))}
-                    </ul>
-                  </div>
-                  <div>
-                    <h3 className="font-semibold text-slate-200 mb-1.5">Target Audience & Positioning</h3>
-                    <p className="text-slate-300 leading-relaxed">{researchReport.target_audience}</p>
-                    <p className="text-slate-400 mt-1 leading-relaxed">{researchReport.business_positioning}</p>
-                  </div>
-                </div>
-
-                <div className="pt-2 border-t border-slate-800/60">
-                  <div className="flex items-center justify-between mb-1.5">
-                    <h3 className="font-semibold text-white">AI Recommended Copy Framework</h3>
-                    <span className="font-mono text-xs font-semibold text-blue-400">
-                      Variant {researchReport.recommended_framework || 'A'}
-                    </span>
-                  </div>
-                  <p className="text-slate-300 leading-relaxed">
-                    {researchReport.recommended_reason ||
-                      'Matched to the strongest verified bottleneck and operational trigger on their website.'}
-                  </p>
-                </div>
-
-                {researchReport.bottleneck_hypotheses?.length > 0 && (
-                  <div className="pt-2 border-t border-slate-800/60">
-                    <h3 className="font-semibold text-amber-400 mb-1.5">Diagnosed Bottlenecks & Lead-Leak Risks</h3>
-                    <ul className="space-y-1 text-slate-300 list-disc list-inside">
-                      {researchReport.bottleneck_hypotheses.map((b, i) => (
-                        <li key={i}>{b}</li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-
-                <div className="pt-2 border-t border-slate-800/60">
-                  <h3 className="font-semibold text-emerald-400 mb-1.5">Verified Facts (Observed Directly)</h3>
-                  <ul className="space-y-1 text-slate-300 list-disc list-inside">
-                    {researchReport.verified_facts.map((f, i) => (
-                      <li key={i}>{f}</li>
-                    ))}
-                  </ul>
-                </div>
-
-                <div className="pt-2 border-t border-slate-800/60">
-                  <h3 className="font-semibold text-blue-400 mb-1.5">Personalization Angles & Opportunities</h3>
-                  <ul className="space-y-1.5 text-slate-300 list-disc list-inside">
-                    {researchReport.personalization_angles.map((a, i) => (
-                      <li key={i}>{a}</li>
-                    ))}
-                    {researchReport.opportunities.map((o, i) => (
-                      <li key={`opp-${i}`} className="text-slate-400">{o}</li>
-                    ))}
-                  </ul>
-                </div>
-
-                {researchReport.unknown_fields.length > 0 && (
-                  <div className="pt-2 border-t border-slate-800/60">
-                    <h3 className="font-semibold text-amber-400 mb-1.5">Unverified / Unknown Details</h3>
-                    <ul className="space-y-1 text-slate-400 list-disc list-inside">
-                      {researchReport.unknown_fields.map((u, i) => (
-                        <li key={i}>{u}</li>
-                      ))}
-                    </ul>
-                  </div>
-                )}
-
-                <div className="pt-2 border-t border-slate-800/60">
-                  <h3 className="font-semibold text-slate-200 mb-1.5">Crawled Source URLs</h3>
-                  <div className="space-y-1">
-                    {researchReport.source_urls.map((u, i) => (
-                      <div key={i} className="flex items-center gap-1.5 text-blue-400 font-mono text-[11px] truncate">
-                        <ExternalLink className="w-3 h-3 shrink-0" />
-                        <span className="truncate">{u}</span>
+              <>
+                {drawerTab === 'overview' && (
+                  <div className="space-y-5">
+                    <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 border border-slate-800/80 bg-[#060913] rounded-lg p-4">
+                      <div>
+                        <div className="text-slate-500">Contact</div>
+                        <div className="text-white font-medium mt-0.5">
+                          {`${leadDetail.lead.first_name} ${leadDetail.lead.last_name}`.trim() || '—'}
+                        </div>
                       </div>
-                    ))}
+                      <div>
+                        <div className="text-slate-500">Research Status</div>
+                        <div className="capitalize text-slate-200 mt-0.5">
+                          {leadDetail.lead.research_status.replace(/_/g, ' ')}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-slate-500">Outreach Status</div>
+                        <div className="capitalize text-slate-200 mt-0.5">
+                          {leadDetail.lead.outreach_status.replace(/_/g, ' ')}
+                        </div>
+                      </div>
+                      <div>
+                        <div className="text-slate-500">Location</div>
+                        <div className="text-slate-200 mt-0.5">
+                          {[leadDetail.lead.location, leadDetail.lead.country].filter(Boolean).join(', ') || '—'}
+                        </div>
+                      </div>
+                    </div>
+
+                    {leadDetail.lead.custom_notes && (
+                      <div className="border border-slate-800/80 bg-[#060913] rounded-lg p-4">
+                        <div className="text-slate-400 font-medium mb-1">Custom Notes</div>
+                        <p className="text-slate-300 leading-relaxed">{leadDetail.lead.custom_notes}</p>
+                      </div>
+                    )}
+
+                    <div className="space-y-2.5">
+                      <h3 className="font-semibold text-white">Campaign Enrollments</h3>
+                      {leadDetail.campaignLeads.length === 0 ? (
+                        <div className="border border-slate-800/70 rounded-lg p-6 text-center text-slate-400">
+                          Not enrolled in any campaign yet.
+                        </div>
+                      ) : (
+                        <div className="divide-y divide-slate-800/70 border border-slate-800/80 rounded-lg bg-[#060913]">
+                          {leadDetail.campaignLeads.map((cl) => (
+                            <div key={cl.id} className="p-3.5 space-y-1.5">
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <span className="font-medium text-white">{cl.campaign_name}</span>
+                                <span className="font-mono text-slate-300">
+                                  Step {cl.current_step}/4 · <span className="capitalize">{cl.status.replace(/_/g, ' ')}</span>
+                                </span>
+                              </div>
+                              <div className="text-slate-500 flex flex-wrap items-center gap-3">
+                                <span>Campaign: {cl.campaign_status}</span>
+                                {cl.next_send_at && (
+                                  <span className="font-mono">
+                                    Next Send: {new Date(cl.next_send_at).toLocaleString()}
+                                  </span>
+                                )}
+                                {cl.regeneration_count > 0 && (
+                                  <span className="font-mono">QC Retries: {cl.regeneration_count}</span>
+                                )}
+                              </div>
+                              {cl.attention_reason && (
+                                <div className="text-amber-300 flex items-start gap-1.5 pt-1">
+                                  <AlertTriangle className="w-3.5 h-3.5 shrink-0 mt-0.5" />
+                                  <span>{cl.attention_reason}</span>
+                                </div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
                   </div>
-                </div>
-              </div>
+                )}
+
+                {drawerTab === 'research' && (
+                  !leadDetail.research ? (
+                    <div className="py-12 text-center space-y-3 border border-slate-800/70 rounded-lg">
+                      <p className="text-sm text-slate-300">No Crawl4AI research report generated yet.</p>
+                      <p className="text-slate-500">
+                        {activeLead.website
+                          ? 'Research runs automatically on enrollment, or click "Re-Research Site" above.'
+                          : 'Add a website URL to enable automated prospect research.'}
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="space-y-5">
+                      <div className="flex items-center justify-between text-slate-400 pb-3 border-b border-slate-800/60">
+                        <span>Research Confidence Score</span>
+                        <span className="font-mono text-sm font-semibold text-emerald-400 tabular-nums">
+                          {leadDetail.research.confidence_score} / 100
+                        </span>
+                      </div>
+
+                      <div>
+                        <h3 className="font-semibold text-slate-200 mb-1.5">Company Overview</h3>
+                        <p className="text-slate-300 leading-relaxed">{leadDetail.research.company_overview}</p>
+                      </div>
+
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 pt-2 border-t border-slate-800/60">
+                        <div>
+                          <h3 className="font-semibold text-slate-200 mb-1.5">Main Services</h3>
+                          <ul className="space-y-1 text-slate-300 list-disc list-inside">
+                            {leadDetail.research.main_services.map((s, i) => (
+                              <li key={i}>{s}</li>
+                            ))}
+                          </ul>
+                        </div>
+                        <div>
+                          <h3 className="font-semibold text-slate-200 mb-1.5">Target Audience & Positioning</h3>
+                          <p className="text-slate-300 leading-relaxed">{leadDetail.research.target_audience}</p>
+                          <p className="text-slate-400 mt-1 leading-relaxed">{leadDetail.research.business_positioning}</p>
+                        </div>
+                      </div>
+
+                      <div className="pt-2 border-t border-slate-800/60">
+                        <div className="flex items-center justify-between mb-1.5">
+                          <h3 className="font-semibold text-white">AI Recommended Copy Framework</h3>
+                          <span className="font-mono font-semibold text-blue-400">
+                            Variant {leadDetail.research.recommended_framework || 'A'}
+                          </span>
+                        </div>
+                        <p className="text-slate-300 leading-relaxed">
+                          {leadDetail.research.recommended_reason ||
+                            'Matched to the strongest verified bottleneck and operational trigger on their website.'}
+                        </p>
+                      </div>
+
+                      {leadDetail.research.bottleneck_hypotheses?.length > 0 && (
+                        <div className="pt-2 border-t border-slate-800/60">
+                          <h3 className="font-semibold text-amber-400 mb-1.5">Diagnosed Bottlenecks & Lead-Leak Risks</h3>
+                          <ul className="space-y-1 text-slate-300 list-disc list-inside">
+                            {leadDetail.research.bottleneck_hypotheses.map((b, i) => (
+                              <li key={i}>{b}</li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+
+                      <div className="pt-2 border-t border-slate-800/60">
+                        <h3 className="font-semibold text-emerald-400 mb-1.5">Verified Facts (Observed Directly)</h3>
+                        <ul className="space-y-1 text-slate-300 list-disc list-inside">
+                          {leadDetail.research.verified_facts.map((f, i) => (
+                            <li key={i}>{f}</li>
+                          ))}
+                        </ul>
+                      </div>
+
+                      <div className="pt-2 border-t border-slate-800/60">
+                        <h3 className="font-semibold text-blue-400 mb-1.5">Personalization Angles & Opportunities</h3>
+                        <ul className="space-y-1.5 text-slate-300 list-disc list-inside">
+                          {leadDetail.research.personalization_angles.map((a, i) => (
+                            <li key={i}>{a}</li>
+                          ))}
+                          {leadDetail.research.opportunities.map((o, i) => (
+                            <li key={`opp-${i}`} className="text-slate-400">
+                              {o}
+                            </li>
+                          ))}
+                        </ul>
+                      </div>
+
+                      {leadDetail.research.unknown_fields.length > 0 && (
+                        <div className="pt-2 border-t border-slate-800/60">
+                          <h3 className="font-semibold text-amber-400 mb-1.5">Unverified / Unknown Details</h3>
+                          <ul className="space-y-1 text-slate-400 list-disc list-inside">
+                            {leadDetail.research.unknown_fields.map((u, i) => (
+                              <li key={i}>{u}</li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+
+                      <div className="pt-2 border-t border-slate-800/60">
+                        <h3 className="font-semibold text-slate-200 mb-1.5">Crawled Source URLs</h3>
+                        <div className="space-y-1">
+                          {leadDetail.research.source_urls.map((u, i) => (
+                            <div key={i} className="flex items-center gap-1.5 text-blue-400 font-mono text-[11px] truncate">
+                              <ExternalLink className="w-3 h-3 shrink-0" />
+                              <span className="truncate">{u}</span>
+                            </div>
+                          ))}
+                        </div>
+                      </div>
+                    </div>
+                  )
+                )}
+
+                {drawerTab === 'generated' && (
+                  <div className="space-y-5">
+                    {groupedVariations.length === 0 ? (
+                      <div className="py-12 text-center border border-slate-800/70 rounded-lg text-slate-400">
+                        No AI copy variations generated for this lead yet.
+                      </div>
+                    ) : (
+                      groupedVariations.map(([stepNumber, vars]) => (
+                        <div key={stepNumber} className="space-y-3">
+                          <h3 className="font-semibold text-white">Step {stepNumber} Variations</h3>
+                          {vars.map((v) => (
+                            <div
+                              key={v.id}
+                              className={`border rounded-lg p-4 space-y-2.5 ${
+                                v.is_selected ? 'border-blue-500/60 bg-blue-950/15' : 'border-slate-800/80 bg-[#060913]'
+                              }`}
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-800/60">
+                                <div className="flex items-center gap-2">
+                                  <span className="font-mono text-blue-400 font-semibold">Variant {v.variant_code}</span>
+                                  <span className="text-slate-600" aria-hidden="true">·</span>
+                                  <span className="text-white font-medium">{v.angle_name}</span>
+                                  {v.is_selected && (
+                                    <span className="text-emerald-400 font-medium inline-flex items-center gap-1">
+                                      <Check className="w-3.5 h-3.5" />
+                                      AI Selected
+                                    </span>
+                                  )}
+                                </div>
+                                <span className="font-mono tabular-nums text-blue-400 font-semibold">
+                                  QC {v.score}/100
+                                </span>
+                              </div>
+                              <div className="text-slate-100 font-medium">Subject: {v.subject}</div>
+                              <div className="text-slate-300 whitespace-pre-wrap leading-relaxed">{v.body}</div>
+                              {v.evaluation_breakdown && (
+                                <div className="pt-2 border-t border-slate-800/50 space-y-1.5">
+                                  <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-[11px] font-mono tabular-nums text-slate-400">
+                                    <span>Pers: {v.evaluation_breakdown.personalization}</span>
+                                    <span>Fact: {v.evaluation_breakdown.research_accuracy}</span>
+                                    <span>Rel: {v.evaluation_breakdown.relevance}</span>
+                                    <span>Nat: {v.evaluation_breakdown.natural_language}</span>
+                                    <span>Subj: {v.evaluation_breakdown.subject_quality}</span>
+                                    <span>Clarity: {v.evaluation_breakdown.clarity}</span>
+                                    <span>Value: {v.evaluation_breakdown.value_proposition}</span>
+                                    <span>CTA: {v.evaluation_breakdown.cta_quality}</span>
+                                    <span>SpamSafe: {v.evaluation_breakdown.spam_risk_safety}</span>
+                                    <span className={v.evaluation_breakdown.compliance_passed ? 'text-emerald-400' : 'text-rose-400'}>
+                                      Compliance: {v.evaluation_breakdown.compliance_passed ? 'PASS' : 'FAIL'}
+                                    </span>
+                                  </div>
+                                  {v.evaluation_breakdown.issues?.length > 0 && (
+                                    <div className="text-amber-300">
+                                      Issues: {v.evaluation_breakdown.issues.join(' · ')}
+                                    </div>
+                                  )}
+                                </div>
+                              )}
+                              {v.selection_reason && (
+                                <div className="text-slate-400 pt-1">Selection Rationale: {v.selection_reason}</div>
+                              )}
+                              {v.evaluation_notes && (
+                                <div className="text-slate-500">QC Notes: {v.evaluation_notes}</div>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      ))
+                    )}
+                  </div>
+                )}
+
+                {drawerTab === 'sent' && (
+                  <div className="space-y-3">
+                    {leadDetail.scheduledEmails.length === 0 ? (
+                      <div className="py-12 text-center border border-slate-800/70 rounded-lg text-slate-400">
+                        No scheduled or sent emails recorded for this lead yet.
+                      </div>
+                    ) : (
+                      leadDetail.scheduledEmails.map((se) => {
+                        const subj = se.sent_snapshot?.subject || se.subject;
+                        const body = se.sent_snapshot?.body || se.body;
+                        const mbEmail = se.sent_snapshot?.mailbox_email || se.mailbox_email;
+                        const when = se.sent_snapshot?.sent_at || se.sent_at || se.scheduled_for_utc;
+                        return (
+                          <div key={se.id} className="border border-slate-800/80 bg-[#060913] rounded-lg p-4 space-y-2.5">
+                            <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-800/60">
+                              <div className="font-mono text-slate-200">
+                                Step {se.step_number} · Var {se.sent_snapshot?.variant_code || se.variant_code} ·{' '}
+                                <span className="text-slate-400">{se.campaign_name}</span>
+                              </div>
+                              <div className="flex items-center gap-3">
+                                <span className="font-mono tabular-nums text-blue-400">QC {se.quality_score ?? 0}/100</span>
+                                <span
+                                  className={`capitalize font-medium ${
+                                    se.status === 'sent'
+                                      ? 'text-emerald-400'
+                                      : se.status === 'failed'
+                                      ? 'text-rose-400'
+                                      : 'text-blue-400'
+                                  }`}
+                                >
+                                  {se.status}
+                                </span>
+                              </div>
+                            </div>
+                            <div className="text-slate-400 flex flex-wrap items-center gap-3 text-[11px] font-mono">
+                              <span>{se.sent_snapshot ? 'Sent' : 'Scheduled'}: {new Date(when).toLocaleString()}</span>
+                              <span>Mailbox: {mbEmail || 'Auto'}</span>
+                              <span>
+                                Approval:{' '}
+                                {se.approval_status === 'pending_review'
+                                  ? 'Pending Review'
+                                  : se.approved_by === 'manual'
+                                  ? 'Manual'
+                                  : 'AI Autonomous'}
+                              </span>
+                            </div>
+                            <div className="text-white font-medium">{subj}</div>
+                            <div className="text-slate-300 whitespace-pre-wrap leading-relaxed">{body}</div>
+                            {se.selection_reason && (
+                              <div className="text-slate-400 pt-2 border-t border-slate-800/50">
+                                AI Selection: {se.selection_reason}
+                              </div>
+                            )}
+                            {se.status === 'pending' && se.approval_status === 'pending_review' && (
+                              <div className="flex justify-end gap-2 pt-2">
+                                <button
+                                  disabled={actingEmailId === se.id}
+                                  onClick={() => handleApproveEmail(se.id, 'reject')}
+                                  className="px-3 py-1.5 bg-rose-600/20 text-rose-300 rounded font-medium"
+                                >
+                                  Reject
+                                </button>
+                                <button
+                                  disabled={actingEmailId === se.id}
+                                  onClick={() => handleApproveEmail(se.id, 'approve')}
+                                  className="px-3 py-1.5 bg-emerald-600 text-white rounded font-medium"
+                                >
+                                  Approve & Send
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })
+                    )}
+                  </div>
+                )}
+
+                {drawerTab === 'activity' && (
+                  <div className="border border-slate-800/80 bg-[#060913] rounded-lg divide-y divide-slate-800/60">
+                    {leadDetail.activityLogs.length === 0 ? (
+                      <div className="py-10 text-center text-slate-400">No activity recorded for this lead yet.</div>
+                    ) : (
+                      leadDetail.activityLogs.map((act) => (
+                        <div key={act.id} className="p-3.5 flex items-start justify-between gap-4">
+                          <div>
+                            <div
+                              className={
+                                act.level === 'error'
+                                  ? 'text-rose-400'
+                                  : act.level === 'warning'
+                                  ? 'text-amber-300'
+                                  : 'text-slate-200'
+                              }
+                            >
+                              {act.summary}
+                            </div>
+                            <div className="text-[11px] text-slate-500 mt-0.5 capitalize">
+                              {act.action.replace(/_/g, ' ')}
+                            </div>
+                          </div>
+                          <span className="font-mono tabular-nums text-[11px] text-slate-500 whitespace-nowrap">
+                            {new Date(act.created_at).toLocaleString()}
+                          </span>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                )}
+
+                {drawerTab === 'replies' && (
+                  <div className="space-y-4">
+                    {leadDetail.conversations.length === 0 ? (
+                      <div className="py-12 text-center border border-slate-800/70 rounded-lg text-slate-400">
+                        No inbound replies or email threads recorded yet.
+                      </div>
+                    ) : (
+                      leadDetail.conversations.map((conv) => (
+                        <div key={conv.id} className="border border-slate-800/80 bg-[#060913] rounded-lg p-4 space-y-3">
+                          <div className="flex flex-wrap items-center justify-between gap-2 pb-2 border-b border-slate-800/70">
+                            <div>
+                              <div className="text-white font-medium">{conv.subject}</div>
+                              <div className="text-slate-400 text-[11px]">{conv.classification_reason}</div>
+                            </div>
+                            <span className="font-mono text-blue-400 font-medium">{conv.classification}</span>
+                          </div>
+                          <div className="space-y-2.5">
+                            {conv.messages.map((m) => (
+                              <div
+                                key={m.id}
+                                className={`p-3 rounded-lg border ${
+                                  m.direction === 'inbound'
+                                    ? 'border-emerald-500/30 bg-emerald-950/15'
+                                    : 'border-slate-800 bg-[#0B101E]'
+                                }`}
+                              >
+                                <div className="flex items-center justify-between text-[11px] text-slate-400 mb-1">
+                                  <span>
+                                    {m.direction === 'inbound' ? `From ${m.from_email}` : `Sent via ${m.from_email}`}
+                                  </span>
+                                  <span className="font-mono">{new Date(m.received_at).toLocaleString()}</span>
+                                </div>
+                                <div className="text-slate-200 whitespace-pre-wrap leading-relaxed">{m.body_text}</div>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      ))
+                    )}
+                  </div>
+                )}
+              </>
             )}
           </div>
         </div>
@@ -889,3 +1294,4 @@ export function LeadsPage({ refreshSignal }: LeadsPageProps) {
     </div>
   );
 }
+

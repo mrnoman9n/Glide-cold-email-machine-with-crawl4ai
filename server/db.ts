@@ -16,10 +16,13 @@ import type {
   BackgroundJob,
   Campaign,
   CampaignLead,
+  CampaignMetrics,
   Conversation,
   EmailEvent,
+  EmailHistoryItem,
   EmailSequenceStep,
   EmailVariation,
+  EvaluationBreakdown,
   GeminiApiKey,
   GeminiKeyStatus,
   GeminiRateLimit,
@@ -27,6 +30,7 @@ import type {
   KnowledgeEmbedding,
   KnowledgeEntry,
   Lead,
+  LeadDetailResponse,
   LeadResearch,
   LearningInsight,
   Mailbox,
@@ -35,6 +39,7 @@ import type {
   Organization,
   PromptVersion,
   ScheduledEmail,
+  SentEmailSnapshot,
   SuppressionRecord,
   UsageAgentSlug,
   User,
@@ -42,12 +47,15 @@ import type {
   VariantPerformance,
 } from './types.ts';
 
-const DATA_DIR = path.resolve(process.cwd(), 'data');
+const DB_FILE = process.env.GLIDE_DB_PATH?.trim()
+  ? path.resolve(process.env.GLIDE_DB_PATH.trim())
+  : path.resolve(process.cwd(), 'data', 'glide.db');
+const DATA_DIR = path.dirname(DB_FILE);
 if (!fs.existsSync(DATA_DIR)) {
   fs.mkdirSync(DATA_DIR, { recursive: true });
 }
 
-const sqlite = new Database(path.join(DATA_DIR, 'glide.db'));
+const sqlite = new Database(DB_FILE);
 sqlite.pragma('journal_mode = WAL');
 sqlite.pragma('foreign_keys = ON');
 
@@ -168,6 +176,13 @@ CREATE TABLE IF NOT EXISTS campaigns (
   track_opens INTEGER NOT NULL DEFAULT 0,
   auto_reply_policy TEXT NOT NULL DEFAULT 'manual_approval',
   ab_testing_mode TEXT NOT NULL DEFAULT 'auto_ai_decide',
+  autonomous_approval INTEGER NOT NULL DEFAULT 1,
+  min_quality_score INTEGER NOT NULL DEFAULT 75,
+  max_regeneration_attempts INTEGER NOT NULL DEFAULT 2,
+  variation_count INTEGER NOT NULL DEFAULT 3,
+  auto_send INTEGER NOT NULL DEFAULT 1,
+  priority INTEGER NOT NULL DEFAULT 5,
+  ab_testing_guidelines TEXT NOT NULL DEFAULT '',
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -193,6 +208,8 @@ CREATE TABLE IF NOT EXISTS campaign_leads (
   assigned_mailbox_id TEXT,
   next_send_at TEXT,
   last_sent_at TEXT,
+  attention_reason TEXT NOT NULL DEFAULT '',
+  regeneration_count INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   UNIQUE (campaign_id, lead_id)
@@ -210,6 +227,8 @@ CREATE TABLE IF NOT EXISTS email_variations (
   body TEXT NOT NULL,
   score INTEGER NOT NULL DEFAULT 0,
   evaluation_notes TEXT NOT NULL DEFAULT '',
+  evaluation_breakdown TEXT,
+  selection_reason TEXT NOT NULL DEFAULT '',
   is_selected INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   UNIQUE (campaign_lead_id, step_number, variation_index)
@@ -229,6 +248,12 @@ CREATE TABLE IF NOT EXISTS scheduled_emails (
   body TEXT NOT NULL,
   scheduled_for_utc TEXT NOT NULL,
   status TEXT NOT NULL DEFAULT 'pending',
+  approval_status TEXT NOT NULL DEFAULT 'approved',
+  approved_by TEXT DEFAULT 'ai_autonomous',
+  approved_at TEXT,
+  quality_score INTEGER NOT NULL DEFAULT 0,
+  selection_reason TEXT NOT NULL DEFAULT '',
+  sent_snapshot TEXT,
   idempotency_key TEXT NOT NULL UNIQUE,
   unsubscribe_token TEXT NOT NULL UNIQUE,
   retry_count INTEGER NOT NULL DEFAULT 0,
@@ -515,6 +540,23 @@ ensureColumn('gemini_api_keys', 'provider', "provider TEXT NOT NULL DEFAULT 'gem
 ensureColumn('gemini_api_keys', 'base_url', "base_url TEXT NOT NULL DEFAULT ''");
 ensureColumn('gemini_api_keys', 'default_model', "default_model TEXT NOT NULL DEFAULT ''");
 ensureColumn('gemini_usage_logs', 'provider', "provider TEXT NOT NULL DEFAULT 'gemini'");
+ensureColumn('campaigns', 'autonomous_approval', 'autonomous_approval INTEGER NOT NULL DEFAULT 1');
+ensureColumn('campaigns', 'min_quality_score', 'min_quality_score INTEGER NOT NULL DEFAULT 75');
+ensureColumn('campaigns', 'max_regeneration_attempts', 'max_regeneration_attempts INTEGER NOT NULL DEFAULT 2');
+ensureColumn('campaigns', 'variation_count', 'variation_count INTEGER NOT NULL DEFAULT 3');
+ensureColumn('campaigns', 'auto_send', 'auto_send INTEGER NOT NULL DEFAULT 1');
+ensureColumn('campaigns', 'priority', 'priority INTEGER NOT NULL DEFAULT 5');
+ensureColumn('campaigns', 'ab_testing_guidelines', "ab_testing_guidelines TEXT NOT NULL DEFAULT ''");
+ensureColumn('campaign_leads', 'attention_reason', "attention_reason TEXT NOT NULL DEFAULT ''");
+ensureColumn('campaign_leads', 'regeneration_count', 'regeneration_count INTEGER NOT NULL DEFAULT 0');
+ensureColumn('email_variations', 'evaluation_breakdown', 'evaluation_breakdown TEXT');
+ensureColumn('email_variations', 'selection_reason', "selection_reason TEXT NOT NULL DEFAULT ''");
+ensureColumn('scheduled_emails', 'approval_status', "approval_status TEXT NOT NULL DEFAULT 'approved'");
+ensureColumn('scheduled_emails', 'approved_by', "approved_by TEXT DEFAULT 'ai_autonomous'");
+ensureColumn('scheduled_emails', 'approved_at', 'approved_at TEXT');
+ensureColumn('scheduled_emails', 'quality_score', 'quality_score INTEGER NOT NULL DEFAULT 0');
+ensureColumn('scheduled_emails', 'selection_reason', "selection_reason TEXT NOT NULL DEFAULT ''");
+ensureColumn('scheduled_emails', 'sent_snapshot', 'sent_snapshot TEXT');
 
 function syncUpgradedDefaultsForSqlite(): void {
   const orgs = sqlite.prepare('SELECT id FROM organizations').all() as Array<{ id: string }>;
@@ -764,6 +806,87 @@ function mapCampaignRow(r: Record<string, unknown>): Campaign {
     track_opens: Boolean(r.track_opens),
     auto_reply_policy: (r.auto_reply_policy as Campaign['auto_reply_policy']) || 'manual_approval',
     ab_testing_mode: (r.ab_testing_mode as Campaign['ab_testing_mode']) || 'auto_ai_decide',
+    autonomous_approval: r.autonomous_approval === undefined || r.autonomous_approval === null ? true : Boolean(r.autonomous_approval),
+    min_quality_score: r.min_quality_score !== undefined && r.min_quality_score !== null ? Number(r.min_quality_score) : 75,
+    max_regeneration_attempts:
+      r.max_regeneration_attempts !== undefined && r.max_regeneration_attempts !== null
+        ? Number(r.max_regeneration_attempts)
+        : 2,
+    variation_count: Number(r.variation_count) === 2 ? 2 : 3,
+    auto_send: r.auto_send === undefined || r.auto_send === null ? true : Boolean(r.auto_send),
+    priority: r.priority !== undefined && r.priority !== null ? Number(r.priority) : 5,
+    ab_testing_guidelines: String(r.ab_testing_guidelines || ''),
+    created_at: String(r.created_at),
+    updated_at: String(r.updated_at),
+  };
+}
+
+function mapCampaignLeadRow(r: Record<string, unknown>): CampaignLead {
+  return {
+    id: String(r.id),
+    organization_id: String(r.organization_id),
+    campaign_id: String(r.campaign_id),
+    lead_id: String(r.lead_id),
+    current_step: Number(r.current_step || 1),
+    status: (r.status as CampaignLead['status']) || 'queued',
+    assigned_mailbox_id: r.assigned_mailbox_id ? String(r.assigned_mailbox_id) : null,
+    next_send_at: r.next_send_at ? String(r.next_send_at) : null,
+    last_sent_at: r.last_sent_at ? String(r.last_sent_at) : null,
+    attention_reason: String(r.attention_reason || ''),
+    regeneration_count: Number(r.regeneration_count || 0),
+    created_at: String(r.created_at),
+    updated_at: String(r.updated_at),
+  };
+}
+
+function mapVariationRow(r: Record<string, unknown>): EmailVariation {
+  return {
+    id: String(r.id),
+    organization_id: String(r.organization_id),
+    campaign_lead_id: String(r.campaign_lead_id),
+    step_number: Number(r.step_number || 1),
+    variation_index: Number(r.variation_index || 1),
+    variant_code: normalizeVariantCode(r.variant_code, Number(r.variation_index || 1)),
+    angle_name: String(r.angle_name || ''),
+    subject: String(r.subject || ''),
+    body: String(r.body || ''),
+    score: Number(r.score || 0),
+    evaluation_notes: String(r.evaluation_notes || ''),
+    evaluation_breakdown: parseJson<EvaluationBreakdown | null>(r.evaluation_breakdown, null),
+    selection_reason: String(r.selection_reason || ''),
+    is_selected: Boolean(r.is_selected),
+    created_at: String(r.created_at),
+  };
+}
+
+function mapScheduledEmailRow(r: Record<string, unknown>): ScheduledEmail {
+  return {
+    id: String(r.id),
+    organization_id: String(r.organization_id),
+    campaign_id: String(r.campaign_id),
+    campaign_lead_id: String(r.campaign_lead_id),
+    lead_id: String(r.lead_id),
+    mailbox_id: r.mailbox_id ? String(r.mailbox_id) : null,
+    step_number: Number(r.step_number || 1),
+    variant_code: normalizeVariantCode(r.variant_code, 1),
+    framework_name: String(r.framework_name || ''),
+    subject: String(r.subject || ''),
+    body: String(r.body || ''),
+    scheduled_for_utc: String(r.scheduled_for_utc),
+    status: (r.status as ScheduledEmail['status']) || 'pending',
+    approval_status: (r.approval_status as ScheduledEmail['approval_status']) || 'approved',
+    approved_by: r.approved_by === 'manual' ? 'manual' : r.approved_by === 'ai_autonomous' ? 'ai_autonomous' : null,
+    approved_at: r.approved_at ? String(r.approved_at) : null,
+    quality_score: Number(r.quality_score || 0),
+    selection_reason: String(r.selection_reason || ''),
+    sent_snapshot: parseJson<SentEmailSnapshot | null>(r.sent_snapshot, null),
+    idempotency_key: String(r.idempotency_key),
+    unsubscribe_token: String(r.unsubscribe_token),
+    retry_count: Number(r.retry_count || 0),
+    next_retry_at: r.next_retry_at ? String(r.next_retry_at) : null,
+    last_error: String(r.last_error || ''),
+    message_id: String(r.message_id || ''),
+    sent_at: r.sent_at ? String(r.sent_at) : null,
     created_at: String(r.created_at),
     updated_at: String(r.updated_at),
   };
@@ -1725,7 +1848,7 @@ export const db = {
       status: input.status || 'draft',
       target_audience: input.target_audience || 'Local HVAC, Plumbing, Roofing, and Electrical owners',
       selected_services: input.selected_services || ['AI Receptionist', '24/7 AI Call Handling', 'Automated Appointment Booking'],
-      daily_limit: Number(input.daily_limit || 50),
+      daily_limit: Math.max(1, Number(input.daily_limit || 50)),
       sending_days: input.sending_days || ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'],
       start_time: input.start_time || '08:30',
       end_time: input.end_time || '17:00',
@@ -1734,6 +1857,17 @@ export const db = {
       track_opens: Boolean(input.track_opens),
       auto_reply_policy: input.auto_reply_policy || 'manual_approval',
       ab_testing_mode: input.ab_testing_mode || 'auto_ai_decide',
+      autonomous_approval: input.autonomous_approval !== undefined ? Boolean(input.autonomous_approval) : true,
+      min_quality_score:
+        input.min_quality_score !== undefined ? Math.max(1, Math.min(100, Number(input.min_quality_score))) : 75,
+      max_regeneration_attempts:
+        input.max_regeneration_attempts !== undefined
+          ? Math.max(0, Math.min(5, Number(input.max_regeneration_attempts)))
+          : 2,
+      variation_count: Number(input.variation_count) === 2 ? 2 : 3,
+      auto_send: input.auto_send !== undefined ? Boolean(input.auto_send) : true,
+      priority: input.priority !== undefined ? Math.max(1, Math.min(10, Number(input.priority))) : 5,
+      ab_testing_guidelines: input.ab_testing_guidelines || '',
       created_at: now,
       updated_at: now,
     };
@@ -1744,8 +1878,8 @@ export const db = {
     } else {
       sqlite
         .prepare(
-          `INSERT INTO campaigns (id, organization_id, name, status, target_audience, selected_services, daily_limit, sending_days, start_time, end_time, timezone, mailbox_ids, track_opens, auto_reply_policy, ab_testing_mode, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          `INSERT INTO campaigns (id, organization_id, name, status, target_audience, selected_services, daily_limit, sending_days, start_time, end_time, timezone, mailbox_ids, track_opens, auto_reply_policy, ab_testing_mode, autonomous_approval, min_quality_score, max_regeneration_attempts, variation_count, auto_send, priority, ab_testing_guidelines, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           camp.id,
@@ -1763,6 +1897,13 @@ export const db = {
           camp.track_opens ? 1 : 0,
           camp.auto_reply_policy,
           camp.ab_testing_mode,
+          camp.autonomous_approval ? 1 : 0,
+          camp.min_quality_score,
+          camp.max_regeneration_attempts,
+          camp.variation_count,
+          camp.auto_send ? 1 : 0,
+          camp.priority,
+          camp.ab_testing_guidelines,
           camp.created_at,
           camp.updated_at
         );
@@ -1784,11 +1925,33 @@ export const db = {
     const existing = await this.getCampaign(organizationId, campaignId);
     if (!existing) return null;
     const now = nowIso();
-    const merged: Campaign = { ...existing, ...patch, updated_at: now };
+    const merged: Campaign = {
+      ...existing,
+      ...patch,
+      variation_count:
+        patch.variation_count !== undefined
+          ? Number(patch.variation_count) === 2
+            ? 2
+            : 3
+          : existing.variation_count,
+      min_quality_score:
+        patch.min_quality_score !== undefined
+          ? Math.max(1, Math.min(100, Number(patch.min_quality_score)))
+          : existing.min_quality_score,
+      max_regeneration_attempts:
+        patch.max_regeneration_attempts !== undefined
+          ? Math.max(0, Math.min(5, Number(patch.max_regeneration_attempts)))
+          : existing.max_regeneration_attempts,
+      priority:
+        patch.priority !== undefined
+          ? Math.max(1, Math.min(10, Number(patch.priority)))
+          : existing.priority,
+      updated_at: now,
+    };
     if (supabaseClient && activeDriver === 'supabase') {
       const { data, error } = await supabaseClient
         .from('campaigns')
-        .update({ ...patch, updated_at: now })
+        .update({ ...patch, variation_count: merged.variation_count, min_quality_score: merged.min_quality_score, max_regeneration_attempts: merged.max_regeneration_attempts, priority: merged.priority, updated_at: now })
         .eq('organization_id', organizationId)
         .eq('id', campaignId)
         .select('*')
@@ -1798,7 +1961,7 @@ export const db = {
     }
     sqlite
       .prepare(
-        `UPDATE campaigns SET name=?, status=?, target_audience=?, selected_services=?, daily_limit=?, sending_days=?, start_time=?, end_time=?, timezone=?, mailbox_ids=?, track_opens=?, auto_reply_policy=?, ab_testing_mode=?, updated_at=?
+        `UPDATE campaigns SET name=?, status=?, target_audience=?, selected_services=?, daily_limit=?, sending_days=?, start_time=?, end_time=?, timezone=?, mailbox_ids=?, track_opens=?, auto_reply_policy=?, ab_testing_mode=?, autonomous_approval=?, min_quality_score=?, max_regeneration_attempts=?, variation_count=?, auto_send=?, priority=?, ab_testing_guidelines=?, updated_at=?
          WHERE organization_id=? AND id=?`
       )
       .run(
@@ -1815,6 +1978,13 @@ export const db = {
         merged.track_opens ? 1 : 0,
         merged.auto_reply_policy,
         merged.ab_testing_mode,
+        merged.autonomous_approval ? 1 : 0,
+        merged.min_quality_score,
+        merged.max_regeneration_attempts,
+        merged.variation_count,
+        merged.auto_send ? 1 : 0,
+        merged.priority,
+        merged.ab_testing_guidelines,
         merged.updated_at,
         organizationId,
         campaignId
@@ -1896,11 +2066,28 @@ export const db = {
         .eq('organization_id', organizationId)
         .eq('campaign_id', campaignId)
         .order('created_at', { ascending: false });
-      return (data || []) as CampaignLead[];
+      return (data || []).map((r) => mapCampaignLeadRow(r as Record<string, unknown>));
     }
-    return sqlite
+    const rows = sqlite
       .prepare('SELECT * FROM campaign_leads WHERE organization_id = ? AND campaign_id = ? ORDER BY created_at DESC')
-      .all(organizationId, campaignId) as CampaignLead[];
+      .all(organizationId, campaignId) as Array<Record<string, unknown>>;
+    return rows.map(mapCampaignLeadRow);
+  },
+
+  async listCampaignLeadsByLead(organizationId: string, leadId: string): Promise<CampaignLead[]> {
+    if (supabaseClient && activeDriver === 'supabase') {
+      const { data } = await supabaseClient
+        .from('campaign_leads')
+        .select('*')
+        .eq('organization_id', organizationId)
+        .eq('lead_id', leadId)
+        .order('created_at', { ascending: false });
+      return (data || []).map((r) => mapCampaignLeadRow(r as Record<string, unknown>));
+    }
+    const rows = sqlite
+      .prepare('SELECT * FROM campaign_leads WHERE organization_id = ? AND lead_id = ? ORDER BY created_at DESC')
+      .all(organizationId, leadId) as Array<Record<string, unknown>>;
+    return rows.map(mapCampaignLeadRow);
   },
 
   async getCampaignLead(organizationId: string, campaignLeadId: string): Promise<CampaignLead | null> {
@@ -1911,12 +2098,12 @@ export const db = {
         .eq('organization_id', organizationId)
         .eq('id', campaignLeadId)
         .maybeSingle();
-      return (data as CampaignLead) || null;
+      return data ? mapCampaignLeadRow(data as Record<string, unknown>) : null;
     }
     const row = sqlite
       .prepare('SELECT * FROM campaign_leads WHERE organization_id = ? AND id = ?')
-      .get(organizationId, campaignLeadId) as CampaignLead | undefined;
-    return row || null;
+      .get(organizationId, campaignLeadId) as Record<string, unknown> | undefined;
+    return row ? mapCampaignLeadRow(row) : null;
   },
 
   async addLeadToCampaign(organizationId: string, campaignId: string, leadId: string): Promise<{ record: CampaignLead; created: boolean }> {
@@ -1928,7 +2115,7 @@ export const db = {
         .eq('campaign_id', campaignId)
         .eq('lead_id', leadId)
         .maybeSingle();
-      if (existing) return { record: existing as CampaignLead, created: false };
+      if (existing) return { record: mapCampaignLeadRow(existing as Record<string, unknown>), created: false };
       const rec: CampaignLead = {
         id: newId(),
         organization_id: organizationId,
@@ -1939,6 +2126,8 @@ export const db = {
         assigned_mailbox_id: null,
         next_send_at: null,
         last_sent_at: null,
+        attention_reason: '',
+        regeneration_count: 0,
         created_at: now,
         updated_at: now,
       };
@@ -1949,8 +2138,8 @@ export const db = {
 
     const existing = sqlite
       .prepare('SELECT * FROM campaign_leads WHERE campaign_id = ? AND lead_id = ?')
-      .get(campaignId, leadId) as CampaignLead | undefined;
-    if (existing) return { record: existing, created: false };
+      .get(campaignId, leadId) as Record<string, unknown> | undefined;
+    if (existing) return { record: mapCampaignLeadRow(existing), created: false };
     const rec: CampaignLead = {
       id: newId(),
       organization_id: organizationId,
@@ -1961,13 +2150,15 @@ export const db = {
       assigned_mailbox_id: null,
       next_send_at: null,
       last_sent_at: null,
+      attention_reason: '',
+      regeneration_count: 0,
       created_at: now,
       updated_at: now,
     };
     sqlite
       .prepare(
-        `INSERT INTO campaign_leads (id, organization_id, campaign_id, lead_id, current_step, status, assigned_mailbox_id, next_send_at, last_sent_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, 1, 'queued', NULL, NULL, NULL, ?, ?)`
+        `INSERT INTO campaign_leads (id, organization_id, campaign_id, lead_id, current_step, status, assigned_mailbox_id, next_send_at, last_sent_at, attention_reason, regeneration_count, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 1, 'queued', NULL, NULL, NULL, '', 0, ?, ?)`
       )
       .run(rec.id, rec.organization_id, rec.campaign_id, rec.lead_id, rec.created_at, rec.updated_at);
     return { record: rec, created: true };
@@ -1988,7 +2179,7 @@ export const db = {
     const merged = { ...existing, ...patch, updated_at: now };
     sqlite
       .prepare(
-        `UPDATE campaign_leads SET current_step=?, status=?, assigned_mailbox_id=?, next_send_at=?, last_sent_at=?, updated_at=?
+        `UPDATE campaign_leads SET current_step=?, status=?, assigned_mailbox_id=?, next_send_at=?, last_sent_at=?, attention_reason=?, regeneration_count=?, updated_at=?
          WHERE organization_id=? AND id=?`
       )
       .run(
@@ -1997,6 +2188,8 @@ export const db = {
         merged.assigned_mailbox_id,
         merged.next_send_at,
         merged.last_sent_at,
+        merged.attention_reason || '',
+        Number(merged.regeneration_count || 0),
         merged.updated_at,
         organizationId,
         campaignLeadId
@@ -2011,13 +2204,13 @@ export const db = {
         .update({ status, updated_at: now })
         .eq('organization_id', organizationId)
         .eq('lead_id', leadId)
-        .in('status', ['queued', 'copy_generating', 'scheduled', 'in_sequence']);
+        .in('status', ['queued', 'waiting_eligibility', 'copy_generating', 'scheduled', 'in_sequence']);
       return;
     }
     sqlite
       .prepare(
         `UPDATE campaign_leads SET status=?, updated_at=?
-         WHERE organization_id=? AND lead_id=? AND status IN ('queued','copy_generating','scheduled','in_sequence')`
+         WHERE organization_id=? AND lead_id=? AND status IN ('queued','waiting_eligibility','copy_generating','scheduled','in_sequence')`
       )
       .run(status, now, organizationId, leadId);
   },
@@ -2034,11 +2227,12 @@ export const db = {
       body: string;
       score: number;
       evaluation_notes: string;
+      evaluation_breakdown?: EvaluationBreakdown | null;
+      selection_reason?: string;
       is_selected: boolean;
     }>
   ): Promise<EmailVariation[]> {
     const now = nowIso();
-    const saved: EmailVariation[] = [];
     for (const v of variations) {
       const code = normalizeVariantCode(v.variant_code, v.variation_index);
       const rec: EmailVariation = {
@@ -2053,6 +2247,8 @@ export const db = {
         body: v.body,
         score: v.score,
         evaluation_notes: v.evaluation_notes,
+        evaluation_breakdown: v.evaluation_breakdown ?? null,
+        selection_reason: v.selection_reason || '',
         is_selected: v.is_selected,
         created_at: now,
       };
@@ -2063,8 +2259,8 @@ export const db = {
       } else {
         sqlite
           .prepare(
-            `INSERT INTO email_variations (id, organization_id, campaign_lead_id, step_number, variation_index, variant_code, angle_name, subject, body, score, evaluation_notes, is_selected, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            `INSERT INTO email_variations (id, organization_id, campaign_lead_id, step_number, variation_index, variant_code, angle_name, subject, body, score, evaluation_notes, evaluation_breakdown, selection_reason, is_selected, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(campaign_lead_id, step_number, variation_index) DO UPDATE SET
                variant_code = excluded.variant_code,
                angle_name = excluded.angle_name,
@@ -2072,6 +2268,8 @@ export const db = {
                body = excluded.body,
                score = excluded.score,
                evaluation_notes = excluded.evaluation_notes,
+               evaluation_breakdown = excluded.evaluation_breakdown,
+               selection_reason = excluded.selection_reason,
                is_selected = excluded.is_selected`
           )
           .run(
@@ -2086,11 +2284,12 @@ export const db = {
             rec.body,
             rec.score,
             rec.evaluation_notes,
+            rec.evaluation_breakdown ? JSON.stringify(rec.evaluation_breakdown) : null,
+            rec.selection_reason,
             rec.is_selected ? 1 : 0,
             rec.created_at
           );
       }
-      saved.push(rec);
     }
     return this.listEmailVariations(organizationId, campaignLeadId);
   },
@@ -2104,22 +2303,14 @@ export const db = {
         .eq('campaign_lead_id', campaignLeadId)
         .order('step_number', { ascending: true })
         .order('variation_index', { ascending: true });
-      return (data || []).map((r) => ({
-        ...r,
-        variant_code: normalizeVariantCode(r.variant_code, Number(r.variation_index || 1)),
-        is_selected: Boolean(r.is_selected),
-      })) as EmailVariation[];
+      return (data || []).map((r) => mapVariationRow(r as Record<string, unknown>));
     }
     const rows = sqlite
       .prepare(
         'SELECT * FROM email_variations WHERE organization_id = ? AND campaign_lead_id = ? ORDER BY step_number ASC, variation_index ASC'
       )
       .all(organizationId, campaignLeadId) as Array<Record<string, unknown>>;
-    return rows.map((r) => ({
-      ...(r as unknown as EmailVariation),
-      variant_code: normalizeVariantCode(r.variant_code, Number(r.variation_index || 1)),
-      is_selected: Boolean(r.is_selected),
-    }));
+    return rows.map(mapVariationRow);
   },
 
   async selectVariation(organizationId: string, variationId: string, customSubject?: string, customBody?: string): Promise<EmailVariation | null> {
@@ -2146,7 +2337,7 @@ export const db = {
         .eq('id', variationId)
         .select('*')
         .single();
-      return updated as EmailVariation;
+      return updated ? mapVariationRow(updated as Record<string, unknown>) : null;
     }
 
     const target = sqlite
@@ -2160,7 +2351,7 @@ export const db = {
       .prepare('UPDATE email_variations SET is_selected = 1, subject = ?, body = ? WHERE id = ?')
       .run(customSubject ?? target.subject, customBody ?? target.body, variationId);
     const updated = sqlite.prepare('SELECT * FROM email_variations WHERE id = ?').get(variationId) as Record<string, unknown>;
-    return { ...(updated as unknown as EmailVariation), is_selected: Boolean(updated.is_selected) };
+    return mapVariationRow(updated);
   },
 
   // ===== Scheduled Emails & Events =====
@@ -2172,25 +2363,50 @@ export const db = {
         .eq('organization_id', organizationId);
       if (campaignId) query = query.eq('campaign_id', campaignId);
       const { data } = await query.order('scheduled_for_utc', { ascending: true });
-      return (data || []) as ScheduledEmail[];
+      return (data || []).map((r) => mapScheduledEmailRow(r as Record<string, unknown>));
     }
-    if (campaignId) {
-      return sqlite
-        .prepare('SELECT * FROM scheduled_emails WHERE organization_id = ? AND campaign_id = ? ORDER BY scheduled_for_utc ASC')
-        .all(organizationId, campaignId) as ScheduledEmail[];
-    }
-    return sqlite
-      .prepare('SELECT * FROM scheduled_emails WHERE organization_id = ? ORDER BY scheduled_for_utc ASC')
-      .all(organizationId) as ScheduledEmail[];
+    const rows = (campaignId
+      ? sqlite
+          .prepare('SELECT * FROM scheduled_emails WHERE organization_id = ? AND campaign_id = ? ORDER BY scheduled_for_utc ASC')
+          .all(organizationId, campaignId)
+      : sqlite
+          .prepare('SELECT * FROM scheduled_emails WHERE organization_id = ? ORDER BY scheduled_for_utc ASC')
+          .all(organizationId)) as Array<Record<string, unknown>>;
+    return rows.map(mapScheduledEmailRow);
   },
 
-  async createScheduledEmail(input: Omit<ScheduledEmail, 'id' | 'created_at' | 'updated_at'>): Promise<ScheduledEmail | null> {
+  async createScheduledEmail(
+    input: Omit<
+      ScheduledEmail,
+      | 'id'
+      | 'created_at'
+      | 'updated_at'
+      | 'approval_status'
+      | 'approved_by'
+      | 'approved_at'
+      | 'quality_score'
+      | 'selection_reason'
+      | 'sent_snapshot'
+    > &
+      Partial<
+        Pick<
+          ScheduledEmail,
+          'approval_status' | 'approved_by' | 'approved_at' | 'quality_score' | 'selection_reason' | 'sent_snapshot'
+        >
+      >
+  ): Promise<ScheduledEmail | null> {
     const now = nowIso();
     const rec: ScheduledEmail = {
       id: newId(),
       ...input,
       variant_code: normalizeVariantCode(input.variant_code, 1),
       framework_name: input.framework_name || '',
+      approval_status: input.approval_status || 'approved',
+      approved_by: input.approved_by !== undefined ? input.approved_by : 'ai_autonomous',
+      approved_at: input.approved_at !== undefined ? input.approved_at : now,
+      quality_score: Number(input.quality_score || 0),
+      selection_reason: input.selection_reason || '',
+      sent_snapshot: input.sent_snapshot ?? null,
       created_at: now,
       updated_at: now,
     };
@@ -2211,8 +2427,8 @@ export const db = {
     if (existing) return null;
     sqlite
       .prepare(
-        `INSERT INTO scheduled_emails (id, organization_id, campaign_id, campaign_lead_id, lead_id, mailbox_id, step_number, variant_code, framework_name, subject, body, scheduled_for_utc, status, idempotency_key, unsubscribe_token, retry_count, next_retry_at, last_error, message_id, sent_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        `INSERT INTO scheduled_emails (id, organization_id, campaign_id, campaign_lead_id, lead_id, mailbox_id, step_number, variant_code, framework_name, subject, body, scheduled_for_utc, status, approval_status, approved_by, approved_at, quality_score, selection_reason, sent_snapshot, idempotency_key, unsubscribe_token, retry_count, next_retry_at, last_error, message_id, sent_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
       )
       .run(
         rec.id,
@@ -2228,6 +2444,12 @@ export const db = {
         rec.body,
         rec.scheduled_for_utc,
         rec.status,
+        rec.approval_status,
+        rec.approved_by,
+        rec.approved_at,
+        rec.quality_score,
+        rec.selection_reason,
+        rec.sent_snapshot ? JSON.stringify(rec.sent_snapshot) : null,
         rec.idempotency_key,
         rec.unsubscribe_token,
         rec.retry_count,
@@ -2247,18 +2469,23 @@ export const db = {
         .from('scheduled_emails')
         .select('*')
         .eq('status', 'pending')
+        .eq('approval_status', 'approved')
         .lte('scheduled_for_utc', nowUtc)
         .order('scheduled_for_utc', { ascending: true })
-        .limit(25);
-      return (data || []) as ScheduledEmail[];
+        .limit(50);
+      return (data || []).map((r) => mapScheduledEmailRow(r as Record<string, unknown>));
     }
-    return sqlite
+    const rows = sqlite
       .prepare(
-        `SELECT * FROM scheduled_emails
-         WHERE status = 'pending' AND scheduled_for_utc <= ?
-         ORDER BY scheduled_for_utc ASC LIMIT 25`
+        `SELECT se.* FROM scheduled_emails se
+         LEFT JOIN campaigns c ON c.id = se.campaign_id
+         WHERE se.status = 'pending'
+           AND se.approval_status = 'approved'
+           AND se.scheduled_for_utc <= ?
+         ORDER BY COALESCE(c.priority, 5) DESC, se.scheduled_for_utc ASC LIMIT 50`
       )
-      .all(nowUtc) as ScheduledEmail[];
+      .all(nowUtc) as Array<Record<string, unknown>>;
+    return rows.map(mapScheduledEmailRow);
   },
 
   async claimScheduledEmail(id: string): Promise<boolean> {
@@ -2269,27 +2496,44 @@ export const db = {
         .update({ status: 'processing', updated_at: now })
         .eq('id', id)
         .eq('status', 'pending')
+        .eq('approval_status', 'approved')
         .select('id');
       return Array.isArray(data) && data.length > 0;
     }
     const info = sqlite
-      .prepare("UPDATE scheduled_emails SET status = 'processing', updated_at = ? WHERE id = ? AND status = 'pending'")
+      .prepare("UPDATE scheduled_emails SET status = 'processing', updated_at = ? WHERE id = ? AND status = 'pending' AND approval_status = 'approved'")
       .run(now, id);
     return info.changes > 0;
   },
 
   async updateScheduledEmail(id: string, patch: Partial<ScheduledEmail>): Promise<void> {
     const now = nowIso();
-    if (supabaseClient && activeDriver === 'supabase') {
-      await supabaseClient.from('scheduled_emails').update({ ...patch, updated_at: now }).eq('id', id);
+    const existingRow = await this.findScheduledEmailById(id);
+    if (!existingRow) return;
+
+    // Immutable Sent Snapshot protection: once sent, never mutate delivered content or snapshot
+    const safePatch: Partial<ScheduledEmail> =
+      existingRow.status === 'sent'
+        ? patch.last_error !== undefined
+          ? { last_error: patch.last_error }
+          : {}
+        : patch;
+
+    if (existingRow.status === 'sent' && Object.keys(safePatch).length === 0) {
       return;
     }
-    const existing = sqlite.prepare('SELECT * FROM scheduled_emails WHERE id = ?').get(id) as ScheduledEmail | undefined;
-    if (!existing) return;
-    const m = { ...existing, ...patch, updated_at: now };
+
+    if (supabaseClient && activeDriver === 'supabase') {
+      await supabaseClient
+        .from('scheduled_emails')
+        .update({ ...safePatch, updated_at: now })
+        .eq('id', id);
+      return;
+    }
+    const m = { ...existingRow, ...safePatch, updated_at: now };
     sqlite
       .prepare(
-        `UPDATE scheduled_emails SET mailbox_id=?, subject=?, body=?, scheduled_for_utc=?, status=?, retry_count=?, next_retry_at=?, last_error=?, message_id=?, sent_at=?, updated_at=?
+        `UPDATE scheduled_emails SET mailbox_id=?, subject=?, body=?, scheduled_for_utc=?, status=?, approval_status=?, approved_by=?, approved_at=?, quality_score=?, selection_reason=?, sent_snapshot=?, retry_count=?, next_retry_at=?, last_error=?, message_id=?, sent_at=?, updated_at=?
          WHERE id=?`
       )
       .run(
@@ -2298,6 +2542,12 @@ export const db = {
         m.body,
         m.scheduled_for_utc,
         m.status,
+        m.approval_status,
+        m.approved_by,
+        m.approved_at,
+        m.quality_score,
+        m.selection_reason,
+        m.sent_snapshot ? JSON.stringify(m.sent_snapshot) : null,
         m.retry_count,
         m.next_retry_at,
         m.last_error,
@@ -2355,21 +2605,199 @@ export const db = {
         .select('*')
         .eq('unsubscribe_token', token)
         .maybeSingle();
-      return (data as ScheduledEmail) || null;
+      return data ? mapScheduledEmailRow(data as Record<string, unknown>) : null;
     }
     const row = sqlite
       .prepare('SELECT * FROM scheduled_emails WHERE unsubscribe_token = ?')
-      .get(token) as ScheduledEmail | undefined;
-    return row || null;
+      .get(token) as Record<string, unknown> | undefined;
+    return row ? mapScheduledEmailRow(row) : null;
   },
 
   async findScheduledEmailById(id: string): Promise<ScheduledEmail | null> {
     if (supabaseClient && activeDriver === 'supabase') {
       const { data } = await supabaseClient.from('scheduled_emails').select('*').eq('id', id).maybeSingle();
-      return (data as ScheduledEmail) || null;
+      return data ? mapScheduledEmailRow(data as Record<string, unknown>) : null;
     }
-    const row = sqlite.prepare('SELECT * FROM scheduled_emails WHERE id = ?').get(id) as ScheduledEmail | undefined;
-    return row || null;
+    const row = sqlite.prepare('SELECT * FROM scheduled_emails WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    return row ? mapScheduledEmailRow(row) : null;
+  },
+
+  async listEmailsWithContext(
+    organizationId: string,
+    filters?: { campaignId?: string; status?: string; approvalStatus?: string; leadId?: string }
+  ): Promise<EmailHistoryItem[]> {
+    const [scheduled, leads, campaigns, mailboxes] = await Promise.all([
+      this.listScheduledEmails(organizationId, filters?.campaignId),
+      this.listLeads(organizationId),
+      this.listCampaigns(organizationId),
+      this.listMailboxes(organizationId),
+    ]);
+    const leadMap = new Map(leads.map((l) => [l.id, l]));
+    const campMap = new Map(campaigns.map((c) => [c.id, c]));
+    const mbMap = new Map(mailboxes.map((m) => [m.id, m]));
+
+    return scheduled
+      .filter((s) => {
+        if (filters?.status && s.status !== filters.status) return false;
+        if (filters?.approvalStatus && s.approval_status !== filters.approvalStatus) return false;
+        if (filters?.leadId && s.lead_id !== filters.leadId) return false;
+        return true;
+      })
+      .sort((a, b) => (b.sent_at || b.scheduled_for_utc).localeCompare(a.sent_at || a.scheduled_for_utc))
+      .map((s) => {
+        const l = leadMap.get(s.lead_id);
+        const c = campMap.get(s.campaign_id);
+        const m = s.mailbox_id ? mbMap.get(s.mailbox_id) : undefined;
+        const leadName = l ? `${l.first_name} ${l.last_name}`.trim() || l.email : 'Unknown Prospect';
+        return {
+          ...s,
+          lead_name: leadName,
+          lead_email: l?.email || '',
+          company_name: l?.company_name || '',
+          campaign_name: c?.name || 'Unknown Campaign',
+          mailbox_email: s.sent_snapshot?.mailbox_email || m?.email || '',
+        };
+      });
+  },
+
+  async getLeadDetail(organizationId: string, leadId: string): Promise<LeadDetailResponse | null> {
+    const lead = await this.getLead(organizationId, leadId);
+    if (!lead) return null;
+    const [research, campaignLeads, campaigns, scheduledEmails, allActivity, conversations] = await Promise.all([
+      this.getLeadResearch(organizationId, leadId),
+      this.listCampaignLeadsByLead(organizationId, leadId),
+      this.listCampaigns(organizationId),
+      this.listEmailsWithContext(organizationId, { leadId }),
+      this.listActivityLogs(organizationId, 300),
+      this.listConversations(organizationId),
+    ]);
+    const campMap = new Map(campaigns.map((c) => [c.id, c]));
+    const variationsNested = await Promise.all(
+      campaignLeads.map((cl) => this.listEmailVariations(organizationId, cl.id))
+    );
+    const variations = variationsNested.flat();
+    const clIds = new Set(campaignLeads.map((cl) => cl.id));
+    const emailIds = new Set(scheduledEmails.map((se) => se.id));
+    const activityLogs = allActivity.filter(
+      (a) => a.entity_id === leadId || clIds.has(a.entity_id) || emailIds.has(a.entity_id)
+    );
+    const leadConversations = conversations.filter((c) => c.lead_id === leadId);
+    const conversationsWithMessages = await Promise.all(
+      leadConversations.map(async (c) => ({
+        ...c,
+        messages: await this.listMessages(organizationId, c.id),
+      }))
+    );
+
+    return {
+      lead,
+      research,
+      campaignLeads: campaignLeads.map((cl) => {
+        const c = campMap.get(cl.campaign_id);
+        return {
+          ...cl,
+          campaign_name: c?.name || 'Unknown Campaign',
+          campaign_status: c?.status || 'draft',
+        };
+      }),
+      variations,
+      scheduledEmails,
+      activityLogs,
+      conversations: conversationsWithMessages,
+    };
+  },
+
+  async listActivityLogsForCampaign(organizationId: string, campaignId: string, limit = 80): Promise<ActivityLog[]> {
+    const [campaignLeads, scheduled, logs] = await Promise.all([
+      this.listCampaignLeads(organizationId, campaignId),
+      this.listScheduledEmails(organizationId, campaignId),
+      this.listActivityLogs(organizationId, 400),
+    ]);
+    const entityIds = new Set<string>([campaignId]);
+    for (const cl of campaignLeads) {
+      entityIds.add(cl.id);
+      entityIds.add(cl.lead_id);
+    }
+    for (const se of scheduled) {
+      entityIds.add(se.id);
+    }
+    return logs.filter((l) => entityIds.has(l.entity_id)).slice(0, limit);
+  },
+
+  async getCampaignDashboardMetrics(organizationId: string, campaignId: string, nowDate: Date = new Date()): Promise<CampaignMetrics | null> {
+    const campaign = await this.getCampaign(organizationId, campaignId);
+    if (!campaign) return null;
+    const [campaignLeads, allLeads, scheduled, mailboxes, conversations] = await Promise.all([
+      this.listCampaignLeads(organizationId, campaignId),
+      this.listLeads(organizationId),
+      this.listScheduledEmails(organizationId, campaignId),
+      this.listMailboxes(organizationId),
+      this.listConversations(organizationId),
+    ]);
+    const leadMap = new Map(allLeads.map((l) => [l.id, l]));
+    const variationsNested = await Promise.all(
+      campaignLeads.map((cl) => this.listEmailVariations(organizationId, cl.id))
+    );
+    const variations = variationsNested.flat();
+
+    let researchCompleted = 0;
+    let researchPending = 0;
+    let waitingEligibility = 0;
+    let needsAttention = 0;
+    for (const cl of campaignLeads) {
+      const lead = leadMap.get(cl.lead_id);
+      if (lead?.research_status === 'completed') researchCompleted += 1;
+      else if (lead && (lead.research_status === 'pending' || lead.research_status === 'researching')) researchPending += 1;
+      if (cl.status === 'waiting_eligibility' || cl.status === 'queued') waitingEligibility += 1;
+      if (cl.status === 'needs_attention') needsAttention += 1;
+    }
+
+    const todayUtc = nowDate.toISOString().slice(0, 10);
+    const tomorrowStartIso = `${todayUtc}T23:59:59.999Z`;
+
+    const aiApproved = scheduled.filter((s) => s.approval_status === 'approved').length;
+    const pendingManualReview = scheduled.filter((s) => s.status === 'pending' && s.approval_status === 'pending_review').length;
+    const scheduledForSending = scheduled.filter((s) => s.status === 'pending' && s.approval_status === 'approved').length;
+    const sentToday = scheduled.filter((s) => s.status === 'sent' && s.sent_at && s.sent_at.slice(0, 10) === todayUtc).length;
+    const queuedForTomorrow = scheduled.filter(
+      (s) => s.status === 'pending' && s.scheduled_for_utc > tomorrowStartIso
+    ).length;
+    const failedEmails = scheduled.filter((s) => s.status === 'failed').length;
+
+    const assignedMailboxes = mailboxes.filter(
+      (m) => m.is_enabled && m.health_status !== 'error' && m.health_status !== 'disabled' && (campaign.mailbox_ids.length === 0 || campaign.mailbox_ids.includes(m.id))
+    );
+    const mailboxRemainingSum = assignedMailboxes.reduce((sum, m) => {
+      const sentForDate = m.last_reset_date === todayUtc ? m.sent_today : 0;
+      return sum + Math.max(0, m.daily_limit - sentForDate);
+    }, 0);
+    const campaignRemaining = Math.max(0, campaign.daily_limit - sentToday);
+    const remainingDailyCapacity = assignedMailboxes.length > 0 ? Math.min(campaignRemaining, mailboxRemainingSum) : 0;
+
+    const campConvs = conversations.filter(
+      (c) => c.campaign_id === campaignId && !['Bounce', 'Out of office'].includes(c.classification)
+    );
+    const interestedProspects = campConvs.filter((c) =>
+      ['Interested', 'Positive', 'Meeting request'].includes(c.classification)
+    ).length;
+
+    return {
+      total_leads: campaignLeads.length,
+      research_completed: researchCompleted,
+      research_pending: researchPending,
+      waiting_for_eligibility: waitingEligibility,
+      needs_attention: needsAttention,
+      emails_generated: variations.length,
+      ai_approved: aiApproved,
+      pending_manual_review: pendingManualReview,
+      scheduled_for_sending: scheduledForSending,
+      sent_today: sentToday,
+      remaining_daily_capacity: remainingDailyCapacity,
+      queued_for_tomorrow: queuedForTomorrow,
+      failed_emails: failedEmails,
+      replies: campConvs.length,
+      interested_prospects: interestedProspects,
+    };
   },
 
   async recordEmailEvent(input: Omit<EmailEvent, 'id' | 'created_at'>): Promise<EmailEvent> {
@@ -2469,6 +2897,8 @@ export const db = {
       id: newId(),
       organization_id: organizationId,
       ...input,
+      campaign_id: input.campaign_id ?? null,
+      notes: input.notes ?? '',
       email: input.email.trim().toLowerCase(),
       created_at: nowIso(),
     };
@@ -2734,6 +3164,8 @@ export const db = {
     const entry: KnowledgeEntry = {
       id: newId(),
       ...input,
+      status: input.status ?? 'indexed',
+      chunk_count: input.chunk_count ?? 1,
       created_at: now,
       updated_at: now,
     };
@@ -3420,6 +3852,7 @@ export const db = {
   },
 
   async getVariantPerformance(organizationId: string): Promise<VariantPerformance[]> {
+    const MIN_SAMPLE_SIZE = 30;
     const [scheduled, events, conversations] = await Promise.all([
       this.listScheduledEmails(organizationId),
       this.listEmailEvents(organizationId, 3000),
@@ -3427,9 +3860,9 @@ export const db = {
     ]);
 
     const variantLabels: Record<VariantCode, string> = {
-      A: 'Hormozi Bottleneck + Free Audit',
-      B: 'PAS / Copyhackers Direct Observation',
-      C: 'Ultra-Short AIDA / Spear Trigger',
+      A: 'Direct Outcome / Bottleneck Audit',
+      B: 'Value First / Direct Observation',
+      C: 'Operational Opportunity / Pattern Interrupt',
     };
 
     const scheduledMap = new Map(scheduled.map((s) => [s.id, s]));
@@ -3440,10 +3873,13 @@ export const db = {
       }
     }
 
-    const stats: Record<VariantCode, { sent: number; opens: Set<string>; replies: Set<string>; positive: Set<string>; bounces: Set<string> }> = {
-      A: { sent: 0, opens: new Set(), replies: new Set(), positive: new Set(), bounces: new Set() },
-      B: { sent: 0, opens: new Set(), replies: new Set(), positive: new Set(), bounces: new Set() },
-      C: { sent: 0, opens: new Set(), replies: new Set(), positive: new Set(), bounces: new Set() },
+    const stats: Record<
+      VariantCode,
+      { sent: number; opens: Set<string>; replies: Set<string>; positive: Set<string>; negative: Set<string>; bounces: Set<string> }
+    > = {
+      A: { sent: 0, opens: new Set(), replies: new Set(), positive: new Set(), negative: new Set(), bounces: new Set() },
+      B: { sent: 0, opens: new Set(), replies: new Set(), positive: new Set(), negative: new Set(), bounces: new Set() },
+      C: { sent: 0, opens: new Set(), replies: new Set(), positive: new Set(), negative: new Set(), bounces: new Set() },
     };
 
     for (const s of scheduled) {
@@ -3474,6 +3910,8 @@ export const db = {
       stats[v].replies.add(c.lead_id);
       if (['Interested', 'Positive', 'Meeting request'].includes(c.classification)) {
         stats[v].positive.add(c.lead_id);
+      } else if (['Not interested', 'Objection', 'Unsubscribe'].includes(c.classification)) {
+        stats[v].negative.add(c.lead_id);
       }
     }
 
@@ -3482,16 +3920,22 @@ export const db = {
       const delivered = Math.max(0, st.sent - st.bounces.size);
       const replyRate = delivered > 0 ? Number(((st.replies.size / delivered) * 100).toFixed(1)) : 0;
       const positiveRate = delivered > 0 ? Number(((st.positive.size / delivered) * 100).toFixed(1)) : 0;
+      const bounceRate = st.sent > 0 ? Number(((st.bounces.size / st.sent) * 100).toFixed(1)) : 0;
       return {
         variant_code: code,
         framework_name: variantLabels[code],
         sent: st.sent,
+        delivered,
         opens: st.opens.size,
         replies: st.replies.size,
         positive_replies: st.positive.size,
+        negative_replies: st.negative.size,
         bounces: st.bounces.size,
         reply_rate: replyRate,
         positive_rate: positiveRate,
+        bounce_rate: bounceRate,
+        is_statistically_significant: delivered >= MIN_SAMPLE_SIZE,
+        min_sample_size: MIN_SAMPLE_SIZE,
       };
     });
   },
