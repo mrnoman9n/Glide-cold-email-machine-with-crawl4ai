@@ -37,7 +37,11 @@ import type {
   Message,
   NotificationRecord,
   Organization,
+  PaginatedLeadsQuery,
+  PaginatedLeadsResult,
   PromptVersion,
+  ResearchJob,
+  ResearchJobStatus,
   ScheduledEmail,
   SentEmailSnapshot,
   SuppressionRecord,
@@ -103,6 +107,10 @@ CREATE TABLE IF NOT EXISTS leads (
   timezone TEXT NOT NULL DEFAULT 'America/New_York',
   phone TEXT NOT NULL DEFAULT '',
   custom_notes TEXT NOT NULL DEFAULT '',
+  tags TEXT NOT NULL DEFAULT '[]',
+  research_version INTEGER NOT NULL DEFAULT 1,
+  research_error TEXT NOT NULL DEFAULT '',
+  last_researched_at TEXT,
   research_status TEXT NOT NULL DEFAULT 'pending',
   outreach_status TEXT NOT NULL DEFAULT 'new',
   created_at TEXT NOT NULL,
@@ -431,6 +439,36 @@ CREATE TABLE IF NOT EXISTS application_settings (
   default_daily_limit INTEGER NOT NULL DEFAULT 40,
   sending_window_start TEXT NOT NULL DEFAULT '08:30',
   sending_window_end TEXT NOT NULL DEFAULT '17:00',
+  research_worker_paused INTEGER NOT NULL DEFAULT 0,
+  research_auto_backfill INTEGER NOT NULL DEFAULT 1,
+  research_concurrency INTEGER NOT NULL DEFAULT 1,
+  research_max_completion_tokens INTEGER NOT NULL DEFAULT 900,
+  research_input_token_budget INTEGER NOT NULL DEFAULT 3200,
+  research_request_delay_ms INTEGER NOT NULL DEFAULT 2000,
+  research_tpm_limit INTEGER NOT NULL DEFAULT 6000,
+  research_otpm_limit INTEGER NOT NULL DEFAULT 2000,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS research_jobs (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  lead_id TEXT NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
+  research_version INTEGER NOT NULL DEFAULT 1,
+  priority INTEGER NOT NULL DEFAULT 50,
+  status TEXT NOT NULL DEFAULT 'waiting',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  max_attempts INTEGER NOT NULL DEFAULT 5,
+  worker_id TEXT,
+  lease_expires_at TEXT,
+  created_at TEXT NOT NULL,
+  started_at TEXT,
+  completed_at TEXT,
+  next_retry_at TEXT,
+  last_error TEXT NOT NULL DEFAULT '',
+  duration_ms INTEGER,
+  provider_used TEXT NOT NULL DEFAULT '',
+  model_used TEXT NOT NULL DEFAULT '',
   updated_at TEXT NOT NULL
 );
 
@@ -557,6 +595,25 @@ ensureColumn('scheduled_emails', 'approved_at', 'approved_at TEXT');
 ensureColumn('scheduled_emails', 'quality_score', 'quality_score INTEGER NOT NULL DEFAULT 0');
 ensureColumn('scheduled_emails', 'selection_reason', "selection_reason TEXT NOT NULL DEFAULT ''");
 ensureColumn('scheduled_emails', 'sent_snapshot', 'sent_snapshot TEXT');
+ensureColumn('leads', 'tags', "tags TEXT NOT NULL DEFAULT '[]'");
+ensureColumn('leads', 'research_version', 'research_version INTEGER NOT NULL DEFAULT 1');
+ensureColumn('leads', 'research_error', "research_error TEXT NOT NULL DEFAULT ''");
+ensureColumn('leads', 'last_researched_at', 'last_researched_at TEXT');
+ensureColumn('application_settings', 'research_worker_paused', 'research_worker_paused INTEGER NOT NULL DEFAULT 0');
+ensureColumn('application_settings', 'research_auto_backfill', 'research_auto_backfill INTEGER NOT NULL DEFAULT 1');
+ensureColumn('application_settings', 'research_concurrency', 'research_concurrency INTEGER NOT NULL DEFAULT 1');
+ensureColumn('application_settings', 'research_max_completion_tokens', 'research_max_completion_tokens INTEGER NOT NULL DEFAULT 900');
+ensureColumn('application_settings', 'research_input_token_budget', 'research_input_token_budget INTEGER NOT NULL DEFAULT 3200');
+ensureColumn('application_settings', 'research_request_delay_ms', 'research_request_delay_ms INTEGER NOT NULL DEFAULT 2000');
+ensureColumn('application_settings', 'research_tpm_limit', 'research_tpm_limit INTEGER NOT NULL DEFAULT 6000');
+ensureColumn('application_settings', 'research_otpm_limit', 'research_otpm_limit INTEGER NOT NULL DEFAULT 2000');
+
+sqlite.exec(`
+CREATE INDEX IF NOT EXISTS idx_leads_org_created ON leads (organization_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_leads_org_status ON leads (organization_id, research_status, outreach_status);
+CREATE INDEX IF NOT EXISTS idx_research_jobs_claim ON research_jobs (organization_id, status, priority DESC, next_retry_at, created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_research_jobs_active_dedupe ON research_jobs (organization_id, lead_id, research_version) WHERE status IN ('waiting', 'processing', 'retrying', 'paused');
+`);
 
 function syncUpgradedDefaultsForSqlite(): void {
   const orgs = sqlite.prepare('SELECT id FROM organizations').all() as Array<{ id: string }>;
@@ -708,6 +765,7 @@ export function getSupabaseClient(): SupabaseClient | null {
 }
 
 function mapLeadRow(r: Record<string, unknown>): Lead {
+  const tagsRaw = parseJson<string[]>(r.tags, []);
   return {
     id: String(r.id),
     organization_id: String(r.organization_id),
@@ -722,9 +780,62 @@ function mapLeadRow(r: Record<string, unknown>): Lead {
     timezone: String(r.timezone || 'America/New_York'),
     phone: String(r.phone || ''),
     custom_notes: String(r.custom_notes || ''),
+    tags: Array.isArray(tagsRaw) ? tagsRaw.map((t) => String(t).trim()).filter(Boolean) : [],
+    research_version: Number(r.research_version ?? 1),
+    research_error: String(r.research_error || ''),
+    last_researched_at: r.last_researched_at ? String(r.last_researched_at) : null,
+    research_job_status: (r.research_job_status as ResearchJobStatus | null) ?? null,
+    research_priority: r.research_priority !== undefined && r.research_priority !== null ? Number(r.research_priority) : null,
     research_status: (r.research_status as Lead['research_status']) || 'pending',
     outreach_status: (r.outreach_status as Lead['outreach_status']) || 'new',
     created_at: String(r.created_at),
+    updated_at: String(r.updated_at),
+  };
+}
+
+function mapSettingsRow(row: Partial<ApplicationSettings> & Record<string, unknown>): ApplicationSettings {
+  return {
+    id: String(row.id || ''),
+    organization_id: String(row.organization_id || ''),
+    crawl4ai_base_url: String(row.crawl4ai_base_url ?? ''),
+    crawl4ai_token_enc: String(row.crawl4ai_token_enc ?? ''),
+    discord_webhook_enc: String(row.discord_webhook_enc ?? ''),
+    default_timezone: String(row.default_timezone || 'America/New_York'),
+    default_daily_limit: Number(row.default_daily_limit ?? 40),
+    sending_window_start: String(row.sending_window_start || '08:30'),
+    sending_window_end: String(row.sending_window_end || '17:00'),
+    research_worker_paused: Boolean(row.research_worker_paused),
+    research_auto_backfill: row.research_auto_backfill === undefined ? true : Boolean(row.research_auto_backfill),
+    research_concurrency: Math.max(1, Math.min(5, Number(row.research_concurrency ?? 1))),
+    research_max_completion_tokens: Math.max(250, Math.min(4096, Number(row.research_max_completion_tokens ?? 900))),
+    research_input_token_budget: Math.max(800, Math.min(12000, Number(row.research_input_token_budget ?? 3200))),
+    research_request_delay_ms: Math.max(0, Math.min(30000, Number(row.research_request_delay_ms ?? 2000))),
+    research_tpm_limit: Math.max(1000, Math.min(200000, Number(row.research_tpm_limit ?? 6000))),
+    research_otpm_limit: Math.max(500, Math.min(100000, Number(row.research_otpm_limit ?? 2000))),
+    updated_at: String(row.updated_at || nowIso()),
+  };
+}
+
+function mapResearchJobRow(r: Record<string, unknown>): ResearchJob {
+  return {
+    id: String(r.id),
+    organization_id: String(r.organization_id),
+    lead_id: String(r.lead_id),
+    research_version: Number(r.research_version ?? 1),
+    priority: Number(r.priority ?? 50),
+    status: (r.status as ResearchJobStatus) || 'waiting',
+    attempts: Number(r.attempts ?? 0),
+    max_attempts: Number(r.max_attempts ?? 5),
+    worker_id: r.worker_id ? String(r.worker_id) : null,
+    lease_expires_at: r.lease_expires_at ? String(r.lease_expires_at) : null,
+    created_at: String(r.created_at),
+    started_at: r.started_at ? String(r.started_at) : null,
+    completed_at: r.completed_at ? String(r.completed_at) : null,
+    next_retry_at: r.next_retry_at ? String(r.next_retry_at) : null,
+    last_error: String(r.last_error || ''),
+    duration_ms: r.duration_ms !== undefined && r.duration_ms !== null ? Number(r.duration_ms) : null,
+    provider_used: String(r.provider_used || ''),
+    model_used: String(r.model_used || ''),
     updated_at: String(r.updated_at),
   };
 }
@@ -1260,23 +1371,14 @@ export const db = {
         .eq('organization_id', organizationId)
         .maybeSingle();
       if (data) {
-        const row = data as Partial<ApplicationSettings>;
-        return {
-          ...(row as ApplicationSettings),
-          crawl4ai_base_url: row.crawl4ai_base_url ?? '',
-          crawl4ai_token_enc: row.crawl4ai_token_enc ?? '',
-        };
+        return mapSettingsRow(data as Record<string, unknown>);
       }
     } else {
       const row = sqlite
         .prepare('SELECT * FROM application_settings WHERE organization_id = ?')
-        .get(organizationId) as Partial<ApplicationSettings> | undefined;
+        .get(organizationId) as Record<string, unknown> | undefined;
       if (row) {
-        return {
-          ...(row as ApplicationSettings),
-          crawl4ai_base_url: row.crawl4ai_base_url ?? '',
-          crawl4ai_token_enc: row.crawl4ai_token_enc ?? '',
-        };
+        return mapSettingsRow(row);
       }
     }
     return this.upsertSettings(organizationId, {});
@@ -1304,6 +1406,14 @@ export const db = {
           default_daily_limit: patch.default_daily_limit ?? 40,
           sending_window_start: patch.sending_window_start ?? '08:30',
           sending_window_end: patch.sending_window_end ?? '17:00',
+          research_worker_paused: patch.research_worker_paused ?? false,
+          research_auto_backfill: patch.research_auto_backfill ?? true,
+          research_concurrency: patch.research_concurrency ?? 1,
+          research_max_completion_tokens: patch.research_max_completion_tokens ?? 900,
+          research_input_token_budget: patch.research_input_token_budget ?? 3200,
+          research_request_delay_ms: patch.research_request_delay_ms ?? 2000,
+          research_tpm_limit: patch.research_tpm_limit ?? 6000,
+          research_otpm_limit: patch.research_otpm_limit ?? 2000,
           updated_at: now,
         };
         await supabaseClient.from('application_settings').insert(record);
@@ -1315,29 +1425,28 @@ export const db = {
         .eq('organization_id', organizationId)
         .select('*')
         .single();
-      return updated as ApplicationSettings;
+      return mapSettingsRow((updated || {}) as Record<string, unknown>);
     }
 
-    const existing = sqlite
+    const existingRow = sqlite
       .prepare('SELECT * FROM application_settings WHERE organization_id = ?')
-      .get(organizationId) as ApplicationSettings | undefined;
-    if (!existing) {
-      const record: ApplicationSettings = {
+      .get(organizationId) as Record<string, unknown> | undefined;
+    if (!existingRow) {
+      const record = mapSettingsRow({
         id: newId(),
         organization_id: organizationId,
-        crawl4ai_base_url: patch.crawl4ai_base_url ?? '',
-        crawl4ai_token_enc: patch.crawl4ai_token_enc ?? '',
-        discord_webhook_enc: patch.discord_webhook_enc ?? '',
-        default_timezone: patch.default_timezone ?? 'America/New_York',
-        default_daily_limit: patch.default_daily_limit ?? 40,
-        sending_window_start: patch.sending_window_start ?? '08:30',
-        sending_window_end: patch.sending_window_end ?? '17:00',
+        ...patch,
         updated_at: now,
-      };
+      });
       sqlite
         .prepare(
-          `INSERT INTO application_settings (id, organization_id, crawl4ai_base_url, crawl4ai_token_enc, discord_webhook_enc, default_timezone, default_daily_limit, sending_window_start, sending_window_end, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          `INSERT INTO application_settings (
+            id, organization_id, crawl4ai_base_url, crawl4ai_token_enc, discord_webhook_enc,
+            default_timezone, default_daily_limit, sending_window_start, sending_window_end,
+            research_worker_paused, research_auto_backfill, research_concurrency,
+            research_max_completion_tokens, research_input_token_budget, research_request_delay_ms,
+            research_tpm_limit, research_otpm_limit, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           record.id,
@@ -1349,18 +1458,25 @@ export const db = {
           record.default_daily_limit,
           record.sending_window_start,
           record.sending_window_end,
+          record.research_worker_paused ? 1 : 0,
+          record.research_auto_backfill ? 1 : 0,
+          record.research_concurrency ?? 1,
+          record.research_max_completion_tokens ?? 900,
+          record.research_input_token_budget ?? 3200,
+          record.research_request_delay_ms ?? 2000,
+          record.research_tpm_limit ?? 6000,
+          record.research_otpm_limit ?? 2000,
           record.updated_at
         );
       return record;
     }
 
-    const next: ApplicationSettings = {
+    const existing = mapSettingsRow(existingRow);
+    const next = mapSettingsRow({
       ...existing,
-      crawl4ai_base_url: existing.crawl4ai_base_url ?? '',
-      crawl4ai_token_enc: existing.crawl4ai_token_enc ?? '',
       ...patch,
       updated_at: now,
-    };
+    });
     sqlite
       .prepare(
         `UPDATE application_settings SET
@@ -1371,6 +1487,14 @@ export const db = {
           default_daily_limit = ?,
           sending_window_start = ?,
           sending_window_end = ?,
+          research_worker_paused = ?,
+          research_auto_backfill = ?,
+          research_concurrency = ?,
+          research_max_completion_tokens = ?,
+          research_input_token_budget = ?,
+          research_request_delay_ms = ?,
+          research_tpm_limit = ?,
+          research_otpm_limit = ?,
           updated_at = ?
          WHERE organization_id = ?`
       )
@@ -1382,6 +1506,14 @@ export const db = {
         next.default_daily_limit,
         next.sending_window_start,
         next.sending_window_end,
+        next.research_worker_paused ? 1 : 0,
+        next.research_auto_backfill ? 1 : 0,
+        next.research_concurrency ?? 1,
+        next.research_max_completion_tokens ?? 900,
+        next.research_input_token_budget ?? 3200,
+        next.research_request_delay_ms ?? 2000,
+        next.research_tpm_limit ?? 6000,
+        next.research_otpm_limit ?? 2000,
         next.updated_at,
         organizationId
       );
@@ -1447,6 +1579,9 @@ export const db = {
       return { lead: existing, duplicate: true };
     }
     const now = nowIso();
+    const tags = Array.isArray(input.tags)
+      ? Array.from(new Set(input.tags.map((t) => String(t).trim()).filter(Boolean)))
+      : [];
     const lead: Lead = {
       id: newId(),
       organization_id: organizationId,
@@ -1461,6 +1596,10 @@ export const db = {
       timezone: (input.timezone || 'America/New_York').trim(),
       phone: (input.phone || '').trim(),
       custom_notes: (input.custom_notes || '').trim(),
+      tags,
+      research_version: Number(input.research_version ?? 1),
+      research_error: (input.research_error || '').trim(),
+      last_researched_at: input.last_researched_at ?? null,
       research_status: input.website ? 'pending' : 'skipped',
       outreach_status: 'new',
       created_at: now,
@@ -1473,8 +1612,11 @@ export const db = {
     } else {
       sqlite
         .prepare(
-          `INSERT INTO leads (id, organization_id, first_name, last_name, email, company_name, website, industry, location, country, timezone, phone, custom_notes, research_status, outreach_status, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          `INSERT INTO leads (
+            id, organization_id, first_name, last_name, email, company_name, website,
+            industry, location, country, timezone, phone, custom_notes, tags,
+            research_version, research_error, last_researched_at, research_status, outreach_status, created_at, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           lead.id,
@@ -1490,6 +1632,10 @@ export const db = {
           lead.timezone,
           lead.phone,
           lead.custom_notes,
+          JSON.stringify(lead.tags || []),
+          lead.research_version ?? 1,
+          lead.research_error ?? '',
+          lead.last_researched_at ?? null,
           lead.research_status,
           lead.outreach_status,
           lead.created_at,
@@ -1505,8 +1651,13 @@ export const db = {
     delete cleanPatch.id;
     delete cleanPatch.organization_id;
     delete cleanPatch.created_at;
+    delete cleanPatch.research_job_status;
+    delete cleanPatch.research_priority;
     if (typeof cleanPatch.email === 'string') {
       cleanPatch.email = cleanPatch.email.trim().toLowerCase();
+    }
+    if (Array.isArray(cleanPatch.tags)) {
+      cleanPatch.tags = Array.from(new Set(cleanPatch.tags.map((t) => String(t).trim()).filter(Boolean)));
     }
 
     if (supabaseClient && activeDriver === 'supabase') {
@@ -1525,7 +1676,10 @@ export const db = {
     const merged = { ...existing, ...cleanPatch } as Lead;
     sqlite
       .prepare(
-        `UPDATE leads SET first_name=?, last_name=?, email=?, company_name=?, website=?, industry=?, location=?, country=?, timezone=?, phone=?, custom_notes=?, research_status=?, outreach_status=?, updated_at=?
+        `UPDATE leads SET
+          first_name=?, last_name=?, email=?, company_name=?, website=?, industry=?,
+          location=?, country=?, timezone=?, phone=?, custom_notes=?, tags=?,
+          research_version=?, research_error=?, last_researched_at=?, research_status=?, outreach_status=?, updated_at=?
          WHERE organization_id=? AND id=?`
       )
       .run(
@@ -1540,6 +1694,10 @@ export const db = {
         merged.timezone,
         merged.phone,
         merged.custom_notes,
+        JSON.stringify(merged.tags || []),
+        merged.research_version ?? 1,
+        merged.research_error ?? '',
+        merged.last_researched_at ?? null,
         merged.research_status,
         merged.outreach_status,
         now,
@@ -1562,6 +1720,283 @@ export const db = {
       .prepare('DELETE FROM leads WHERE organization_id = ? AND id = ?')
       .run(organizationId, leadId);
     return info.changes > 0;
+  },
+
+  async queryLeadsPaginated(organizationId: string, query: PaginatedLeadsQuery = {}): Promise<PaginatedLeadsResult> {
+    const pageSize = Math.max(10, Math.min(200, Number(query.pageSize || 50)));
+    const requestedPage = Math.max(1, Number(query.page || 1));
+    const search = (query.search || '').trim().toLowerCase();
+    const statusFilter = (query.statusFilter || 'all').trim();
+    const tag = (query.tag || '').trim();
+    const sortByAllowed = new Set(['created_at', 'updated_at', 'company_name', 'email', 'research_status', 'outreach_status']);
+    const sortBy = sortByAllowed.has(String(query.sortBy)) ? String(query.sortBy) : 'created_at';
+    const sortDir = query.sortDir === 'asc' ? 'ASC' : 'DESC';
+
+    if (supabaseClient && activeDriver === 'supabase') {
+      // Load filtered rows from Supabase
+      let supaQ = supabaseClient
+        .from('leads')
+        .select('*')
+        .eq('organization_id', organizationId)
+        .order(sortBy, { ascending: sortDir === 'ASC' });
+      const { data: allRows } = await supaQ;
+      const mappedAll = ((allRows || []) as Array<Record<string, unknown>>).map(mapLeadRow);
+      const filtered = mappedAll.filter((l) => {
+        if (statusFilter === 'researched' && l.research_status !== 'completed') return false;
+        if (statusFilter === 'pending_research' && l.research_status !== 'pending') return false;
+        if (statusFilter === 'processing' && l.research_status !== 'researching') return false;
+        if (statusFilter === 'failed' && l.research_status !== 'failed') return false;
+        if (statusFilter === 'interested' && !['interested', 'replied'].includes(l.outreach_status)) return false;
+        if (tag && !(l.tags || []).includes(tag)) return false;
+        if (!search) return true;
+        return [l.first_name, l.last_name, l.email, l.company_name, l.industry, l.location, l.website, ...(l.tags || [])]
+          .join(' ')
+          .toLowerCase()
+          .includes(search);
+      });
+      const total = filtered.length;
+      const totalPages = Math.max(1, Math.ceil(total / pageSize));
+      const page = Math.min(requestedPage, totalPages);
+      const offset = (page - 1) * pageSize;
+      const slice = filtered.slice(offset, offset + pageSize);
+      const tagSet = new Set<string>();
+      for (const l of mappedAll) {
+        for (const t of l.tags || []) tagSet.add(t);
+      }
+      return {
+        leads: slice,
+        total,
+        page,
+        pageSize,
+        totalPages,
+        counts: {
+          all: mappedAll.length,
+          researched: mappedAll.filter((l) => l.research_status === 'completed').length,
+          pending_research: mappedAll.filter((l) => l.research_status === 'pending').length,
+          processing: mappedAll.filter((l) => l.research_status === 'researching').length,
+          failed: mappedAll.filter((l) => l.research_status === 'failed').length,
+          interested: mappedAll.filter((l) => ['interested', 'replied'].includes(l.outreach_status)).length,
+        },
+        availableTags: Array.from(tagSet).sort(),
+      };
+    }
+
+    const whereClauses: string[] = ['l.organization_id = ?'];
+    const params: unknown[] = [organizationId];
+
+    if (statusFilter === 'researched') {
+      whereClauses.push("l.research_status = 'completed'");
+    } else if (statusFilter === 'pending_research') {
+      whereClauses.push("l.research_status = 'pending'");
+    } else if (statusFilter === 'processing') {
+      whereClauses.push("l.research_status = 'researching'");
+    } else if (statusFilter === 'failed') {
+      whereClauses.push("l.research_status = 'failed'");
+    } else if (statusFilter === 'interested') {
+      whereClauses.push("l.outreach_status IN ('interested', 'replied')");
+    }
+
+    if (tag) {
+      whereClauses.push('l.tags LIKE ?');
+      params.push(`%"${tag.replace(/[%_\\"]/g, '')}"%`);
+    }
+
+    if (search) {
+      const like = `%${search}%`;
+      whereClauses.push(
+        '(LOWER(l.first_name) LIKE ? OR LOWER(l.last_name) LIKE ? OR LOWER(l.email) LIKE ? OR LOWER(l.company_name) LIKE ? OR LOWER(l.industry) LIKE ? OR LOWER(l.location) LIKE ? OR LOWER(l.website) LIKE ? OR LOWER(l.tags) LIKE ?)'
+      );
+      params.push(like, like, like, like, like, like, like, like);
+    }
+
+    const whereSql = whereClauses.join(' AND ');
+    const totalRow = sqlite
+      .prepare(`SELECT COUNT(*) AS cnt FROM leads l WHERE ${whereSql}`)
+      .get(...params) as { cnt: number };
+    const total = Number(totalRow?.cnt || 0);
+    const totalPages = Math.max(1, Math.ceil(total / pageSize));
+    const page = Math.min(requestedPage, totalPages);
+    const offset = (page - 1) * pageSize;
+
+    const rows = sqlite
+      .prepare(
+        `SELECT l.*,
+          (SELECT rj.status FROM research_jobs rj WHERE rj.lead_id = l.id ORDER BY rj.created_at DESC LIMIT 1) AS research_job_status,
+          (SELECT rj.priority FROM research_jobs rj WHERE rj.lead_id = l.id ORDER BY rj.created_at DESC LIMIT 1) AS research_priority
+         FROM leads l
+         WHERE ${whereSql}
+         ORDER BY l.${sortBy} ${sortDir}
+         LIMIT ? OFFSET ?`
+      )
+      .all(...params, pageSize, offset) as Array<Record<string, unknown>>;
+
+    const countsRow = sqlite
+      .prepare(
+        `SELECT
+          COUNT(*) AS all_cnt,
+          SUM(CASE WHEN research_status = 'completed' THEN 1 ELSE 0 END) AS researched_cnt,
+          SUM(CASE WHEN research_status = 'pending' THEN 1 ELSE 0 END) AS pending_cnt,
+          SUM(CASE WHEN research_status = 'researching' THEN 1 ELSE 0 END) AS processing_cnt,
+          SUM(CASE WHEN research_status = 'failed' THEN 1 ELSE 0 END) AS failed_cnt,
+          SUM(CASE WHEN outreach_status IN ('interested', 'replied') THEN 1 ELSE 0 END) AS interested_cnt
+         FROM leads WHERE organization_id = ?`
+      )
+      .get(organizationId) as Record<string, number | null>;
+
+    const tagRows = sqlite
+      .prepare("SELECT DISTINCT tags FROM leads WHERE organization_id = ? AND tags <> '[]'")
+      .all(organizationId) as Array<{ tags: string }>;
+    const tagSet = new Set<string>();
+    for (const tr of tagRows) {
+      for (const t of parseJson<string[]>(tr.tags, [])) {
+        if (t && t.trim()) tagSet.add(t.trim());
+      }
+    }
+
+    return {
+      leads: rows.map(mapLeadRow),
+      total,
+      page,
+      pageSize,
+      totalPages,
+      counts: {
+        all: Number(countsRow?.all_cnt || 0),
+        researched: Number(countsRow?.researched_cnt || 0),
+        pending_research: Number(countsRow?.pending_cnt || 0),
+        processing: Number(countsRow?.processing_cnt || 0),
+        failed: Number(countsRow?.failed_cnt || 0),
+        interested: Number(countsRow?.interested_cnt || 0),
+      },
+      availableTags: Array.from(tagSet).sort(),
+    };
+  },
+
+  async listMatchingLeadIds(organizationId: string, query: PaginatedLeadsQuery = {}): Promise<string[]> {
+    const search = (query.search || '').trim().toLowerCase();
+    const statusFilter = (query.statusFilter || 'all').trim();
+    const tag = (query.tag || '').trim();
+
+    if (supabaseClient && activeDriver === 'supabase') {
+      const res = await this.queryLeadsPaginated(organizationId, { ...query, page: 1, pageSize: 100000 });
+      return res.leads.map((l) => l.id);
+    }
+
+    const whereClauses: string[] = ['organization_id = ?'];
+    const params: unknown[] = [organizationId];
+    if (statusFilter === 'researched') whereClauses.push("research_status = 'completed'");
+    else if (statusFilter === 'pending_research') whereClauses.push("research_status = 'pending'");
+    else if (statusFilter === 'processing') whereClauses.push("research_status = 'researching'");
+    else if (statusFilter === 'failed') whereClauses.push("research_status = 'failed'");
+    else if (statusFilter === 'interested') whereClauses.push("outreach_status IN ('interested', 'replied')");
+
+    if (tag) {
+      whereClauses.push('tags LIKE ?');
+      params.push(`%"${tag.replace(/[%_\\"]/g, '')}"%`);
+    }
+    if (search) {
+      const like = `%${search}%`;
+      whereClauses.push(
+        '(LOWER(first_name) LIKE ? OR LOWER(last_name) LIKE ? OR LOWER(email) LIKE ? OR LOWER(company_name) LIKE ? OR LOWER(industry) LIKE ? OR LOWER(location) LIKE ? OR LOWER(website) LIKE ? OR LOWER(tags) LIKE ?)'
+      );
+      params.push(like, like, like, like, like, like, like, like);
+    }
+
+    const rows = sqlite
+      .prepare(`SELECT id FROM leads WHERE ${whereClauses.join(' AND ')} ORDER BY created_at DESC`)
+      .all(...params) as Array<{ id: string }>;
+    return rows.map((r) => r.id);
+  },
+
+  async listLeadsByIds(organizationId: string, leadIds: string[]): Promise<Lead[]> {
+    if (leadIds.length === 0) return [];
+    if (supabaseClient && activeDriver === 'supabase') {
+      const { data } = await supabaseClient
+        .from('leads')
+        .select('*')
+        .eq('organization_id', organizationId)
+        .in('id', leadIds);
+      return ((data || []) as Array<Record<string, unknown>>).map(mapLeadRow);
+    }
+    const results: Lead[] = [];
+    for (let i = 0; i < leadIds.length; i += 400) {
+      const chunk = leadIds.slice(i, i + 400);
+      const placeholders = chunk.map(() => '?').join(',');
+      const rows = sqlite
+        .prepare(`SELECT * FROM leads WHERE organization_id = ? AND id IN (${placeholders})`)
+        .all(organizationId, ...chunk) as Array<Record<string, unknown>>;
+      results.push(...rows.map(mapLeadRow));
+    }
+    return results;
+  },
+
+  async bulkDeleteLeads(organizationId: string, leadIds: string[]): Promise<number> {
+    if (leadIds.length === 0) return 0;
+    if (supabaseClient && activeDriver === 'supabase') {
+      const { error } = await supabaseClient
+        .from('leads')
+        .delete()
+        .eq('organization_id', organizationId)
+        .in('id', leadIds);
+      return error ? 0 : leadIds.length;
+    }
+    let deleted = 0;
+    const tx = sqlite.transaction((ids: string[]) => {
+      for (let i = 0; i < ids.length; i += 400) {
+        const chunk = ids.slice(i, i + 400);
+        const placeholders = chunk.map(() => '?').join(',');
+        const info = sqlite
+          .prepare(`DELETE FROM leads WHERE organization_id = ? AND id IN (${placeholders})`)
+          .run(organizationId, ...chunk);
+        deleted += info.changes;
+      }
+    });
+    tx(leadIds);
+    return deleted;
+  },
+
+  async bulkUpdateLeadsStatus(
+    organizationId: string,
+    leadIds: string[],
+    outreachStatus: Lead['outreach_status']
+  ): Promise<number> {
+    if (leadIds.length === 0) return 0;
+    const now = nowIso();
+    if (supabaseClient && activeDriver === 'supabase') {
+      const { error } = await supabaseClient
+        .from('leads')
+        .update({ outreach_status: outreachStatus, updated_at: now })
+        .eq('organization_id', organizationId)
+        .in('id', leadIds);
+      return error ? 0 : leadIds.length;
+    }
+    let updated = 0;
+    const tx = sqlite.transaction((ids: string[]) => {
+      for (let i = 0; i < ids.length; i += 400) {
+        const chunk = ids.slice(i, i + 400);
+        const placeholders = chunk.map(() => '?').join(',');
+        const info = sqlite
+          .prepare(`UPDATE leads SET outreach_status = ?, updated_at = ? WHERE organization_id = ? AND id IN (${placeholders})`)
+          .run(outreachStatus, now, organizationId, ...chunk);
+        updated += info.changes;
+      }
+    });
+    tx(leadIds);
+    return updated;
+  },
+
+  async bulkAddTagToLeads(organizationId: string, leadIds: string[], rawTag: string): Promise<number> {
+    const tag = rawTag.trim();
+    if (!tag || leadIds.length === 0) return 0;
+    const leads = await this.listLeadsByIds(organizationId, leadIds);
+    let updated = 0;
+    for (const l of leads) {
+      const existingTags = l.tags || [];
+      if (!existingTags.includes(tag)) {
+        await this.updateLead(organizationId, l.id, { tags: [...existingTags, tag] });
+        updated++;
+      }
+    }
+    return updated;
   },
 
   async getLeadResearch(organizationId: string, leadId: string): Promise<LeadResearch | null> {
@@ -3647,6 +4082,782 @@ export const db = {
     sqlite.prepare("UPDATE scheduled_emails SET status = 'pending', updated_at = ? WHERE status = 'processing'").run(now);
   },
 
+  // ===== Persistent Lead Research Queue =====
+  async enqueueResearchJob(
+    organizationId: string,
+    input: {
+      leadId: string;
+      priority?: number;
+      researchVersion?: number;
+      force?: boolean;
+      maxAttempts?: number;
+    }
+  ): Promise<{ job: ResearchJob | null; created: boolean; reason?: string }> {
+    const lead = await this.getLead(organizationId, input.leadId);
+    if (!lead || !lead.website?.trim()) {
+      return { job: null, created: false, reason: 'no_website' };
+    }
+    const version = Math.max(1, Number(input.researchVersion ?? lead.research_version ?? 1));
+    const priority = Number(input.priority ?? 50);
+    const maxAttempts = Math.max(1, Number(input.maxAttempts ?? 5));
+
+    if (!input.force && lead.research_status === 'completed') {
+      const existingReport = await this.getLeadResearch(organizationId, lead.id);
+      if (existingReport) {
+        return { job: null, created: false, reason: 'already_completed' };
+      }
+    }
+
+    const now = nowIso();
+    const settings = await this.getSettings(organizationId);
+    const initialStatus: ResearchJobStatus = settings.research_worker_paused ? 'paused' : 'waiting';
+
+    if (supabaseClient && activeDriver === 'supabase') {
+      const { data: activeRows } = await supabaseClient
+        .from('research_jobs')
+        .select('*')
+        .eq('organization_id', organizationId)
+        .eq('lead_id', lead.id)
+        .eq('research_version', version)
+        .in('status', ['waiting', 'processing', 'retrying', 'paused'])
+        .limit(1);
+      const existing = activeRows?.[0] ? mapResearchJobRow(activeRows[0] as Record<string, unknown>) : null;
+      if (existing) {
+        if (priority > existing.priority && existing.status !== 'processing') {
+          const { data: upgraded } = await supabaseClient
+            .from('research_jobs')
+            .update({ priority, updated_at: now })
+            .eq('id', existing.id)
+            .select('*')
+            .single();
+          return { job: upgraded ? mapResearchJobRow(upgraded as Record<string, unknown>) : existing, created: false, reason: 'priority_updated' };
+        }
+        return { job: existing, created: false, reason: 'duplicate_active' };
+      }
+
+      const job: ResearchJob = {
+        id: newId(),
+        organization_id: organizationId,
+        lead_id: lead.id,
+        research_version: version,
+        priority,
+        status: initialStatus,
+        attempts: 0,
+        max_attempts: maxAttempts,
+        worker_id: null,
+        lease_expires_at: null,
+        created_at: now,
+        started_at: null,
+        completed_at: null,
+        next_retry_at: null,
+        last_error: '',
+        duration_ms: null,
+        provider_used: '',
+        model_used: '',
+        updated_at: now,
+      };
+      const { error } = await supabaseClient.from('research_jobs').insert(job);
+      if (error) return { job: null, created: false, reason: error.message };
+      if (lead.research_status !== 'pending') {
+        await this.updateLead(organizationId, lead.id, { research_status: 'pending', research_error: '' });
+      }
+      return { job, created: true };
+    }
+
+    const existingRow = sqlite
+      .prepare(
+        `SELECT * FROM research_jobs
+         WHERE organization_id = ? AND lead_id = ? AND research_version = ?
+           AND status IN ('waiting', 'processing', 'retrying', 'paused')
+         LIMIT 1`
+      )
+      .get(organizationId, lead.id, version) as Record<string, unknown> | undefined;
+
+    if (existingRow) {
+      const existing = mapResearchJobRow(existingRow);
+      if (priority > existing.priority && existing.status !== 'processing') {
+        sqlite
+          .prepare('UPDATE research_jobs SET priority = ?, updated_at = ? WHERE id = ?')
+          .run(priority, now, existing.id);
+        return { job: { ...existing, priority, updated_at: now }, created: false, reason: 'priority_updated' };
+      }
+      return { job: existing, created: false, reason: 'duplicate_active' };
+    }
+
+    const job: ResearchJob = {
+      id: newId(),
+      organization_id: organizationId,
+      lead_id: lead.id,
+      research_version: version,
+      priority,
+      status: initialStatus,
+      attempts: 0,
+      max_attempts: maxAttempts,
+      worker_id: null,
+      lease_expires_at: null,
+      created_at: now,
+      started_at: null,
+      completed_at: null,
+      next_retry_at: null,
+      last_error: '',
+      duration_ms: null,
+      provider_used: '',
+      model_used: '',
+      updated_at: now,
+    };
+
+    try {
+      sqlite
+        .prepare(
+          `INSERT INTO research_jobs (
+            id, organization_id, lead_id, research_version, priority, status, attempts, max_attempts,
+            worker_id, lease_expires_at, created_at, started_at, completed_at, next_retry_at,
+            last_error, duration_ms, provider_used, model_used, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, NULL, NULL, ?, NULL, NULL, NULL, '', NULL, '', '', ?)`
+        )
+        .run(
+          job.id,
+          job.organization_id,
+          job.lead_id,
+          job.research_version,
+          job.priority,
+          job.status,
+          job.max_attempts,
+          job.created_at,
+          job.updated_at
+        );
+      if (lead.research_status !== 'pending') {
+        sqlite
+          .prepare("UPDATE leads SET research_status = 'pending', research_error = '', updated_at = ? WHERE organization_id = ? AND id = ?")
+          .run(now, organizationId, lead.id);
+      }
+      return { job, created: true };
+    } catch {
+      return { job: null, created: false, reason: 'duplicate_active' };
+    }
+  },
+
+  async bulkEnqueueResearchJobs(
+    organizationId: string,
+    leadIds: string[],
+    options: { priority?: number; force?: boolean } = {}
+  ): Promise<{ enqueued: number; skipped: number }> {
+    let enqueued = 0;
+    let skipped = 0;
+    for (const leadId of leadIds) {
+      const res = await this.enqueueResearchJob(organizationId, {
+        leadId,
+        priority: options.priority ?? 50,
+        force: options.force ?? false,
+      });
+      if (res.created) enqueued++;
+      else skipped++;
+    }
+    return { enqueued, skipped };
+  },
+
+  async claimNextResearchJob(
+    workerId: string,
+    leaseMs = 120_000,
+    organizationId?: string
+  ): Promise<ResearchJob | null> {
+    const nowMs = Date.now();
+    const now = new Date(nowMs).toISOString();
+    const leaseUntil = new Date(nowMs + leaseMs).toISOString();
+
+    if (supabaseClient && activeDriver === 'supabase') {
+      let query = supabaseClient
+        .from('research_jobs')
+        .select('*')
+        .in('status', ['waiting', 'retrying']);
+      if (organizationId) query = query.eq('organization_id', organizationId);
+      const { data } = await query
+        .order('priority', { ascending: false })
+        .order('created_at', { ascending: true })
+        .limit(20);
+      const candidates = ((data || []) as Array<Record<string, unknown>>).map(mapResearchJobRow);
+      for (const cand of candidates) {
+        if (cand.next_retry_at && cand.next_retry_at > now) continue;
+        const settings = await this.getSettings(cand.organization_id);
+        if (settings.research_worker_paused) continue;
+        const { data: claimed } = await supabaseClient
+          .from('research_jobs')
+          .update({
+            status: 'processing',
+            worker_id: workerId,
+            lease_expires_at: leaseUntil,
+            started_at: cand.started_at || now,
+            updated_at: now,
+          })
+          .eq('id', cand.id)
+          .in('status', ['waiting', 'retrying'])
+          .select('*');
+        if (Array.isArray(claimed) && claimed.length > 0) {
+          return mapResearchJobRow(claimed[0] as Record<string, unknown>);
+        }
+      }
+      return null;
+    }
+
+    const orgFilter = organizationId ? 'AND rj.organization_id = ?' : '';
+    const args: unknown[] = [now];
+    if (organizationId) args.push(organizationId);
+    const candidates = sqlite
+      .prepare(
+        `SELECT rj.*
+         FROM research_jobs rj
+         LEFT JOIN application_settings s ON s.organization_id = rj.organization_id
+         WHERE rj.status IN ('waiting', 'retrying')
+           AND (rj.next_retry_at IS NULL OR rj.next_retry_at <= ?)
+           AND COALESCE(s.research_worker_paused, 0) = 0
+           ${orgFilter}
+         ORDER BY rj.priority DESC, rj.created_at ASC
+         LIMIT 5`
+      )
+      .all(...args) as Array<Record<string, unknown>>;
+
+    for (const row of candidates) {
+      const cand = mapResearchJobRow(row);
+      const info = sqlite
+        .prepare(
+          `UPDATE research_jobs
+           SET status = 'processing',
+               worker_id = ?,
+               lease_expires_at = ?,
+               started_at = COALESCE(started_at, ?),
+               updated_at = ?
+           WHERE id = ? AND status IN ('waiting', 'retrying')`
+        )
+        .run(workerId, leaseUntil, now, now, cand.id);
+      if (info.changes > 0) {
+        const updated = sqlite.prepare('SELECT * FROM research_jobs WHERE id = ?').get(cand.id) as Record<string, unknown>;
+        return mapResearchJobRow(updated);
+      }
+    }
+    return null;
+  },
+
+  async renewResearchJobLease(jobId: string, workerId: string, leaseMs = 120_000): Promise<boolean> {
+    const now = nowIso();
+    const leaseUntil = new Date(Date.now() + leaseMs).toISOString();
+    if (supabaseClient && activeDriver === 'supabase') {
+      const { data } = await supabaseClient
+        .from('research_jobs')
+        .update({ lease_expires_at: leaseUntil, updated_at: now })
+        .eq('id', jobId)
+        .eq('worker_id', workerId)
+        .eq('status', 'processing')
+        .select('id');
+      return Array.isArray(data) && data.length > 0;
+    }
+    const info = sqlite
+      .prepare(
+        `UPDATE research_jobs SET lease_expires_at = ?, updated_at = ?
+         WHERE id = ? AND worker_id = ? AND status = 'processing'`
+      )
+      .run(leaseUntil, now, jobId, workerId);
+    return info.changes > 0;
+  },
+
+  async completeResearchJob(
+    jobId: string,
+    meta: { durationMs?: number; providerUsed?: string; modelUsed?: string } = {}
+  ): Promise<void> {
+    const now = nowIso();
+    if (supabaseClient && activeDriver === 'supabase') {
+      await supabaseClient
+        .from('research_jobs')
+        .update({
+          status: 'completed',
+          worker_id: null,
+          lease_expires_at: null,
+          completed_at: now,
+          last_error: '',
+          duration_ms: meta.durationMs ?? null,
+          provider_used: meta.providerUsed ?? '',
+          model_used: meta.modelUsed ?? '',
+          updated_at: now,
+        })
+        .eq('id', jobId);
+      return;
+    }
+    sqlite
+      .prepare(
+        `UPDATE research_jobs
+         SET status = 'completed', worker_id = NULL, lease_expires_at = NULL, completed_at = ?,
+             last_error = '', duration_ms = ?, provider_used = ?, model_used = ?, updated_at = ?
+         WHERE id = ?`
+      )
+      .run(now, meta.durationMs ?? null, meta.providerUsed ?? '', meta.modelUsed ?? '', now, jobId);
+  },
+
+  async rescheduleResearchJob(
+    jobId: string,
+    input: {
+      nextRetryAt: string;
+      error: string;
+      incrementAttempt?: boolean;
+      providerUsed?: string;
+      modelUsed?: string;
+    }
+  ): Promise<{ finalStatus: ResearchJobStatus; attempts: number }> {
+    const now = nowIso();
+    const shouldIncrement = input.incrementAttempt !== false;
+
+    if (supabaseClient && activeDriver === 'supabase') {
+      const { data: row } = await supabaseClient.from('research_jobs').select('*').eq('id', jobId).maybeSingle();
+      if (!row) return { finalStatus: 'failed', attempts: 0 };
+      const job = mapResearchJobRow(row as Record<string, unknown>);
+      const nextAttempts = shouldIncrement ? job.attempts + 1 : job.attempts;
+      const exhausted = nextAttempts >= job.max_attempts;
+      const finalStatus: ResearchJobStatus = exhausted ? 'failed' : 'retrying';
+      await supabaseClient
+        .from('research_jobs')
+        .update({
+          status: finalStatus,
+          attempts: nextAttempts,
+          worker_id: null,
+          lease_expires_at: null,
+          next_retry_at: exhausted ? null : input.nextRetryAt,
+          last_error: input.error.slice(0, 600),
+          provider_used: input.providerUsed ?? job.provider_used,
+          model_used: input.modelUsed ?? job.model_used,
+          updated_at: now,
+        })
+        .eq('id', jobId);
+      return { finalStatus, attempts: nextAttempts };
+    }
+
+    const row = sqlite.prepare('SELECT * FROM research_jobs WHERE id = ?').get(jobId) as Record<string, unknown> | undefined;
+    if (!row) return { finalStatus: 'failed', attempts: 0 };
+    const job = mapResearchJobRow(row);
+    const nextAttempts = shouldIncrement ? job.attempts + 1 : job.attempts;
+    const exhausted = nextAttempts >= job.max_attempts;
+    const finalStatus: ResearchJobStatus = exhausted ? 'failed' : 'retrying';
+    sqlite
+      .prepare(
+        `UPDATE research_jobs
+         SET status = ?, attempts = ?, worker_id = NULL, lease_expires_at = NULL,
+             next_retry_at = ?, last_error = ?, provider_used = ?, model_used = ?, updated_at = ?
+         WHERE id = ?`
+      )
+      .run(
+        finalStatus,
+        nextAttempts,
+        exhausted ? null : input.nextRetryAt,
+        input.error.slice(0, 600),
+        input.providerUsed ?? job.provider_used,
+        input.modelUsed ?? job.model_used,
+        now,
+        jobId
+      );
+    return { finalStatus, attempts: nextAttempts };
+  },
+
+  async failResearchJob(jobId: string, error: string): Promise<void> {
+    const now = nowIso();
+    if (supabaseClient && activeDriver === 'supabase') {
+      await supabaseClient
+        .from('research_jobs')
+        .update({
+          status: 'failed',
+          worker_id: null,
+          lease_expires_at: null,
+          last_error: error.slice(0, 600),
+          updated_at: now,
+        })
+        .eq('id', jobId);
+      return;
+    }
+    sqlite
+      .prepare(
+        `UPDATE research_jobs
+         SET status = 'failed', worker_id = NULL, lease_expires_at = NULL, last_error = ?, updated_at = ?
+         WHERE id = ?`
+      )
+      .run(error.slice(0, 600), now, jobId);
+  },
+
+  async recoverStaleResearchJobs(forceAllProcessing = false): Promise<number> {
+    const now = nowIso();
+    if (supabaseClient && activeDriver === 'supabase') {
+      let query = supabaseClient
+        .from('research_jobs')
+        .update({
+          status: 'waiting',
+          worker_id: null,
+          lease_expires_at: null,
+          next_retry_at: null,
+          updated_at: now,
+        })
+        .eq('status', 'processing');
+      if (!forceAllProcessing) {
+        query = query.or(`lease_expires_at.is.null,lease_expires_at.lte.${now}`);
+      }
+      const { data } = await query.select('id, lead_id, organization_id');
+      const rows = (data || []) as Array<{ id: string; lead_id: string; organization_id: string }>;
+      for (const r of rows) {
+        await supabaseClient
+          .from('leads')
+          .update({ research_status: 'pending', updated_at: now })
+          .eq('id', r.lead_id)
+          .eq('research_status', 'researching');
+      }
+      return rows.length;
+    }
+
+    const where = forceAllProcessing
+      ? "status = 'processing'"
+      : "status = 'processing' AND (lease_expires_at IS NULL OR lease_expires_at <= ?)";
+    const args = forceAllProcessing ? [now, now] : [now, now, now];
+    const info = sqlite
+      .prepare(
+        `UPDATE research_jobs
+         SET status = 'waiting', worker_id = NULL, lease_expires_at = NULL, next_retry_at = NULL, updated_at = ?
+         WHERE ${where}`
+      )
+      .run(...args.slice(0, forceAllProcessing ? 1 : 2));
+
+    // Also recover leads stuck in 'researching' with no active processing job
+    sqlite
+      .prepare(
+        `UPDATE leads
+         SET research_status = 'pending', updated_at = ?
+         WHERE research_status = 'researching'
+           AND id NOT IN (SELECT lead_id FROM research_jobs WHERE status = 'processing')`
+      )
+      .run(now);
+
+    return info.changes;
+  },
+
+  async pauseResearchQueue(organizationId: string): Promise<number> {
+    const now = nowIso();
+    await this.upsertSettings(organizationId, { research_worker_paused: true });
+    if (supabaseClient && activeDriver === 'supabase') {
+      const { data } = await supabaseClient
+        .from('research_jobs')
+        .update({ status: 'paused', updated_at: now })
+        .eq('organization_id', organizationId)
+        .in('status', ['waiting', 'retrying'])
+        .select('id');
+      return Array.isArray(data) ? data.length : 0;
+    }
+    const info = sqlite
+      .prepare(
+        `UPDATE research_jobs SET status = 'paused', updated_at = ?
+         WHERE organization_id = ? AND status IN ('waiting', 'retrying')`
+      )
+      .run(now, organizationId);
+    return info.changes;
+  },
+
+  async resumeResearchQueue(organizationId: string): Promise<number> {
+    const now = nowIso();
+    await this.upsertSettings(organizationId, { research_worker_paused: false });
+    if (supabaseClient && activeDriver === 'supabase') {
+      const { data } = await supabaseClient
+        .from('research_jobs')
+        .update({ status: 'waiting', next_retry_at: null, updated_at: now })
+        .eq('organization_id', organizationId)
+        .eq('status', 'paused')
+        .select('id');
+      return Array.isArray(data) ? data.length : 0;
+    }
+    const info = sqlite
+      .prepare(
+        `UPDATE research_jobs SET status = 'waiting', next_retry_at = NULL, updated_at = ?
+         WHERE organization_id = ? AND status = 'paused'`
+      )
+      .run(now, organizationId);
+    return info.changes;
+  },
+
+  async retryFailedResearchJobs(organizationId: string, leadIds?: string[]): Promise<number> {
+    const now = nowIso();
+    if (supabaseClient && activeDriver === 'supabase') {
+      let query = supabaseClient
+        .from('research_jobs')
+        .select('*')
+        .eq('organization_id', organizationId)
+        .eq('status', 'failed');
+      if (leadIds && leadIds.length > 0) query = query.in('lead_id', leadIds);
+      const { data } = await query;
+      const failedJobs = ((data || []) as Array<Record<string, unknown>>).map(mapResearchJobRow);
+      let count = 0;
+      for (const fj of failedJobs) {
+        await supabaseClient
+          .from('research_jobs')
+          .update({
+            status: 'waiting',
+            attempts: 0,
+            priority: Math.max(30, fj.priority),
+            next_retry_at: null,
+            last_error: '',
+            updated_at: now,
+          })
+          .eq('id', fj.id);
+        await this.updateLead(organizationId, fj.lead_id, { research_status: 'pending', research_error: '' });
+        count++;
+      }
+      return count;
+    }
+
+    const rows =
+      leadIds && leadIds.length > 0
+        ? (sqlite
+            .prepare(
+              `SELECT * FROM research_jobs WHERE organization_id = ? AND status = 'failed' AND lead_id IN (${leadIds.map(() => '?').join(',')})`
+            )
+            .all(organizationId, ...leadIds) as Array<Record<string, unknown>>)
+        : (sqlite
+            .prepare("SELECT * FROM research_jobs WHERE organization_id = ? AND status = 'failed'")
+            .all(organizationId) as Array<Record<string, unknown>>);
+
+    let count = 0;
+    for (const r of rows) {
+      const job = mapResearchJobRow(r);
+      const activeExists = sqlite
+        .prepare(
+          `SELECT id FROM research_jobs
+           WHERE organization_id = ? AND lead_id = ? AND research_version = ?
+             AND status IN ('waiting', 'processing', 'retrying', 'paused') LIMIT 1`
+        )
+        .get(organizationId, job.lead_id, job.research_version);
+      if (activeExists) continue;
+      sqlite
+        .prepare(
+          `UPDATE research_jobs
+           SET status = 'waiting', attempts = 0, priority = MAX(30, priority), next_retry_at = NULL, last_error = '', updated_at = ?
+           WHERE id = ?`
+        )
+        .run(now, job.id);
+      sqlite
+        .prepare("UPDATE leads SET research_status = 'pending', research_error = '', updated_at = ? WHERE organization_id = ? AND id = ?")
+        .run(now, organizationId, job.lead_id);
+      count++;
+    }
+    return count;
+  },
+
+  async clearEligibleFailedResearchJobs(organizationId: string): Promise<number> {
+    if (supabaseClient && activeDriver === 'supabase') {
+      const { data } = await supabaseClient
+        .from('research_jobs')
+        .delete()
+        .eq('organization_id', organizationId)
+        .eq('status', 'failed')
+        .select('id');
+      return Array.isArray(data) ? data.length : 0;
+    }
+    const info = sqlite
+      .prepare("DELETE FROM research_jobs WHERE organization_id = ? AND status = 'failed'")
+      .run(organizationId);
+    return info.changes;
+  },
+
+  async prioritizeResearchLeads(
+    organizationId: string,
+    leadIds: string[],
+    priority = 100
+  ): Promise<{ prioritized: number; enqueued: number }> {
+    let prioritized = 0;
+    let enqueued = 0;
+    const now = nowIso();
+    for (const leadId of leadIds) {
+      const lead = await this.getLead(organizationId, leadId);
+      if (!lead || !lead.website?.trim()) continue;
+      if (!supabaseClient || activeDriver === 'sqlite') {
+        const active = sqlite
+          .prepare(
+            `SELECT * FROM research_jobs WHERE organization_id = ? AND lead_id = ?
+             AND status IN ('waiting', 'retrying', 'paused') LIMIT 1`
+          )
+          .get(organizationId, leadId) as Record<string, unknown> | undefined;
+        if (active) {
+          sqlite
+            .prepare("UPDATE research_jobs SET priority = ?, next_retry_at = NULL, status = CASE WHEN status = 'retrying' THEN 'waiting' ELSE status END, updated_at = ? WHERE id = ?")
+            .run(priority, now, String(active.id));
+          prioritized++;
+          continue;
+        }
+      }
+      const res = await this.enqueueResearchJob(organizationId, {
+        leadId,
+        priority,
+        force: lead.research_status === 'failed' || lead.research_status === 'completed',
+      });
+      if (res.created) enqueued++;
+      else if (res.reason === 'priority_updated') prioritized++;
+    }
+    return { prioritized, enqueued };
+  },
+
+  async runResearchBackfill(organizationId: string, limit = 500): Promise<{ enqueued: number; eligibleFound: number }> {
+    const settings = await this.getSettings(organizationId);
+    if (settings.research_auto_backfill === false) {
+      return { enqueued: 0, eligibleFound: 0 };
+    }
+
+    if (supabaseClient && activeDriver === 'supabase') {
+      const { data: candidateLeads } = await supabaseClient
+        .from('leads')
+        .select('id, website, research_status, research_version')
+        .eq('organization_id', organizationId)
+        .in('research_status', ['pending', 'failed'])
+        .neq('website', '')
+        .limit(limit);
+      const list = (candidateLeads || []) as Array<{ id: string; website: string; research_status: string; research_version?: number }>;
+      let enqueued = 0;
+      for (const l of list) {
+        if (!l.website?.trim()) continue;
+        const r = await this.enqueueResearchJob(organizationId, {
+          leadId: l.id,
+          priority: l.research_status === 'failed' ? 30 : 10,
+          researchVersion: l.research_version ?? 1,
+        });
+        if (r.created) enqueued++;
+      }
+      return { enqueued, eligibleFound: list.length };
+    }
+
+    const candidates = sqlite
+      .prepare(
+        `SELECT l.id, l.research_status, COALESCE(l.research_version, 1) AS research_version
+         FROM leads l
+         LEFT JOIN lead_research lr ON lr.lead_id = l.id
+         WHERE l.organization_id = ?
+           AND TRIM(l.website) <> ''
+           AND (
+             l.research_status IN ('pending', 'failed')
+             OR (l.research_status <> 'completed' AND l.research_status <> 'skipped' AND lr.id IS NULL)
+           )
+           AND NOT EXISTS (
+             SELECT 1 FROM research_jobs rj
+             WHERE rj.organization_id = l.organization_id
+               AND rj.lead_id = l.id
+               AND rj.research_version = COALESCE(l.research_version, 1)
+               AND rj.status IN ('waiting', 'processing', 'retrying', 'paused', 'failed')
+           )
+         ORDER BY l.created_at DESC
+         LIMIT ?`
+      )
+      .all(organizationId, limit) as Array<{ id: string; research_status: string; research_version: number }>;
+
+    let enqueued = 0;
+    for (const c of candidates) {
+      const res = await this.enqueueResearchJob(organizationId, {
+        leadId: c.id,
+        priority: c.research_status === 'failed' ? 30 : 10,
+        researchVersion: c.research_version || 1,
+      });
+      if (res.created) enqueued++;
+    }
+    return { enqueued, eligibleFound: candidates.length };
+  },
+
+  async getResearchQueueSnapshot(organizationId: string): Promise<{
+    waiting: number;
+    processing: number;
+    completed: number;
+    retrying: number;
+    failed: number;
+    paused: number;
+    avgDurationMs: number;
+    completedLast5Min: number;
+    recentJobs: Array<ResearchJob & { lead_email?: string; company_name?: string; website?: string }>;
+  }> {
+    const fiveMinAgo = new Date(Date.now() - 5 * 60_000).toISOString();
+
+    if (supabaseClient && activeDriver === 'supabase') {
+      const { data: rows } = await supabaseClient
+        .from('research_jobs')
+        .select('*')
+        .eq('organization_id', organizationId)
+        .order('updated_at', { ascending: false })
+        .limit(1000);
+      const jobs = ((rows || []) as Array<Record<string, unknown>>).map(mapResearchJobRow);
+      const completedDurations = jobs.filter((j) => j.status === 'completed' && j.duration_ms).map((j) => j.duration_ms!);
+      const avgDurationMs =
+        completedDurations.length > 0
+          ? Math.round(completedDurations.reduce((a, b) => a + b, 0) / completedDurations.length)
+          : 0;
+      const completedLast5Min = jobs.filter(
+        (j) => j.status === 'completed' && j.completed_at && j.completed_at >= fiveMinAgo
+      ).length;
+      const recentJobs = jobs.slice(0, 20);
+      const leadIds = Array.from(new Set(recentJobs.map((j) => j.lead_id)));
+      const leads = await this.listLeadsByIds(organizationId, leadIds);
+      const leadMap = new Map(leads.map((l) => [l.id, l]));
+      return {
+        waiting: jobs.filter((j) => j.status === 'waiting').length,
+        processing: jobs.filter((j) => j.status === 'processing').length,
+        completed: jobs.filter((j) => j.status === 'completed').length,
+        retrying: jobs.filter((j) => j.status === 'retrying').length,
+        failed: jobs.filter((j) => j.status === 'failed').length,
+        paused: jobs.filter((j) => j.status === 'paused').length,
+        avgDurationMs,
+        completedLast5Min,
+        recentJobs: recentJobs.map((j) => {
+          const l = leadMap.get(j.lead_id);
+          return {
+            ...j,
+            lead_email: l?.email,
+            company_name: l?.company_name,
+            website: l?.website,
+          };
+        }),
+      };
+    }
+
+    const countsRow = sqlite
+      .prepare(
+        `SELECT
+          SUM(CASE WHEN status = 'waiting' THEN 1 ELSE 0 END) AS waiting_cnt,
+          SUM(CASE WHEN status = 'processing' THEN 1 ELSE 0 END) AS processing_cnt,
+          SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed_cnt,
+          SUM(CASE WHEN status = 'retrying' THEN 1 ELSE 0 END) AS retrying_cnt,
+          SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed_cnt,
+          SUM(CASE WHEN status = 'paused' THEN 1 ELSE 0 END) AS paused_cnt,
+          AVG(CASE WHEN status = 'completed' AND duration_ms IS NOT NULL THEN duration_ms END) AS avg_dur,
+          SUM(CASE WHEN status = 'completed' AND completed_at >= ? THEN 1 ELSE 0 END) AS completed_5m
+         FROM research_jobs
+         WHERE organization_id = ?`
+      )
+      .get(fiveMinAgo, organizationId) as Record<string, number | null>;
+
+    const recentRows = sqlite
+      .prepare(
+        `SELECT rj.*, l.email AS lead_email, l.company_name AS company_name, l.website AS website
+         FROM research_jobs rj
+         LEFT JOIN leads l ON l.id = rj.lead_id
+         WHERE rj.organization_id = ?
+         ORDER BY
+           CASE rj.status WHEN 'processing' THEN 0 WHEN 'retrying' THEN 1 WHEN 'waiting' THEN 2 WHEN 'paused' THEN 3 WHEN 'failed' THEN 4 ELSE 5 END,
+           rj.priority DESC,
+           rj.updated_at DESC
+         LIMIT 25`
+      )
+      .all(organizationId) as Array<Record<string, unknown>>;
+
+    return {
+      waiting: Number(countsRow?.waiting_cnt || 0),
+      processing: Number(countsRow?.processing_cnt || 0),
+      completed: Number(countsRow?.completed_cnt || 0),
+      retrying: Number(countsRow?.retrying_cnt || 0),
+      failed: Number(countsRow?.failed_cnt || 0),
+      paused: Number(countsRow?.paused_cnt || 0),
+      avgDurationMs: Math.round(Number(countsRow?.avg_dur || 0)),
+      completedLast5Min: Number(countsRow?.completed_5m || 0),
+      recentJobs: recentRows.map((r) => ({
+        ...mapResearchJobRow(r),
+        lead_email: r.lead_email ? String(r.lead_email) : undefined,
+        company_name: r.company_name ? String(r.company_name) : undefined,
+        website: r.website ? String(r.website) : undefined,
+      })),
+    };
+  },
+
   // ===== Activity Logs & Notifications =====
   async logActivity(input: Omit<ActivityLog, 'id' | 'created_at'>): Promise<ActivityLog> {
     const rec: ActivityLog = {
@@ -4179,6 +5390,7 @@ export const db = {
     const succCount = existing.success_count + (outcome === 'success' ? 1 : 0);
     const errCount = existing.error_count + (outcome !== 'success' ? 1 : 0);
     const rlCount = existing.rate_limit_count + (outcome === 'rate_limited' ? 1 : 0);
+    // NEVER permanently disable an API key on temporary rate-limit or transient unavailability errors
     const nextStatus: GeminiKeyStatus = !existing.is_enabled
       ? 'disabled'
       : outcome === 'success'

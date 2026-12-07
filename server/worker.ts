@@ -4,6 +4,7 @@ import { db } from './db.ts';
 import { sendDiscordNotification } from './discord.ts';
 import { pollMailboxImap, sendMailViaSmtp } from './mailer.ts';
 import { researchLeadWebsite } from './research.ts';
+import { runResearchWorkerCycle, startResearchWorker, triggerResearchWorker } from './researchWorker.ts';
 import { computeNextValidSendUtc, isWithinLocalSendingWindow } from './timezone.ts';
 import type { Campaign, EmailSequenceStep, Lead, Mailbox, SentEmailSnapshot } from './types.ts';
 import { broadcastToOrg } from './ws.ts';
@@ -901,7 +902,11 @@ export async function runWorkerTick(
   workerRunning = true;
   try {
     await resetRolledOverMailboxes(now);
-    const jobsProcessed = await processDueJobs(now);
+    const researchDispatched = await runResearchWorkerCycle({
+      skipBackfill: true,
+      waitForCompletion: true,
+    }).catch(() => 0);
+    const jobsProcessed = (await processDueJobs(now)) + researchDispatched;
     const emailsSent = await processDueEmails(now);
     let imapIngested = 0;
     if (includeImap) {
@@ -915,6 +920,7 @@ export async function runWorkerTick(
 
 export async function startAutonomousWorker(): Promise<void> {
   await db.resetStaleRunningJobs();
+  await startResearchWorker();
   if (intervalHandle) return;
 
   setTimeout(() => {
@@ -934,12 +940,24 @@ export function triggerAsyncWorkerTick(): void {
   }, 50);
 }
 
-export async function enqueueLeadResearchIfNeeded(organizationId: string, leadId: string): Promise<boolean> {
+export async function enqueueLeadResearchIfNeeded(
+  organizationId: string,
+  leadId: string,
+  priority = 50
+): Promise<boolean> {
   const lead = await db.getLead(organizationId, leadId);
-  if (!lead || !lead.website) return false;
+  if (!lead || !lead.website?.trim()) return false;
   if (lead.research_status !== 'pending' && lead.research_status !== 'failed') return false;
-  await db.enqueueJob(organizationId, 'research_lead', { leadId });
-  return true;
+  const res = await db.enqueueResearchJob(organizationId, {
+    leadId,
+    priority,
+    researchVersion: lead.research_version ?? 1,
+    force: lead.research_status === 'failed',
+  });
+  if (res.created) {
+    triggerResearchWorker();
+  }
+  return Boolean(res.created || res.job);
 }
 
 export async function launchCampaignLeads(organizationId: string, campaignId: string): Promise<number> {

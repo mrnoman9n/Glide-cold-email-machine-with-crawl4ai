@@ -52,6 +52,10 @@ CREATE TABLE IF NOT EXISTS leads (
   timezone TEXT NOT NULL DEFAULT 'America/New_York',
   phone TEXT NOT NULL DEFAULT '',
   custom_notes TEXT NOT NULL DEFAULT '',
+  tags JSONB NOT NULL DEFAULT '[]'::jsonb,
+  research_version INTEGER NOT NULL DEFAULT 1,
+  research_error TEXT NOT NULL DEFAULT '',
+  last_researched_at TIMESTAMPTZ,
   research_status TEXT NOT NULL DEFAULT 'pending' CHECK (research_status IN ('pending', 'researching', 'completed', 'failed', 'skipped')),
   outreach_status TEXT NOT NULL DEFAULT 'new' CHECK (outreach_status IN ('new', 'queued', 'in_sequence', 'replied', 'interested', 'bounced', 'unsubscribed', 'suppressed', 'completed')),
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
@@ -406,6 +410,37 @@ CREATE TABLE IF NOT EXISTS application_settings (
   default_daily_limit INTEGER NOT NULL DEFAULT 40,
   sending_window_start TEXT NOT NULL DEFAULT '08:30',
   sending_window_end TEXT NOT NULL DEFAULT '17:00',
+  research_worker_paused BOOLEAN NOT NULL DEFAULT FALSE,
+  research_auto_backfill BOOLEAN NOT NULL DEFAULT TRUE,
+  research_concurrency INTEGER NOT NULL DEFAULT 1,
+  research_max_completion_tokens INTEGER NOT NULL DEFAULT 900,
+  research_input_token_budget INTEGER NOT NULL DEFAULT 3200,
+  research_request_delay_ms INTEGER NOT NULL DEFAULT 2000,
+  research_tpm_limit INTEGER NOT NULL DEFAULT 6000,
+  research_otpm_limit INTEGER NOT NULL DEFAULT 2000,
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 23b. Persistent Lead Research Queue
+CREATE TABLE IF NOT EXISTS research_jobs (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  lead_id UUID NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
+  research_version INTEGER NOT NULL DEFAULT 1,
+  priority INTEGER NOT NULL DEFAULT 50,
+  status TEXT NOT NULL DEFAULT 'waiting' CHECK (status IN ('waiting', 'processing', 'completed', 'retrying', 'failed', 'paused')),
+  attempts INTEGER NOT NULL DEFAULT 0,
+  max_attempts INTEGER NOT NULL DEFAULT 5,
+  worker_id TEXT,
+  lease_expires_at TIMESTAMPTZ,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  started_at TIMESTAMPTZ,
+  completed_at TIMESTAMPTZ,
+  next_retry_at TIMESTAMPTZ,
+  last_error TEXT NOT NULL DEFAULT '',
+  duration_ms INTEGER,
+  provider_used TEXT NOT NULL DEFAULT '',
+  model_used TEXT NOT NULL DEFAULT '',
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -484,6 +519,9 @@ CREATE TABLE IF NOT EXISTS gemini_usage_logs (
 
 -- Indexes for high-throughput queries
 CREATE INDEX IF NOT EXISTS idx_leads_org_status ON leads (organization_id, outreach_status, research_status);
+CREATE INDEX IF NOT EXISTS idx_leads_org_created ON leads (organization_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_research_jobs_claim ON research_jobs (organization_id, status, priority DESC, next_retry_at, created_at);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_research_jobs_active_dedupe ON research_jobs (organization_id, lead_id, research_version) WHERE status IN ('waiting', 'processing', 'retrying', 'paused');
 CREATE INDEX IF NOT EXISTS idx_scheduled_emails_due ON scheduled_emails (status, scheduled_for_utc);
 CREATE INDEX IF NOT EXISTS idx_email_events_org_type ON email_events (organization_id, event_type, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_conversations_org_last ON conversations (organization_id, last_message_at DESC);
@@ -543,6 +581,7 @@ ALTER TABLE background_jobs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE activity_logs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE notifications ENABLE ROW LEVEL SECURITY;
 ALTER TABLE application_settings ENABLE ROW LEVEL SECURITY;
+ALTER TABLE research_jobs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE learning_insights ENABLE ROW LEVEL SECURITY;
 ALTER TABLE gemini_api_keys ENABLE ROW LEVEL SECURITY;
 ALTER TABLE gemini_rate_limits ENABLE ROW LEVEL SECURITY;

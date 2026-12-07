@@ -1,7 +1,8 @@
-import { runResearchAnalysis } from './ai.ts';
+import { classifyAiError, runResearchAnalysisWithMeta } from './ai.ts';
 import { decryptSecret, validateExternalHttpUrl } from './crypto.ts';
 import { db } from './db.ts';
 import { sendDiscordNotification } from './discord.ts';
+import { sanitizeAndChunkWebsiteMarkdown } from './research-sanitize.ts';
 import type { LeadResearch } from './types.ts';
 import { broadcastToOrg } from './ws.ts';
 
@@ -301,33 +302,39 @@ export async function testCrawl4AIConnection(
   }
 }
 
-export async function researchLeadWebsite(
+export async function researchLeadWebsiteWithMeta(
   organizationId: string,
   leadId: string,
-  options?: { force?: boolean }
-): Promise<LeadResearch> {
+  options?: { force?: boolean; managedByQueue?: boolean }
+): Promise<{ research: LeadResearch; providerUsed: string; modelUsed: string }> {
   const lead = await db.getLead(organizationId, leadId);
   if (!lead) throw new Error('Lead not found.');
   if (!lead.website) {
-    await db.updateLead(organizationId, leadId, { research_status: 'skipped' });
+    await db.updateLead(organizationId, leadId, { research_status: 'skipped', research_error: '' });
     throw new Error('Lead has no website URL to crawl.');
   }
 
   if (!options?.force && lead.research_status === 'completed') {
     const existingResearch = await db.getLeadResearch(organizationId, leadId);
     if (existingResearch) {
-      return existingResearch;
+      return { research: existingResearch, providerUsed: 'cached', modelUsed: 'cached' };
     }
   }
 
   const parsedUrl = validateExternalHttpUrl(lead.website);
   const targetUrl = parsedUrl.toString();
 
-  await db.updateLead(organizationId, leadId, { research_status: 'researching' });
+  await db.updateLead(organizationId, leadId, {
+    research_status: 'researching',
+    research_error: '',
+  });
   broadcastToOrg(organizationId, 'lead:updated', { leadId, research_status: 'researching' });
 
   try {
-    const crawl4aiConfig = await getCrawl4AIConfig(organizationId);
+    const [crawl4aiConfig, settings] = await Promise.all([
+      getCrawl4AIConfig(organizationId),
+      db.getSettings(organizationId),
+    ]);
     if (!crawl4aiConfig.baseUrl) {
       throw new Error(
         'Crawl4AI private endpoint is not configured. Set CRAWL4AI_BASE_URL in environment variables or Settings.'
@@ -360,7 +367,6 @@ export async function researchLeadWebsite(
           }
         }
       } catch {
-        // Fallback to per-page crawl so one failing subpage does not block the rest
         for (const pageUrl of remainingUrls) {
           try {
             const single = await crawl4aiCrawlBatch(crawl4aiConfig, [pageUrl]);
@@ -385,26 +391,11 @@ export async function researchLeadWebsite(
       .map((p) => `### SOURCE: ${p.url}\n\n${p.markdown}`)
       .join('\n\n---\n\n');
 
-    // Clean, sanitize and limit content to ~18,000 characters (~4,500 tokens) to safely stay below Groq 8,000 TPM limit
-    let combinedMarkdown = rawCombinedMarkdown
-      .replace(/<nav[\s\S]*?>[\s\S]*?<\/nav>/gi, ' ')
-      .replace(/<footer[\s\S]*?>[\s\S]*?<\/footer>/gi, ' ')
-      .replace(/<script[\s\S]*?>[\s\S]*?<\/script>/gi, ' ')
-      .replace(/<style[\s\S]*?>[\s\S]*?<\/style>/gi, ' ')
-      .replace(/<svg[\s\S]*?>[\s\S]*?<\/svg>/gi, ' ')
-      .replace(/cookie consent|accept all cookies|privacy policy|terms of service|all rights reserved/gi, ' ')
-      .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '$1')
-      .replace(/[ \t]+/g, ' ')
-      .replace(/\n\s*\n\s*\n/g, '\n\n')
-      .trim();
+    const inputTokenBudget = Math.max(800, Math.min(12000, settings.research_input_token_budget || 3200));
+    const maxMarkdownChars = Math.max(2000, Math.floor((inputTokenBudget - 450) * 3.5));
+    const { cleanedText: combinedMarkdown } = sanitizeAndChunkWebsiteMarkdown(rawCombinedMarkdown, maxMarkdownChars);
 
-    if (combinedMarkdown.length > 18000) {
-      const head = combinedMarkdown.slice(0, 13000);
-      const tail = combinedMarkdown.slice(combinedMarkdown.length - 5000);
-      combinedMarkdown = `${head}\n\n[...truncated for token budget safety...]\n\n${tail}`;
-    }
-
-    const analysis = await runResearchAnalysis(
+    const { research: analysis, providerUsed, modelUsed } = await runResearchAnalysisWithMeta(
       organizationId,
       lead,
       scrapedPages.map((p) => p.url),
@@ -412,7 +403,12 @@ export async function researchLeadWebsite(
     );
 
     const saved = await db.upsertLeadResearch(organizationId, leadId, analysis);
-    await db.updateLead(organizationId, leadId, { research_status: 'completed' });
+    const nowIso = new Date().toISOString();
+    await db.updateLead(organizationId, leadId, {
+      research_status: 'completed',
+      research_error: '',
+      last_researched_at: nowIso,
+    });
 
     const log = await db.logActivity({
       organization_id: organizationId,
@@ -420,17 +416,36 @@ export async function researchLeadWebsite(
       entity_type: 'lead',
       entity_id: leadId,
       action: 'research_completed',
-      summary: `Researched ${lead.company_name || lead.email} (${saved.source_urls.length} pages, confidence ${saved.confidence_score}%)`,
+      summary: `Researched ${lead.company_name || lead.email} (${saved.source_urls.length} pages, confidence ${saved.confidence_score}%, ${providerUsed}/${modelUsed})`,
       level: 'info',
     });
 
     broadcastToOrg(organizationId, 'lead:researched', { leadId, research: saved });
     broadcastToOrg(organizationId, 'activity:logged', log);
 
-    return saved;
+    return { research: saved, providerUsed, modelUsed };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    await db.updateLead(organizationId, leadId, { research_status: 'failed' });
+    const classified = classifyAiError(err);
+
+    if (options?.managedByQueue && (classified.isTransient || classified.status === 'rate_limited')) {
+      // Queue worker will put job into retrying / cooldown; keep lead research_status pending rather than failed
+      await db.updateLead(organizationId, leadId, {
+        research_status: 'pending',
+        research_error: msg.slice(0, 500),
+      });
+      broadcastToOrg(organizationId, 'lead:updated', {
+        leadId,
+        research_status: 'pending',
+        research_error: msg.slice(0, 240),
+      });
+      throw err;
+    }
+
+    await db.updateLead(organizationId, leadId, {
+      research_status: 'failed',
+      research_error: msg.slice(0, 500),
+    });
     const log = await db.logActivity({
       organization_id: organizationId,
       actor_id: null,
@@ -440,7 +455,7 @@ export async function researchLeadWebsite(
       summary: `Research failed for ${lead.company_name || lead.email}: ${msg}`,
       level: 'error',
     });
-    broadcastToOrg(organizationId, 'lead:updated', { leadId, research_status: 'failed' });
+    broadcastToOrg(organizationId, 'lead:updated', { leadId, research_status: 'failed', research_error: msg });
     broadcastToOrg(organizationId, 'activity:logged', log);
     await sendDiscordNotification(organizationId, {
       type: 'system_error',
@@ -449,4 +464,13 @@ export async function researchLeadWebsite(
     }).catch(() => {});
     throw err;
   }
+}
+
+export async function researchLeadWebsite(
+  organizationId: string,
+  leadId: string,
+  options?: { force?: boolean; managedByQueue?: boolean }
+): Promise<LeadResearch> {
+  const { research } = await researchLeadWebsiteWithMeta(organizationId, leadId, options);
+  return research;
 }

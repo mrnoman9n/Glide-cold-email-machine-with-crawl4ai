@@ -1,6 +1,7 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { decryptSecret } from './crypto.ts';
 import { db, getSupabaseClient } from './db.ts';
+import { estimateTokens, sanitizeAndChunkWebsiteMarkdown } from './research-sanitize.ts';
 import type {
   AgentKeyPoolMode,
   AgentProviderSetting,
@@ -20,6 +21,8 @@ import type {
   VariantCode,
 } from './types.ts';
 import { broadcastToOrg } from './ws.ts';
+
+export { estimateTokens };
 
 export type TestAiProviderFn = (input: {
   agentSlug: UsageAgentSlug;
@@ -261,19 +264,340 @@ interface KeyCandidate {
   isEnv: boolean;
 }
 
-class HttpStatusError extends Error {
+export class HttpStatusError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  retryAfterMs?: number;
+  isRateLimit?: boolean;
+  constructor(status: number, message: string, options?: { retryAfterMs?: number; isRateLimit?: boolean }) {
     super(message);
     this.status = status;
+    this.retryAfterMs = options?.retryAfterMs;
+    this.isRateLimit = options?.isRateLimit;
   }
 }
 
-function classifyAiError(err: unknown): {
+function parseGroqDurationMs(raw: string | null): number | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return undefined;
+  let totalMs = 0;
+  const minMatch = trimmed.match(/(\d+(?:\.\d+)?)m(?!s)/);
+  const secMatch = trimmed.match(/(\d+(?:\.\d+)?)s/);
+  const msMatch = trimmed.match(/(\d+(?:\.\d+)?)ms/);
+  if (minMatch) totalMs += Math.round(Number(minMatch[1]) * 60_000);
+  if (secMatch) totalMs += Math.round(Number(secMatch[1]) * 1000);
+  if (msMatch) totalMs += Math.round(Number(msMatch[1]));
+  if (totalMs > 0) return totalMs;
+  const numeric = Number(trimmed);
+  if (Number.isFinite(numeric) && numeric > 0) return Math.round(numeric * 1000);
+  return undefined;
+}
+
+function parseRetryAfterMsFromHeaders(headers: Headers): number | undefined {
+  const retryAfter = headers.get('retry-after');
+  if (retryAfter) {
+    const secs = Number(retryAfter.trim());
+    if (Number.isFinite(secs) && secs >= 0) {
+      return Math.max(1000, Math.round(secs * 1000));
+    }
+    const parsedDate = Date.parse(retryAfter);
+    if (!Number.isNaN(parsedDate)) {
+      return Math.max(1000, parsedDate - Date.now());
+    }
+  }
+  const resetTokens = parseGroqDurationMs(headers.get('x-ratelimit-reset-tokens'));
+  const resetReqs = parseGroqDurationMs(headers.get('x-ratelimit-reset-requests'));
+  if (resetTokens && resetReqs) return Math.max(resetTokens, resetReqs);
+  return resetTokens || resetReqs;
+}
+
+function parseRetryAfterMsFromMessage(msg: string): number | undefined {
+  const match = msg.match(/try again in\s+(\d+(?:\.\d+)?)\s*(ms|s|m|seconds?|minutes?)/i);
+  if (!match) return undefined;
+  const val = Number(match[1]);
+  const unit = match[2].toLowerCase();
+  if (!Number.isFinite(val)) return undefined;
+  if (unit === 'ms') return Math.round(val);
+  if (unit.startsWith('m')) return Math.round(val * 60_000);
+  return Math.round(val * 1000);
+}
+
+interface TokenWindowEntry {
+  ts: number;
+  inputTokens: number;
+  outputTokens: number;
+}
+
+interface OrgRateState {
+  entries: TokenWindowEntry[];
+  lastRequestAt: number;
+  cooldownUntilMs: number;
+  cooldownReason: string;
+}
+
+const orgRateStates = new Map<string, OrgRateState>();
+
+function getOrgRateState(organizationId: string): OrgRateState {
+  let state = orgRateStates.get(organizationId);
+  if (!state) {
+    state = { entries: [], lastRequestAt: 0, cooldownUntilMs: 0, cooldownReason: '' };
+    orgRateStates.set(organizationId, state);
+  }
+  const cutoff = Date.now() - 60_000;
+  state.entries = state.entries.filter((e) => e.ts > cutoff);
+  if (state.cooldownUntilMs > 0 && state.cooldownUntilMs <= Date.now()) {
+    state.cooldownUntilMs = 0;
+    state.cooldownReason = '';
+  }
+  return state;
+}
+
+export function recordOrganizationTokenUsage(
+  organizationId: string,
+  inputTokens: number,
+  outputTokens: number
+): void {
+  const state = getOrgRateState(organizationId);
+  const now = Date.now();
+  state.lastRequestAt = now;
+  state.entries.push({
+    ts: now,
+    inputTokens: Math.max(0, Math.round(inputTokens)),
+    outputTokens: Math.max(0, Math.round(outputTokens)),
+  });
+}
+
+export function setOrganizationRateCooldown(
+  organizationId: string,
+  cooldownMs: number,
+  reason: string
+): void {
+  const state = getOrgRateState(organizationId);
+  const until = Date.now() + Math.max(200, cooldownMs);
+  if (until > state.cooldownUntilMs) {
+    state.cooldownUntilMs = until;
+    state.cooldownReason = reason.slice(0, 240);
+  }
+}
+
+export async function checkResearchRateBudget(
+  organizationId: string,
+  estimatedInputTokens = 2800
+): Promise<{
+  allowed: boolean;
+  waitMs: number;
+  reason: string;
+  tpmUsed60s: number;
+  tpmLimit: number;
+  otpmUsed60s: number;
+  otpmLimit: number;
+  inCooldown: boolean;
+  cooldownUntil: string | null;
+}> {
+  const settings = await db.getSettings(organizationId);
+  const state = getOrgRateState(organizationId);
+  const now = Date.now();
+
+  const tpmLimit = Math.max(1000, settings.research_tpm_limit || 8000);
+  const otpmLimit = Math.max(500, settings.research_otpm_limit || 2500);
+  const pacingDelayMs = Math.max(0, settings.research_request_delay_ms ?? 2000);
+  const reservedOutputTokens = Math.max(250, settings.research_max_completion_tokens || 900);
+
+  const tpmUsed60s = state.entries.reduce((acc, e) => acc + e.inputTokens + e.outputTokens, 0);
+  const otpmUsed60s = state.entries.reduce((acc, e) => acc + e.outputTokens, 0);
+
+  // Check DB persisted key cooldowns for research agent provider
+  const runtime = await getAgentRuntime(organizationId, 'research').catch(() => null);
+  let activePoolAvailable = true;
+  let dbEarliestRecoveryMs = 0;
+
+  if (runtime) {
+    const resolved = await resolveCandidates(organizationId, {
+      provider: runtime.provider,
+      model: runtime.model,
+      keyPoolMode: runtime.keyPoolMode,
+      assignedKeyIds: runtime.assignedKeyIds,
+    });
+    if (resolved.allConfiguredCount > 0 && resolved.eligible.length === 0) {
+      activePoolAvailable = false;
+      const futureCooldowns = resolved.rateLimits
+        .filter((rl) => rl.model === runtime.model && rl.cooldown_until)
+        .map((rl) => new Date(rl.cooldown_until!).getTime() - now)
+        .filter((ms) => ms > 0);
+      dbEarliestRecoveryMs = futureCooldowns.length > 0 ? Math.min(...futureCooldowns) : 15_000;
+    }
+  }
+
+  // Only block at org-cooldown level if no other key in pool is available OR explicit org cooldown is active
+  if (!activePoolAvailable) {
+    const waitMs = Math.max(1500, dbEarliestRecoveryMs);
+    return {
+      allowed: false,
+      waitMs,
+      reason: 'All configured research API keys are cooling down after rate-limit responses.',
+      tpmUsed60s,
+      tpmLimit,
+      otpmUsed60s,
+      otpmLimit,
+      inCooldown: true,
+      cooldownUntil: new Date(now + waitMs).toISOString(),
+    };
+  }
+
+  if (state.cooldownUntilMs > now) {
+    const waitMs = state.cooldownUntilMs - now;
+    return {
+      allowed: false,
+      waitMs,
+      reason: state.cooldownReason || 'Provider cooldown active.',
+      tpmUsed60s,
+      tpmLimit,
+      otpmUsed60s,
+      otpmLimit,
+      inCooldown: true,
+      cooldownUntil: new Date(state.cooldownUntilMs).toISOString(),
+    };
+  }
+
+  // Rolling 60s TPM / OTPM budget check
+  if (state.entries.length > 0 && tpmUsed60s + estimatedInputTokens + reservedOutputTokens > tpmLimit) {
+    const oldest = state.entries[0];
+    const waitMs = Math.max(1000, oldest.ts + 60_500 - now);
+    return {
+      allowed: false,
+      waitMs,
+      reason: `Approaching 60s TPM budget (${tpmUsed60s}/${tpmLimit} tokens). Pacing next request.`,
+      tpmUsed60s,
+      tpmLimit,
+      otpmUsed60s,
+      otpmLimit,
+      inCooldown: true,
+      cooldownUntil: new Date(now + waitMs).toISOString(),
+    };
+  }
+
+  if (state.entries.length > 0 && otpmUsed60s + reservedOutputTokens > otpmLimit) {
+    const oldest = state.entries[0];
+    const waitMs = Math.max(1000, oldest.ts + 60_500 - now);
+    return {
+      allowed: false,
+      waitMs,
+      reason: `Approaching 60s OTPM output budget (${otpmUsed60s}/${otpmLimit} output tokens). Pacing next request.`,
+      tpmUsed60s,
+      tpmLimit,
+      otpmUsed60s,
+      otpmLimit,
+      inCooldown: true,
+      cooldownUntil: new Date(now + waitMs).toISOString(),
+    };
+  }
+
+  // Request pacing check
+  if (pacingDelayMs > 0 && state.lastRequestAt > 0) {
+    const elapsed = now - state.lastRequestAt;
+    if (elapsed < pacingDelayMs) {
+      return {
+        allowed: false,
+        waitMs: pacingDelayMs - elapsed,
+        reason: `Request pacing (${pacingDelayMs}ms interval)`,
+        tpmUsed60s,
+        tpmLimit,
+        otpmUsed60s,
+        otpmLimit,
+        inCooldown: false,
+        cooldownUntil: null,
+      };
+    }
+  }
+
+  return {
+    allowed: true,
+    waitMs: 0,
+    reason: 'Ready',
+    tpmUsed60s,
+    tpmLimit,
+    otpmUsed60s,
+    otpmLimit,
+    inCooldown: false,
+    cooldownUntil: null,
+  };
+}
+
+export async function getResearchRateLimitStatus(organizationId: string): Promise<{
+  inCooldown: boolean;
+  cooldownUntil: string | null;
+  cooldownReason: string;
+  tpmUsed60s: number;
+  tpmLimit: number;
+  otpmUsed60s: number;
+  otpmLimit: number;
+  activeKeysAvailable: number;
+  totalConfiguredKeys: number;
+}> {
+  const budget = await checkResearchRateBudget(organizationId, 0);
+  const runtime = await getAgentRuntime(organizationId, 'research').catch(() => null);
+  let activeKeysAvailable = 0;
+  let totalConfiguredKeys = 0;
+  if (runtime) {
+    const resolved = await resolveCandidates(organizationId, {
+      provider: runtime.provider,
+      model: runtime.model,
+      keyPoolMode: runtime.keyPoolMode,
+      assignedKeyIds: runtime.assignedKeyIds,
+    });
+    activeKeysAvailable = resolved.eligible.length;
+    totalConfiguredKeys = resolved.allConfiguredCount;
+  }
+  const state = getOrgRateState(organizationId);
+  return {
+    inCooldown: budget.inCooldown,
+    cooldownUntil: budget.cooldownUntil,
+    cooldownReason: budget.inCooldown ? budget.reason : state.cooldownReason || '',
+    tpmUsed60s: budget.tpmUsed60s,
+    tpmLimit: budget.tpmLimit,
+    otpmUsed60s: budget.otpmUsed60s,
+    otpmLimit: budget.otpmLimit,
+    activeKeysAvailable,
+    totalConfiguredKeys,
+  };
+}
+
+export async function getResearchAgentConfigSummary(organizationId: string): Promise<{
+  provider: string;
+  model: string;
+  fallbackProvider: string;
+  fallbackModel: string;
+}> {
+  try {
+    const runtime = await getAgentRuntime(organizationId, 'research');
+    const resolved = await resolveCandidates(organizationId, {
+      provider: runtime.provider,
+      model: runtime.model,
+      keyPoolMode: runtime.keyPoolMode,
+      assignedKeyIds: runtime.assignedKeyIds,
+    });
+    return {
+      provider: resolved.resolvedProvider || (runtime.provider === 'auto' ? 'groq' : runtime.provider),
+      model: runtime.model,
+      fallbackProvider: runtime.fallbackProvider,
+      fallbackModel: runtime.fallbackModel,
+    };
+  } catch {
+    return {
+      provider: 'groq',
+      model: 'llama-3.3-70b-versatile',
+      fallbackProvider: 'auto',
+      fallbackModel: '',
+    };
+  }
+}
+
+export function classifyAiError(err: unknown): {
   status: 'rate_limited' | 'unavailable' | 'error';
   httpStatus: number | null;
   isTransient: boolean;
   isAuthError: boolean;
+  retryAfterMs?: number;
   message: string;
 } {
   const msg = err instanceof Error ? err.message : String(err);
@@ -281,6 +605,29 @@ function classifyAiError(err: unknown): {
     typeof err === 'object' && err !== null && 'status' in err
       ? Number((err as { status?: unknown }).status)
       : NaN;
+  const errRetryAfter =
+    typeof err === 'object' && err !== null && 'retryAfterMs' in err
+      ? Number((err as { retryAfterMs?: unknown }).retryAfterMs)
+      : NaN;
+  const retryAfterMs =
+    Number.isFinite(errRetryAfter) && errRetryAfter > 0
+      ? errRetryAfter
+      : parseRetryAfterMsFromMessage(msg);
+
+  // Groq 413 Request Too Large / TPM / OTPM exceeded MUST be treated as transient rate-limit, never permanent key failure!
+  if (
+    statusProp === 413 ||
+    /\b413\b|request too large|tokens per minute|output tokens per minute|\bTPM\b|\bOTPM\b/i.test(msg)
+  ) {
+    return {
+      status: 'rate_limited',
+      httpStatus: 413,
+      isTransient: true,
+      isAuthError: false,
+      retryAfterMs,
+      message: msg,
+    };
+  }
 
   if (
     statusProp === 429 ||
@@ -291,6 +638,7 @@ function classifyAiError(err: unknown): {
       httpStatus: 429,
       isTransient: true,
       isAuthError: false,
+      retryAfterMs,
       message: msg,
     };
   }
@@ -308,6 +656,7 @@ function classifyAiError(err: unknown): {
       httpStatus: Number.isFinite(statusProp) ? statusProp : 503,
       isTransient: true,
       isAuthError: false,
+      retryAfterMs,
       message: msg,
     };
   }
@@ -600,8 +949,10 @@ async function invokeOpenAICompatibleModel(
     systemInstruction: string;
     prompt: string;
     temperature?: number;
+    maxCompletionTokens?: number;
     responseFormat: 'json' | 'text';
     jsonSchemaHint?: string;
+    organizationId?: string;
   }
 ): Promise<string> {
   if (!candidate.baseUrl) {
@@ -622,7 +973,11 @@ async function invokeOpenAICompatibleModel(
     headers['X-Title'] = 'GLIDE AI';
   }
 
-  const sendOnce = async (useResponseFormat: boolean, currentPrompt = params.prompt, maxTokens = 2048) => {
+  const configuredMaxTokens = params.maxCompletionTokens
+    ? Math.max(250, Math.min(4096, params.maxCompletionTokens))
+    : 2048;
+
+  const sendOnce = async (useResponseFormat: boolean, currentPrompt = params.prompt, maxTokens = configuredMaxTokens) => {
     const body: Record<string, unknown> = {
       model: params.model,
       max_completion_tokens: maxTokens,
@@ -645,15 +1000,33 @@ async function invokeOpenAICompatibleModel(
       signal: AbortSignal.timeout(50000),
     });
 
+    const retryAfterMs = parseRetryAfterMsFromHeaders(res.headers);
+
     if (!res.ok) {
       const txt = await res.text();
-      if (res.status === 413 || /413|too large|TPM|tokens per minute/i.test(txt)) {
-        throw new HttpStatusError(413, `${candidate.provider} 413 Request Too Large / TPM limit exceeded: ${txt.slice(0, 200)}`);
+      const msgRetryMs = retryAfterMs || parseRetryAfterMsFromMessage(txt);
+      if (
+        res.status === 413 ||
+        /413|too large|TPM|OTPM|tokens per minute|output tokens per minute/i.test(txt)
+      ) {
+        throw new HttpStatusError(
+          413,
+          `${candidate.provider} 413 Request Too Large / TPM/OTPM limit exceeded: ${txt.slice(0, 220)}`,
+          { retryAfterMs: msgRetryMs, isRateLimit: true }
+        );
+      }
+      if (res.status === 429) {
+        throw new HttpStatusError(429, `${candidate.provider} returned 429: ${txt.slice(0, 220)}`, {
+          retryAfterMs: msgRetryMs,
+          isRateLimit: true,
+        });
       }
       if (res.status === 400 && /json_validate_failed|max completion tokens reached/i.test(txt)) {
         throw new HttpStatusError(400, `${candidate.provider} JSON validation / token limit exceeded: ${txt.slice(0, 200)}`);
       }
-      throw new HttpStatusError(res.status, `${candidate.provider} returned ${res.status}: ${txt.slice(0, 260)}`);
+      throw new HttpStatusError(res.status, `${candidate.provider} returned ${res.status}: ${txt.slice(0, 260)}`, {
+        retryAfterMs: msgRetryMs,
+      });
     }
 
     const json = (await res.json()) as {
@@ -661,7 +1034,18 @@ async function invokeOpenAICompatibleModel(
         message?: { content?: string | Array<{ type?: string; text?: string }> };
         finish_reason?: string;
       }>;
+      usage?: {
+        prompt_tokens?: number;
+        completion_tokens?: number;
+      };
     };
+
+    if (params.organizationId) {
+      const inTok = json.usage?.prompt_tokens ?? estimateTokens(`${systemText}\n${currentPrompt}`);
+      const outTok = json.usage?.completion_tokens ?? 450;
+      recordOrganizationTokenUsage(params.organizationId, inTok, outTok);
+    }
+
     const choice = json.choices?.[0];
     const content = choice?.message?.content;
     if (choice?.finish_reason === 'length') {
@@ -672,31 +1056,32 @@ async function invokeOpenAICompatibleModel(
     if (typeof content === 'string') textContent = content;
     else if (Array.isArray(content)) textContent = content.map((p) => p.text || '').join('\n');
 
-    // Robust JSON parse check if json format is required
     if (params.responseFormat === 'json') {
-      parseJsonFromModelText(textContent); // Throws if invalid so retry catches it
+      parseJsonFromModelText(textContent);
     }
 
     return textContent;
   };
 
   try {
-    return await sendOnce(params.responseFormat === 'json', params.prompt, 2048);
+    return await sendOnce(params.responseFormat === 'json', params.prompt, configuredMaxTokens);
   } catch (err) {
-    if (err instanceof HttpStatusError && err.status === 413) {
-      const reducedPrompt = params.prompt.slice(0, Math.floor(params.prompt.length * 0.6));
-      console.warn(`[AI] Caught 413. Retrying with reduced prompt (${reducedPrompt.length} chars).`);
-      return await sendOnce(params.responseFormat === 'json', reducedPrompt, 3072);
+    // Do NOT blindly retry 413/429 inside sendOnce with larger completion tokens; let rate limiter rotate keys or enter backoff cooldown!
+    if (err instanceof HttpStatusError && (err.status === 413 || err.status === 429)) {
+      throw err;
     }
     if (err instanceof HttpStatusError && err.status === 400 && /json_validate_failed|max completion tokens|incomplete/i.test(err.message)) {
-      const reducedPrompt = params.prompt.slice(0, Math.floor(params.prompt.length * 0.75));
-      console.warn(`[AI] Caught JSON generation limit error. Retrying once with shorter prompt and higher completion limit (4096 tokens).`);
-      return await sendOnce(params.responseFormat === 'json', reducedPrompt, 4096);
+      const reducedPrompt = params.prompt.slice(0, Math.floor(params.prompt.length * 0.72));
+      const bumpTokens = params.maxCompletionTokens
+        ? Math.min(params.maxCompletionTokens + 250, 1500)
+        : 3072;
+      console.warn(`[AI] Caught JSON generation limit error. Retrying once with shorter prompt and ${bumpTokens} tokens.`);
+      return await sendOnce(params.responseFormat === 'json', reducedPrompt, bumpTokens);
     }
     if (params.responseFormat === 'json' && err instanceof Error && /did not return valid JSON|Unexpected token/i.test(err.message)) {
       const reducedPrompt = params.prompt.slice(0, Math.floor(params.prompt.length * 0.75));
-      console.warn(`[AI] JSON parse failed. Retrying once with concise prompt and 4096 tokens.`);
-      return await sendOnce(params.responseFormat === 'json', reducedPrompt, 4096);
+      console.warn(`[AI] JSON parse failed. Retrying once with concise prompt.`);
+      return await sendOnce(params.responseFormat === 'json', reducedPrompt, configuredMaxTokens);
     }
     if (
       params.responseFormat === 'json' &&
@@ -704,7 +1089,7 @@ async function invokeOpenAICompatibleModel(
       err.status === 400 &&
       /response_format|json_object/i.test(err.message)
     ) {
-      return await sendOnce(false, params.prompt, 3072);
+      return await sendOnce(false, params.prompt, configuredMaxTokens);
     }
     throw err;
   }
@@ -717,8 +1102,10 @@ async function invokeAnthropicModel(
     systemInstruction: string;
     prompt: string;
     temperature?: number;
+    maxCompletionTokens?: number;
     responseFormat: 'json' | 'text';
     jsonSchemaHint?: string;
+    organizationId?: string;
   }
 ): Promise<string> {
   const base = (candidate.baseUrl || PROVIDER_DEFAULT_BASE_URLS.anthropic).replace(/\/+$/, '');
@@ -730,7 +1117,7 @@ async function invokeAnthropicModel(
 
   const body: Record<string, unknown> = {
     model: params.model,
-    max_tokens: 4096,
+    max_tokens: params.maxCompletionTokens ? Math.max(250, Math.min(4096, params.maxCompletionTokens)) : 4096,
     system: systemText,
     messages: [{ role: 'user', content: params.prompt }],
   };
@@ -751,12 +1138,24 @@ async function invokeAnthropicModel(
 
   if (!res.ok) {
     const txt = await res.text();
-    throw new HttpStatusError(res.status, `anthropic returned ${res.status}: ${txt.slice(0, 260)}`);
+    const retryAfterMs = parseRetryAfterMsFromHeaders(res.headers) || parseRetryAfterMsFromMessage(txt);
+    throw new HttpStatusError(res.status, `anthropic returned ${res.status}: ${txt.slice(0, 260)}`, {
+      retryAfterMs,
+      isRateLimit: res.status === 429 || res.status === 413,
+    });
   }
 
   const json = (await res.json()) as {
     content?: Array<{ type?: string; text?: string }>;
+    usage?: { input_tokens?: number; output_tokens?: number };
   };
+  if (params.organizationId) {
+    recordOrganizationTokenUsage(
+      params.organizationId,
+      json.usage?.input_tokens ?? estimateTokens(`${systemText}\n${params.prompt}`),
+      json.usage?.output_tokens ?? 450
+    );
+  }
   return (json.content || [])
     .filter((b) => b.type === 'text' || typeof b.text === 'string')
     .map((b) => b.text || '')
@@ -881,16 +1280,29 @@ async function runSingleAttemptWithModel<T>(input: {
         const nextErrCount = (prev?.consecutive_errors || 0) + 1;
 
         if (classified.status === 'rate_limited') {
-          const cooldownMs = Math.min(10 * 60_000, 45_000 * Math.pow(2, Math.min(3, nextErrCount - 1)));
+          const baseMs = 30_000 * Math.pow(2, Math.min(3, nextErrCount - 1));
+          const jitterMs = Math.floor(Math.random() * 4000);
+          const cooldownMs = Math.min(
+            10 * 60_000,
+            Math.max(classified.retryAfterMs || 0, baseMs) + jitterMs
+          );
           await db.upsertRateLimit({
             organization_id: input.organizationId,
             project_scope: candidate.projectScope,
             model: input.model,
             cooldown_until: new Date(Date.now() + cooldownMs).toISOString(),
             consecutive_errors: nextErrCount,
-            last_status_code: 429,
+            last_status_code: classified.httpStatus || 429,
             last_error: classified.message,
           });
+          setOrganizationRateCooldown(input.organizationId, cooldownMs, classified.message);
+          if (lastError instanceof HttpStatusError) {
+            lastError.retryAfterMs = cooldownMs;
+            lastError.isRateLimit = true;
+          } else if (typeof lastError === 'object' && lastError !== null) {
+            (lastError as { retryAfterMs?: number; isRateLimit?: boolean }).retryAfterMs = cooldownMs;
+            (lastError as { retryAfterMs?: number; isRateLimit?: boolean }).isRateLimit = true;
+          }
           if (distinctProjectCandidates.length === 1) break;
         } else {
           if (distinctProjectCandidates.length > 1) {
@@ -938,21 +1350,60 @@ async function executeAiWithRotation<T>(input: {
   testPayload?: { prompt: string; systemInstruction: string };
   fn: (candidate: KeyCandidate, activeModel: string, isFallback: boolean) => Promise<T>;
 }): Promise<T> {
+  const out = await executeAiWithRotationMeta(input);
+  return out.result;
+}
+
+async function executeAiWithRotationMeta<T>(input: {
+  organizationId: string;
+  agentSlug: UsageAgentSlug;
+  primaryProvider?: AgentProviderSetting;
+  primaryModel: string;
+  fallbackProvider?: AgentProviderSetting;
+  fallbackModel?: string;
+  keyPoolMode?: AgentKeyPoolMode;
+  assignedKeyIds?: string[];
+  maxRetries?: number;
+  retryBackoffMs?: number;
+  operation: string;
+  testPayload?: { prompt: string; systemInstruction: string };
+  fn: (candidate: KeyCandidate, activeModel: string, isFallback: boolean) => Promise<T>;
+}): Promise<{ result: T; usedKeyName: string; usedModel: string; usedProvider: AIProvider }> {
   if (process.env.GLIDE_TEST_MODE === '1' && testAiProvider && input.testPayload) {
-    const mocked = await testAiProvider({
-      agentSlug: input.agentSlug,
-      operation: input.operation,
-      prompt: input.testPayload.prompt,
-      systemInstruction: input.testPayload.systemInstruction,
-    });
-    return mocked as unknown as T;
+    try {
+      const mocked = await testAiProvider({
+        agentSlug: input.agentSlug,
+        operation: input.operation,
+        prompt: input.testPayload.prompt,
+        systemInstruction: input.testPayload.systemInstruction,
+      });
+      return {
+        result: mocked as unknown as T,
+        usedKeyName: 'test-mock-key',
+        usedModel: input.primaryModel,
+        usedProvider: (input.primaryProvider && input.primaryProvider !== 'auto'
+          ? normalizeProvider(input.primaryProvider)
+          : inferProviderFromModel(input.primaryModel) || 'groq') as AIProvider,
+      };
+    } catch (err) {
+      const classified = classifyAiError(err);
+      if (classified.status === 'rate_limited') {
+        const retryMs = classified.retryAfterMs || 2500;
+        setOrganizationRateCooldown(input.organizationId, retryMs, classified.message);
+        throw new HttpStatusError(classified.httpStatus || 429, classified.message, {
+          retryAfterMs: retryMs,
+          isRateLimit: true,
+        });
+      }
+      throw err;
+    }
   }
 
   const maxRetries = Math.min(5, Math.max(0, input.maxRetries ?? 2));
   const retryBackoffMs = Math.min(10000, Math.max(250, input.retryBackoffMs ?? 1200));
 
   try {
-    const out = await runSingleAttemptWithModel({
+    return await runSingleAttemptWithModel({
       organizationId: input.organizationId,
       agentSlug: input.agentSlug,
       provider: input.primaryProvider,
@@ -964,7 +1415,6 @@ async function executeAiWithRotation<T>(input: {
       retryBackoffMs,
       fn: (candidate, m) => input.fn(candidate, m, false),
     });
-    return out.result;
   } catch (primaryErr) {
     const fbModel = (input.fallbackModel || '').trim();
     const fbProvider = input.fallbackProvider || 'auto';
@@ -981,7 +1431,7 @@ async function executeAiWithRotation<T>(input: {
       throw primaryErr;
     }
 
-    const fbOut = await runSingleAttemptWithModel({
+    return await runSingleAttemptWithModel({
       organizationId: input.organizationId,
       agentSlug: input.agentSlug,
       provider: fbProvider,
@@ -993,7 +1443,6 @@ async function executeAiWithRotation<T>(input: {
       retryBackoffMs,
       fn: (candidate, m) => input.fn(candidate, m, true),
     });
-    return fbOut.result;
   }
 }
 
@@ -1005,9 +1454,11 @@ async function dispatchProviderModel(
     prompt: string;
     temperature?: number;
     thinkingLevel?: string;
+    maxCompletionTokens?: number;
     responseFormat: 'json' | 'text';
     geminiSchema?: unknown;
     jsonSchemaHint?: string;
+    organizationId?: string;
   }
 ): Promise<string> {
   if (candidate.provider === 'gemini') {
@@ -1718,30 +2169,23 @@ async function getAgentRuntime(organizationId: string, slug: AgentSlug) {
   };
 }
 
-export async function runResearchAnalysis(
+export async function runResearchAnalysisWithMeta(
   organizationId: string,
   lead: Lead,
   sourceUrls: string[],
   extractedMarkdown: string
-): Promise<Omit<LeadResearch, 'id' | 'organization_id' | 'lead_id' | 'created_at' | 'updated_at'>> {
-  const runtime = await getAgentRuntime(organizationId, 'research');
+): Promise<{
+  research: Omit<LeadResearch, 'id' | 'organization_id' | 'lead_id' | 'created_at' | 'updated_at'>;
+  providerUsed: string;
+  modelUsed: string;
+}> {
+  const [runtime, settings] = await Promise.all([
+    getAgentRuntime(organizationId, 'research'),
+    db.getSettings(organizationId),
+  ]);
 
-  const prompt = `Analyze this prospect using ONLY the verified lead info and crawled website pages below.
-Do not invent services, team sizes, or website features not present in the source pages. Mark unconfirmed items in unknown_fields.
-
-PROSPECT LEAD RECORD:
-- Company: ${lead.company_name || 'Unknown'}
-- Contact: ${lead.first_name} ${lead.last_name} (${lead.email})
-- Industry: ${lead.industry || 'Unknown'}
-- Location: ${lead.location || 'Unknown'}, ${lead.country}
-- Website: ${lead.website}
-- Notes: ${lead.custom_notes || 'None'}
-
-CRAWLED SOURCE URLS:
-${sourceUrls.join('\n')}
-
-EXTRACTED WEBSITE CONTENT:
-${extractedMarkdown.slice(0, 28000)}`;
+  const inputTokenBudget = Math.max(800, Math.min(12000, settings.research_input_token_budget || 3200));
+  const maxCompletionTokens = Math.max(250, Math.min(4096, settings.research_max_completion_tokens || 900));
 
   const schemaHint = `{
   "company_overview": "string",
@@ -1760,7 +2204,30 @@ ${extractedMarkdown.slice(0, 28000)}`;
   "confidence_score": 0..100
 }`;
 
-  const rawText = await executeAiWithRotation({
+  const overheadTokens = estimateTokens(runtime.systemInstruction) + estimateTokens(schemaHint) + 320;
+  const contentTokenBudget = Math.max(450, inputTokenBudget - overheadTokens);
+  const contentCharLimit = Math.floor(contentTokenBudget * 3.5);
+  const { cleanedText: budgetedMarkdown } = sanitizeAndChunkWebsiteMarkdown(extractedMarkdown, contentCharLimit);
+
+  const prompt = `Analyze this prospect using ONLY the verified lead info and crawled website pages below.
+Keep strings concise and scannable so the complete JSON fits comfortably within ${maxCompletionTokens} completion tokens.
+Do not invent services, team sizes, or website features not present in the source pages. Mark unconfirmed items in unknown_fields.
+
+PROSPECT LEAD RECORD:
+- Company: ${lead.company_name || 'Unknown'}
+- Contact: ${lead.first_name} ${lead.last_name} (${lead.email})
+- Industry: ${lead.industry || 'Unknown'}
+- Location: ${lead.location || 'Unknown'}, ${lead.country}
+- Website: ${lead.website}
+- Notes: ${lead.custom_notes || 'None'}
+
+CRAWLED SOURCE URLS:
+${sourceUrls.slice(0, 6).join('\n')}
+
+EXTRACTED WEBSITE CONTENT:
+${budgetedMarkdown}`;
+
+  const out = await executeAiWithRotationMeta({
     organizationId,
     agentSlug: 'research',
     primaryProvider: runtime.provider,
@@ -1775,11 +2242,13 @@ ${extractedMarkdown.slice(0, 28000)}`;
     testPayload: { prompt, systemInstruction: runtime.systemInstruction },
     fn: (candidate, activeModel) =>
       dispatchProviderModel(candidate, {
+        organizationId,
         model: activeModel,
         systemInstruction: runtime.systemInstruction,
         prompt,
         temperature: runtime.temperature,
         thinkingLevel: runtime.thinkingLevel,
+        maxCompletionTokens,
         responseFormat: 'json',
         jsonSchemaHint: schemaHint,
         geminiSchema: {
@@ -1820,30 +2289,44 @@ ${extractedMarkdown.slice(0, 28000)}`;
       }),
   });
 
-  const parsed = parseJsonFromModelText(rawText);
+  const parsed = parseJsonFromModelText(out.result);
   const recFramework: VariantCode =
     parsed.recommended_framework === 'B' || parsed.recommended_framework === 'C'
       ? parsed.recommended_framework
       : 'A';
 
   return {
-    company_overview: String(parsed.company_overview || ''),
-    main_services: Array.isArray(parsed.main_services) ? parsed.main_services.map(String) : [],
-    target_audience: String(parsed.target_audience || 'Unknown'),
-    business_positioning: String(parsed.business_positioning || 'Unknown'),
-    website_observations: Array.isArray(parsed.website_observations) ? parsed.website_observations.map(String) : [],
-    operational_challenges: Array.isArray(parsed.operational_challenges) ? parsed.operational_challenges.map(String) : [],
-    bottleneck_hypotheses: Array.isArray(parsed.bottleneck_hypotheses) ? parsed.bottleneck_hypotheses.map(String) : [],
-    opportunities: Array.isArray(parsed.opportunities) ? parsed.opportunities.map(String) : [],
-    personalization_angles: Array.isArray(parsed.personalization_angles) ? parsed.personalization_angles.map(String) : [],
-    recommended_framework: recFramework,
-    recommended_reason: String(parsed.recommended_reason || 'Matched to strongest verified operational trigger.'),
-    verified_facts: Array.isArray(parsed.verified_facts) ? parsed.verified_facts.map(String) : [],
-    unknown_fields: Array.isArray(parsed.unknown_fields) ? parsed.unknown_fields.map(String) : [],
-    confidence_score: Math.min(100, Math.max(0, Number(parsed.confidence_score || 0))),
-    source_urls: sourceUrls,
-    raw_markdown: extractedMarkdown.slice(0, 40000),
+    providerUsed: out.usedProvider,
+    modelUsed: out.usedModel,
+    research: {
+      company_overview: String(parsed.company_overview || ''),
+      main_services: Array.isArray(parsed.main_services) ? parsed.main_services.map(String) : [],
+      target_audience: String(parsed.target_audience || 'Unknown'),
+      business_positioning: String(parsed.business_positioning || 'Unknown'),
+      website_observations: Array.isArray(parsed.website_observations) ? parsed.website_observations.map(String) : [],
+      operational_challenges: Array.isArray(parsed.operational_challenges) ? parsed.operational_challenges.map(String) : [],
+      bottleneck_hypotheses: Array.isArray(parsed.bottleneck_hypotheses) ? parsed.bottleneck_hypotheses.map(String) : [],
+      opportunities: Array.isArray(parsed.opportunities) ? parsed.opportunities.map(String) : [],
+      personalization_angles: Array.isArray(parsed.personalization_angles) ? parsed.personalization_angles.map(String) : [],
+      recommended_framework: recFramework,
+      recommended_reason: String(parsed.recommended_reason || 'Matched to strongest verified operational trigger.'),
+      verified_facts: Array.isArray(parsed.verified_facts) ? parsed.verified_facts.map(String) : [],
+      unknown_fields: Array.isArray(parsed.unknown_fields) ? parsed.unknown_fields.map(String) : [],
+      confidence_score: Math.min(100, Math.max(0, Number(parsed.confidence_score || 0))),
+      source_urls: sourceUrls,
+      raw_markdown: budgetedMarkdown.slice(0, 20000),
+    },
   };
+}
+
+export async function runResearchAnalysis(
+  organizationId: string,
+  lead: Lead,
+  sourceUrls: string[],
+  extractedMarkdown: string
+): Promise<Omit<LeadResearch, 'id' | 'organization_id' | 'lead_id' | 'created_at' | 'updated_at'>> {
+  const { research } = await runResearchAnalysisWithMeta(organizationId, lead, sourceUrls, extractedMarkdown);
+  return research;
 }
 
 export async function generateAndScoreVariations(

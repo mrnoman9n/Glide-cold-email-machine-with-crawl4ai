@@ -1,23 +1,38 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Papa from 'papaparse';
 import {
   AlertTriangle,
+  ArrowDownUp,
+  ArrowUpCircle,
   Check,
+  ChevronLeft,
+  ChevronRight,
+  Download,
   ExternalLink,
   Eye,
   FileSpreadsheet,
   Globe,
   Plus,
+  RefreshCw,
   Search,
   Send,
+  Tag,
   Trash2,
   X,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
-import type { Campaign, Lead, LeadDetailResponse } from '../types.ts';
+import type { RealtimeEvent } from '../lib/ws.ts';
+import type {
+  Campaign,
+  Lead,
+  LeadDetailResponse,
+  PaginatedLeadsResponse,
+  ResearchDashboardStats,
+} from '../types.ts';
+import { ResearchDashboardPanel } from './ResearchDashboardPanel.tsx';
 
 interface LeadsPageProps {
-  refreshSignal: number;
+  lastEvent: RealtimeEvent | null;
 }
 
 type LeadDrawerTab = 'overview' | 'research' | 'generated' | 'sent' | 'activity' | 'replies';
@@ -28,6 +43,16 @@ const TIMEZONE_OPTIONS = [
   'America/Denver',
   'America/Los_Angeles',
   'Europe/London',
+];
+
+const OUTREACH_STATUS_OPTIONS: Array<{ value: Lead['outreach_status']; label: string }> = [
+  { value: 'new', label: 'New' },
+  { value: 'queued', label: 'Queued' },
+  { value: 'in_sequence', label: 'In Sequence' },
+  { value: 'interested', label: 'Interested' },
+  { value: 'replied', label: 'Replied' },
+  { value: 'completed', label: 'Completed' },
+  { value: 'suppressed', label: 'Suppressed' },
 ];
 
 const EMPTY_LEAD = {
@@ -42,17 +67,53 @@ const EMPTY_LEAD = {
   timezone: 'America/New_York',
   phone: '',
   custom_notes: '',
+  tagsText: '',
 };
 
-export function LeadsPage({ refreshSignal }: LeadsPageProps) {
+export function LeadsPage({ lastEvent }: LeadsPageProps) {
+  // Server-paginated table state with stale-while-revalidate caching
   const [leads, setLeads] = useState<Lead[]>([]);
+  const [total, setTotal] = useState(0);
+  const [page, setPage] = useState(1);
+  const [pageSize, setPageSize] = useState(50);
+  const [totalPages, setTotalPages] = useState(1);
+  const [counts, setCounts] = useState({
+    all: 0,
+    researched: 0,
+    pending_research: 0,
+    processing: 0,
+    failed: 0,
+    interested: 0,
+  });
+  const [availableTags, setAvailableTags] = useState<string[]>([]);
   const [campaigns, setCampaigns] = useState<Campaign[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [search, setSearch] = useState('');
-  const [statusFilter, setStatusFilter] = useState('all');
-  const [selectedIds, setSelectedIds] = useState<string[]>([]);
+
+  const [hasLoadedOnce, setHasLoadedOnce] = useState(false);
+  const [isRefreshing, setIsRefreshing] = useState(false);
+
+  // Filters & sorting
+  const [searchInput, setSearchInput] = useState('');
+  const [debouncedSearch, setDebouncedSearch] = useState('');
+  const [statusFilter, setStatusFilter] = useState<string>('all');
+  const [tagFilter, setTagFilter] = useState<string>('');
+  const [sortBy, setSortBy] = useState<string>('created_at');
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
+
+  // Persistent multi-page selection
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [selectingAllMatching, setSelectingAllMatching] = useState(false);
+  const [allMatchingSelected, setAllMatchingSelected] = useState(false);
+
+  // Bulk Action Toolbar states
   const [assignCampaignId, setAssignCampaignId] = useState('');
+  const [bulkTagInput, setBulkTagInput] = useState('');
+  const [bulkStatusValue, setBulkStatusValue] = useState<Lead['outreach_status']>('queued');
+  const [bulkBusy, setBulkBusy] = useState(false);
+  const [confirmDeleteOpen, setConfirmDeleteOpen] = useState(false);
+  const [pendingSingleDeleteId, setPendingSingleDeleteId] = useState<string | null>(null);
+
   const [banner, setBanner] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
+  const [researchStats, setResearchStats] = useState<ResearchDashboardStats | null>(null);
 
   // Add/Edit modal
   const [showAddModal, setShowAddModal] = useState(false);
@@ -74,64 +135,209 @@ export function LeadsPage({ refreshSignal }: LeadsPageProps) {
   const [runningResearchId, setRunningResearchId] = useState<string | null>(null);
   const [actingEmailId, setActingEmailId] = useState<string | null>(null);
 
-  const loadData = async () => {
-    setLoading(true);
+  const fetchSeqRef = useRef(0);
+  const silentRefetchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  // Debounce search input without resetting current table
+  useEffect(() => {
+    const t = setTimeout(() => {
+      setDebouncedSearch(searchInput.trim());
+      setPage(1);
+    }, 300);
+    return () => clearTimeout(t);
+  }, [searchInput]);
+
+  const loadCampaigns = useCallback(async () => {
     try {
-      const [lRes, cRes] = await Promise.all([
-        apiFetch<{ leads: Lead[] }>('/api/leads'),
-        apiFetch<{ campaigns: Campaign[] }>('/api/campaigns'),
-      ]);
-      setLeads(lRes.leads);
+      const cRes = await apiFetch<{ campaigns: Campaign[] }>('/api/campaigns');
       setCampaigns(cRes.campaigns);
       if (cRes.campaigns.length > 0 && !assignCampaignId) {
         setAssignCampaignId(cRes.campaigns[0].id);
       }
-    } catch (err) {
-      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Failed to load leads.' });
-    } finally {
-      setLoading(false);
+    } catch {
+      // Non-fatal
     }
-  };
+  }, [assignCampaignId]);
 
   useEffect(() => {
-    loadData();
-    if (activeLead) {
-      loadLeadDetail(activeLead.id);
-    }
-  }, [refreshSignal]);
+    loadCampaigns();
+  }, [loadCampaigns]);
 
-  const loadLeadDetail = async (leadId: string) => {
-    setLoadingDetail(true);
+  const loadLeads = useCallback(
+    async (silent = false) => {
+      const seq = ++fetchSeqRef.current;
+      if (!silent) {
+        setIsRefreshing(true);
+      }
+      try {
+        const qs = new URLSearchParams({
+          page: String(page),
+          pageSize: String(pageSize),
+          statusFilter,
+          sortBy,
+          sortDir,
+        });
+        if (debouncedSearch) qs.set('search', debouncedSearch);
+        if (tagFilter) qs.set('tag', tagFilter);
+
+        const res = await apiFetch<PaginatedLeadsResponse>(`/api/leads?${qs.toString()}`);
+        if (seq !== fetchSeqRef.current) return;
+
+        setLeads(res.leads);
+        setTotal(res.total);
+        setTotalPages(res.totalPages);
+        if (res.page !== page && res.page <= res.totalPages) {
+          setPage(res.page);
+        }
+        setCounts(res.counts);
+        setAvailableTags(res.availableTags || []);
+        setHasLoadedOnce(true);
+      } catch (err) {
+        if (seq !== fetchSeqRef.current) return;
+        setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Failed to load leads.' });
+        setHasLoadedOnce(true);
+      } finally {
+        if (seq === fetchSeqRef.current) {
+          setIsRefreshing(false);
+        }
+      }
+    },
+    [page, pageSize, debouncedSearch, statusFilter, tagFilter, sortBy, sortDir]
+  );
+
+  useEffect(() => {
+    loadLeads(hasLoadedOnce);
+  }, [loadLeads]);
+
+  const scheduleSilentRefresh = useCallback(() => {
+    if (silentRefetchTimerRef.current) clearTimeout(silentRefetchTimerRef.current);
+    silentRefetchTimerRef.current = setTimeout(() => {
+      loadLeads(true);
+    }, 450);
+  }, [loadLeads]);
+
+  useEffect(() => {
+    return () => {
+      if (silentRefetchTimerRef.current) clearTimeout(silentRefetchTimerRef.current);
+    };
+  }, []);
+
+  const loadLeadDetail = useCallback(async (leadId: string, silent = false) => {
+    if (!silent) setLoadingDetail(true);
     try {
       const detail = await apiFetch<LeadDetailResponse>(`/api/leads/${leadId}/detail`);
       setLeadDetail(detail);
       setActiveLead(detail.lead);
     } catch {
-      setLeadDetail(null);
+      if (!silent) setLeadDetail(null);
     } finally {
-      setLoadingDetail(false);
+      if (!silent) setLoadingDetail(false);
     }
-  };
+  }, []);
+
+  // Fine-grained real-time WS handling: NEVER unmount or reset table!
+  useEffect(() => {
+    if (!lastEvent) return;
+    const evt = lastEvent.event;
+    const payload = lastEvent.payload as Record<string, unknown> | null;
+
+    if (evt === 'research:stats_updated' && payload) {
+      setResearchStats(payload as unknown as ResearchDashboardStats);
+      return;
+    }
+
+    if (evt === 'research:job_updated' && payload) {
+      const jobLeadId = String(payload.lead_id || '');
+      const jobStatus = String(payload.status || '');
+      if (jobLeadId) {
+        setLeads((prev) =>
+          prev.map((l) => {
+            if (l.id !== jobLeadId) return l;
+            const nextResearchStatus =
+              jobStatus === 'completed'
+                ? 'completed'
+                : jobStatus === 'processing'
+                ? 'researching'
+                : jobStatus === 'failed'
+                ? 'failed'
+                : l.research_status;
+            return {
+              ...l,
+              research_status: nextResearchStatus,
+              research_job_status: jobStatus as Lead['research_job_status'],
+              research_error:
+                typeof payload.last_error === 'string'
+                  ? payload.last_error
+                  : jobStatus === 'completed'
+                  ? ''
+                  : l.research_error,
+            };
+          })
+        );
+      }
+      if (jobStatus === 'completed' || jobStatus === 'failed') {
+        scheduleSilentRefresh();
+      }
+      return;
+    }
+
+    if (evt === 'lead:researched' && payload) {
+      const lid = String(payload.leadId || '');
+      if (lid) {
+        setLeads((prev) =>
+          prev.map((l) =>
+            l.id === lid ? { ...l, research_status: 'completed', research_job_status: 'completed', research_error: '' } : l
+          )
+        );
+        if (activeLead?.id === lid) {
+          loadLeadDetail(lid, true);
+        }
+      }
+      scheduleSilentRefresh();
+      return;
+    }
+
+    if (evt === 'lead:updated' && payload) {
+      const lid = String(payload.leadId || payload.id || '');
+      if (lid) {
+        setLeads((prev) =>
+          prev.map((l) =>
+            l.id === lid
+              ? {
+                  ...l,
+                  ...(typeof payload.research_status === 'string'
+                    ? { research_status: payload.research_status as Lead['research_status'] }
+                    : {}),
+                  ...(typeof payload.outreach_status === 'string'
+                    ? { outreach_status: payload.outreach_status as Lead['outreach_status'] }
+                    : {}),
+                  ...(typeof payload.research_error === 'string' ? { research_error: payload.research_error } : {}),
+                }
+              : l
+          )
+        );
+        if (activeLead?.id === lid) {
+          loadLeadDetail(lid, true);
+        }
+      }
+      return;
+    }
+
+    if (
+      evt === 'lead:created' ||
+      evt === 'lead:deleted' ||
+      evt === 'leads:imported' ||
+      evt === 'leads:bulk_updated'
+    ) {
+      scheduleSilentRefresh();
+    }
+  }, [lastEvent, activeLead?.id, loadLeadDetail, scheduleSilentRefresh]);
 
   const openLeadDrawer = async (lead: Lead, initialTab: LeadDrawerTab = 'overview') => {
     setActiveLead(lead);
     setDrawerTab(initialTab);
     await loadLeadDetail(lead.id);
   };
-
-  const filteredLeads = useMemo(() => {
-    const q = search.trim().toLowerCase();
-    return leads.filter((l) => {
-      if (statusFilter === 'researched' && l.research_status !== 'completed') return false;
-      if (statusFilter === 'pending_research' && l.research_status !== 'pending') return false;
-      if (statusFilter === 'interested' && !['interested', 'replied'].includes(l.outreach_status)) return false;
-      if (!q) return true;
-      return [l.first_name, l.last_name, l.email, l.company_name, l.industry, l.location, l.website]
-        .join(' ')
-        .toLowerCase()
-        .includes(q);
-    });
-  }, [leads, search, statusFilter]);
 
   const openAddModal = () => {
     setEditingLead(null);
@@ -153,6 +359,7 @@ export function LeadsPage({ refreshSignal }: LeadsPageProps) {
       timezone: lead.timezone,
       phone: lead.phone,
       custom_notes: lead.custom_notes,
+      tagsText: (lead.tags || []).join(', '),
     });
     setShowAddModal(true);
   };
@@ -161,27 +368,46 @@ export function LeadsPage({ refreshSignal }: LeadsPageProps) {
     e.preventDefault();
     setSaving(true);
     setBanner(null);
+    const parsedTags = form.tagsText
+      .split(',')
+      .map((t) => t.trim())
+      .filter(Boolean);
+    const payload = {
+      first_name: form.first_name,
+      last_name: form.last_name,
+      email: form.email,
+      company_name: form.company_name,
+      website: form.website,
+      industry: form.industry,
+      location: form.location,
+      country: form.country,
+      timezone: form.timezone,
+      phone: form.phone,
+      custom_notes: form.custom_notes,
+      tags: parsedTags,
+    };
+
     try {
       if (editingLead) {
         await apiFetch(`/api/leads/${editingLead.id}`, {
           method: 'PATCH',
-          body: JSON.stringify(form),
+          body: JSON.stringify(payload),
         });
         setBanner({ type: 'ok', text: `Updated ${form.email}.` });
       } else {
         await apiFetch('/api/leads', {
           method: 'POST',
-          body: JSON.stringify(form),
+          body: JSON.stringify(payload),
         });
         setBanner({
           type: 'ok',
           text: form.website
-            ? `Added ${form.email} and started automatic Crawl4AI prospect research.`
+            ? `Added ${form.email} and queued automatic background website research.`
             : `Added ${form.email}.`,
         });
       }
       setShowAddModal(false);
-      await loadData();
+      await loadLeads(true);
     } catch (err) {
       setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Save failed.' });
     } finally {
@@ -189,15 +415,21 @@ export function LeadsPage({ refreshSignal }: LeadsPageProps) {
     }
   };
 
-  const handleDeleteLead = async (id: string) => {
+  const confirmDeleteSingleLead = async (id: string) => {
     try {
       await apiFetch(`/api/leads/${id}`, { method: 'DELETE' });
       setLeads((prev) => prev.filter((l) => l.id !== id));
-      setSelectedIds((prev) => prev.filter((sid) => sid !== id));
+      setSelectedIds((prev) => {
+        const next = new Set(prev);
+        next.delete(id);
+        return next;
+      });
       if (activeLead?.id === id) {
         setActiveLead(null);
         setLeadDetail(null);
       }
+      setPendingSingleDeleteId(null);
+      await loadLeads(true);
     } catch (err) {
       setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Delete failed.' });
     }
@@ -227,6 +459,7 @@ export function LeadsPage({ refreshSignal }: LeadsPageProps) {
             timezone: get('timezone', 'tz') || 'America/New_York',
             phone: get('phone', 'telephone', 'mobile'),
             custom_notes: get('custom_notes', 'notes'),
+            tags: get('tags', 'tag', 'segment'),
           };
         });
         setCsvRows(normalized.filter((r) => r.email));
@@ -238,20 +471,23 @@ export function LeadsPage({ refreshSignal }: LeadsPageProps) {
     setImporting(true);
     setBanner(null);
     try {
-      const res = await apiFetch<{ createdCount: number; duplicateCount: number; invalidCount: number }>(
-        '/api/leads/import',
-        {
-          method: 'POST',
-          body: JSON.stringify({ rows: csvRows, campaignId: csvCampaignId || undefined }),
-        }
-      );
+      const res = await apiFetch<{
+        createdCount: number;
+        duplicateCount: number;
+        invalidCount: number;
+        researchQueuedCount?: number;
+      }>('/api/leads/import', {
+        method: 'POST',
+        body: JSON.stringify({ rows: csvRows, campaignId: csvCampaignId || undefined }),
+      });
       setShowCsvModal(false);
       setCsvRows([]);
       setBanner({
         type: 'ok',
-        text: `Imported ${res.createdCount} leads (${res.duplicateCount} duplicates skipped). Autonomous research & outreach queued.`,
+        text: `Imported ${res.createdCount} leads (${res.duplicateCount} duplicates skipped). ${res.researchQueuedCount ?? 0} queued for background research.`,
       });
-      await loadData();
+      setPage(1);
+      await loadLeads(true);
     } catch (err) {
       setBanner({ type: 'err', text: err instanceof Error ? err.message : 'CSV import failed.' });
     } finally {
@@ -259,21 +495,176 @@ export function LeadsPage({ refreshSignal }: LeadsPageProps) {
     }
   };
 
+  const selectedArray = useMemo(() => Array.from(selectedIds), [selectedIds]);
+  const allCurrentPageSelected = leads.length > 0 && leads.every((l) => selectedIds.has(l.id));
+
+  const toggleCurrentPageSelection = () => {
+    setAllMatchingSelected(false);
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (allCurrentPageSelected) {
+        for (const l of leads) next.delete(l.id);
+      } else {
+        for (const l of leads) next.add(l.id);
+      }
+      return next;
+    });
+  };
+
+  const toggleSingleLeadSelection = (id: string) => {
+    setAllMatchingSelected(false);
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const handleSelectAllMatching = async () => {
+    setSelectingAllMatching(true);
+    try {
+      const qs = new URLSearchParams({ statusFilter });
+      if (debouncedSearch) qs.set('search', debouncedSearch);
+      if (tagFilter) qs.set('tag', tagFilter);
+      const res = await apiFetch<{ ids: string[]; total: number }>(`/api/leads/ids?${qs.toString()}`);
+      setSelectedIds(new Set(res.ids));
+      setAllMatchingSelected(true);
+    } catch (err) {
+      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Failed to select matching leads.' });
+    } finally {
+      setSelectingAllMatching(false);
+    }
+  };
+
+  const clearSelection = () => {
+    setSelectedIds(new Set());
+    setAllMatchingSelected(false);
+  };
+
   const handleAssignToCampaign = async () => {
-    if (!assignCampaignId || selectedIds.length === 0) return;
+    if (!assignCampaignId || selectedArray.length === 0) return;
+    setBulkBusy(true);
     try {
       const res = await apiFetch<{ added: number }>(`/api/campaigns/${assignCampaignId}/leads`, {
         method: 'POST',
-        body: JSON.stringify({ leadIds: selectedIds }),
+        body: JSON.stringify({ leadIds: selectedArray }),
       });
       setBanner({
         type: 'ok',
-        text: `Enrolled ${res.added} lead(s) into campaign. Autonomous research & outreach pipeline triggered.`,
+        text: `Enrolled ${res.added} lead(s) into campaign.`,
       });
-      setSelectedIds([]);
-      await loadData();
+      clearSelection();
+      await loadLeads(true);
     } catch (err) {
       setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Campaign assignment failed.' });
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const handleBulkPrioritizeResearch = async () => {
+    if (selectedArray.length === 0) return;
+    setBulkBusy(true);
+    try {
+      const res = await apiFetch<{ prioritized: number; enqueued: number }>('/api/leads/bulk-priority', {
+        method: 'POST',
+        body: JSON.stringify({ leadIds: selectedArray, priority: 100 }),
+      });
+      setBanner({
+        type: 'ok',
+        text: `Prioritized ${res.enqueued + res.prioritized} lead(s) in the background research queue.`,
+      });
+      clearSelection();
+      await loadLeads(true);
+    } catch (err) {
+      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Prioritization failed.' });
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const handleBulkTag = async () => {
+    if (!bulkTagInput.trim() || selectedArray.length === 0) return;
+    setBulkBusy(true);
+    try {
+      const res = await apiFetch<{ updated: number; tag: string }>('/api/leads/bulk-tag', {
+        method: 'POST',
+        body: JSON.stringify({ leadIds: selectedArray, tag: bulkTagInput.trim() }),
+      });
+      setBanner({ type: 'ok', text: `Applied tag "${res.tag}" to ${res.updated} lead(s).` });
+      setBulkTagInput('');
+      await loadLeads(true);
+    } catch (err) {
+      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Bulk tagging failed.' });
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const handleBulkStatus = async () => {
+    if (selectedArray.length === 0) return;
+    setBulkBusy(true);
+    try {
+      const res = await apiFetch<{ updated: number }>('/api/leads/bulk-status', {
+        method: 'POST',
+        body: JSON.stringify({ leadIds: selectedArray, outreach_status: bulkStatusValue }),
+      });
+      setBanner({ type: 'ok', text: `Updated outreach status on ${res.updated} lead(s).` });
+      clearSelection();
+      await loadLeads(true);
+    } catch (err) {
+      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Bulk status update failed.' });
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const handleExportCsv = async () => {
+    setBulkBusy(true);
+    try {
+      const res = await apiFetch<{ filename: string; csv: string; count: number }>('/api/leads/export', {
+        method: 'POST',
+        body: JSON.stringify({
+          leadIds: selectedArray.length > 0 ? selectedArray : undefined,
+          search: debouncedSearch,
+          statusFilter,
+          tag: tagFilter,
+        }),
+      });
+      const blob = new Blob([res.csv], { type: 'text/csv;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = res.filename;
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      URL.revokeObjectURL(url);
+      setBanner({ type: 'ok', text: `Exported ${res.count} lead(s) to CSV.` });
+    } catch (err) {
+      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Export failed.' });
+    } finally {
+      setBulkBusy(false);
+    }
+  };
+
+  const handleBulkDeleteConfirmed = async () => {
+    if (selectedArray.length === 0) return;
+    setBulkBusy(true);
+    try {
+      const res = await apiFetch<{ deleted: number }>('/api/leads/bulk-delete', {
+        method: 'POST',
+        body: JSON.stringify({ leadIds: selectedArray }),
+      });
+      setConfirmDeleteOpen(false);
+      clearSelection();
+      setBanner({ type: 'ok', text: `Deleted ${res.deleted} selected lead(s).` });
+      await loadLeads(true);
+    } catch (err) {
+      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Bulk delete failed.' });
+    } finally {
+      setBulkBusy(false);
     }
   };
 
@@ -284,8 +675,8 @@ export function LeadsPage({ refreshSignal }: LeadsPageProps) {
       await apiFetch(`/api/leads/${leadId}/research`, {
         method: 'POST',
       });
-      setBanner({ type: 'ok', text: 'Crawl4AI website research completed.' });
-      await loadData();
+      setBanner({ type: 'ok', text: 'Website research completed.' });
+      await loadLeads(true);
       if (activeLead?.id === leadId) {
         await loadLeadDetail(leadId);
       }
@@ -312,12 +703,14 @@ export function LeadsPage({ refreshSignal }: LeadsPageProps) {
     }
   };
 
-  const toggleAll = () => {
-    if (selectedIds.length === filteredLeads.length) {
-      setSelectedIds([]);
+  const toggleSort = (col: string) => {
+    if (sortBy === col) {
+      setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'));
     } else {
-      setSelectedIds(filteredLeads.map((l) => l.id));
+      setSortBy(col);
+      setSortDir('asc');
     }
+    setPage(1);
   };
 
   const groupedVariations = useMemo(() => {
@@ -331,16 +724,27 @@ export function LeadsPage({ refreshSignal }: LeadsPageProps) {
     return Array.from(byStep.entries()).sort((a, b) => a[0] - b[0]);
   }, [leadDetail?.variations]);
 
+  const startIndex = total === 0 ? 0 : (page - 1) * pageSize + 1;
+  const endIndex = Math.min(total, page * pageSize);
+
   return (
-    <div className="space-y-6">
+    <div className="space-y-5">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="text-xl font-semibold text-white tracking-tight">Leads & Prospect Intelligence</h1>
           <p className="text-sm text-slate-400 mt-0.5">
-            Leads with websites are researched automatically via Crawl4AI & Gemini and reused across campaigns.
+            New and imported leads with websites are queued and researched autonomously in the background.
           </p>
         </div>
         <div className="flex items-center gap-3">
+          <button
+            onClick={handleExportCsv}
+            disabled={bulkBusy || total === 0}
+            className="px-3.5 py-2 text-xs font-medium bg-[#0F1629] hover:bg-slate-800 border border-slate-700/80 text-slate-200 rounded-lg flex items-center gap-2 whitespace-nowrap shrink-0 disabled:opacity-50"
+          >
+            <Download className="w-3.5 h-3.5 text-slate-300" />
+            <span>Export CSV</span>
+          </button>
           <button
             onClick={() => setShowCsvModal(true)}
             className="px-3.5 py-2 text-xs font-medium bg-[#0F1629] hover:bg-slate-800 border border-slate-700/80 text-slate-200 rounded-lg flex items-center gap-2 whitespace-nowrap shrink-0"
@@ -358,6 +762,9 @@ export function LeadsPage({ refreshSignal }: LeadsPageProps) {
         </div>
       </div>
 
+      {/* Live Autonomous Research Processing Dashboard */}
+      <ResearchDashboardPanel externalStats={researchStats} onActionComplete={() => loadLeads(true)} />
+
       {banner && (
         <div
           className={`text-xs px-4 py-2.5 rounded-lg border flex items-center justify-between ${
@@ -373,126 +780,225 @@ export function LeadsPage({ refreshSignal }: LeadsPageProps) {
         </div>
       )}
 
-      {/* Search, Segmented Filter & Bulk Campaign Assign */}
-      <div className="flex flex-wrap items-center justify-between gap-4">
-        <div className="flex flex-wrap items-center gap-3">
+      {/* Search, Segmented Status Filters, Tag Filter & Page Size */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex flex-wrap items-center gap-2.5">
           <div className="relative w-72">
             <Search className="w-4 h-4 text-slate-500 absolute left-3 top-2.5" />
             <input
               type="text"
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-              placeholder="Search name, company, email, city..."
+              value={searchInput}
+              onChange={(e) => setSearchInput(e.target.value)}
+              placeholder="Search name, company, email, tag..."
               className="w-full bg-[#0B101E] border border-slate-800 rounded-lg pl-9 pr-3 py-2 text-xs text-white focus:outline-none focus:border-blue-500"
             />
           </div>
-          <div className="flex items-center gap-1 p-1 bg-[#0B101E] border border-slate-800/80 rounded-lg">
+
+          <div className="flex flex-wrap items-center gap-1 p-1 bg-[#0B101E] border border-slate-800/80 rounded-lg">
             {[
-              { id: 'all', label: 'All' },
-              { id: 'researched', label: 'Researched' },
-              { id: 'pending_research', label: 'Pending Research' },
-              { id: 'interested', label: 'Replied / Interested' },
+              { id: 'all', label: 'All', count: counts.all },
+              { id: 'researched', label: 'Researched', count: counts.researched },
+              { id: 'pending_research', label: 'Pending', count: counts.pending_research },
+              { id: 'processing', label: 'Processing', count: counts.processing },
+              { id: 'failed', label: 'Failed', count: counts.failed },
+              { id: 'interested', label: 'Interested', count: counts.interested },
             ].map((tab) => (
               <button
                 key={tab.id}
-                onClick={() => setStatusFilter(tab.id)}
-                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap ${
+                onClick={() => {
+                  setStatusFilter(tab.id);
+                  setPage(1);
+                }}
+                className={`px-2.5 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap inline-flex items-center gap-1.5 ${
                   statusFilter === tab.id ? 'bg-slate-800 text-white' : 'text-slate-400 hover:text-slate-200'
                 }`}
               >
-                {tab.label}
+                <span>{tab.label}</span>
+                <span className="font-mono tabular-nums text-[10px] text-slate-500">{tab.count}</span>
               </button>
             ))}
           </div>
-        </div>
 
-        {selectedIds.length > 0 && (
-          <div className="flex items-center gap-2">
-            <span className="text-xs text-slate-300 font-mono tabular-nums">{selectedIds.length} selected</span>
+          {availableTags.length > 0 && (
             <select
-              value={assignCampaignId}
-              onChange={(e) => setAssignCampaignId(e.target.value)}
-              className="bg-[#0B101E] border border-slate-700 rounded-lg px-3 py-1.5 text-xs text-white"
+              value={tagFilter}
+              onChange={(e) => {
+                setTagFilter(e.target.value);
+                setPage(1);
+              }}
+              className="bg-[#0B101E] border border-slate-800 rounded-lg px-3 py-2 text-xs text-slate-200"
             >
-              {campaigns.map((c) => (
-                <option key={c.id} value={c.id}>
-                  {c.name}
+              <option value="">All Tags</option>
+              {availableTags.map((t) => (
+                <option key={t} value={t}>
+                  Tag: {t}
                 </option>
               ))}
             </select>
-            <button
-              onClick={handleAssignToCampaign}
-              disabled={!assignCampaignId}
-              className="px-3 py-1.5 text-xs font-medium bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white rounded-lg flex items-center gap-1.5 whitespace-nowrap"
-            >
-              <Send className="w-3 h-3" />
-              <span>Assign to Campaign</span>
-            </button>
-            <button
-              onClick={async () => {
-                setBanner({ type: 'ok', text: `Triggering Crawl4AI research for ${selectedIds.length} selected lead(s)...` });
-                try {
-                  let successCount = 0;
-                  for (const id of selectedIds) {
-                    const l = leads.find((item) => item.id === id);
-                    if (l && l.website) {
-                      await apiFetch(`/api/leads/${id}/research`, { method: 'POST' });
-                      successCount++;
-                    }
-                  }
-                  setBanner({ type: 'ok', text: `Successfully completed research for ${successCount} lead(s).` });
-                  await loadData();
-                } catch (err) {
-                  setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Bulk research failed.' });
-                }
-              }}
-              className="px-3 py-1.5 text-xs font-medium bg-emerald-950/80 hover:bg-emerald-900 border border-emerald-500/40 text-emerald-200 rounded-lg flex items-center gap-1.5 whitespace-nowrap"
-            >
-              <Globe className="w-3 h-3 text-emerald-300" />
-              <span>Research Selected</span>
-            </button>
-            <button
-              onClick={async () => {
-                if (!window.confirm(`Are you sure you want to delete ${selectedIds.length} selected lead(s)?`)) return;
-                try {
-                  for (const id of selectedIds) {
-                    await apiFetch(`/api/leads/${id}`, { method: 'DELETE' });
-                  }
-                  setLeads((prev) => prev.filter((l) => !selectedIds.includes(l.id)));
-                  setSelectedIds([]);
-                  setBanner({ type: 'ok', text: `Successfully deleted selected leads.` });
-                } catch (err) {
-                  setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Bulk delete failed.' });
-                }
-              }}
-              className="px-3 py-1.5 text-xs font-medium bg-rose-950/80 hover:bg-rose-900 border border-rose-500/40 text-rose-200 rounded-lg flex items-center gap-1.5 whitespace-nowrap"
-            >
-              <Trash2 className="w-3 h-3 text-rose-300" />
-              <span>Delete Selected</span>
-            </button>
-          </div>
-        )}
+          )}
+        </div>
+
+        <div className="flex items-center gap-2 text-xs text-slate-400">
+          {isRefreshing && (
+            <span className="inline-flex items-center gap-1 text-blue-400">
+              <RefreshCw className="w-3 h-3 animate-spin" />
+              <span>Syncing</span>
+            </span>
+          )}
+          <span className="font-mono tabular-nums">
+            {total === 0 ? '0 leads' : `${startIndex}–${endIndex} of ${total}`}
+          </span>
+          <select
+            value={pageSize}
+            onChange={(e) => {
+              setPageSize(Number(e.target.value));
+              setPage(1);
+            }}
+            className="bg-[#0B101E] border border-slate-800 rounded-lg px-2 py-1.5 text-xs text-slate-200"
+          >
+            <option value={25}>25 / page</option>
+            <option value={50}>50 / page</option>
+            <option value={100}>100 / page</option>
+          </select>
+        </div>
       </div>
 
-      {/* Leads Table */}
+      {/* Persistent Bulk Action Toolbar */}
+      {selectedIds.size > 0 && (
+        <div className="bg-[#0F1629] border border-blue-500/40 rounded-lg p-3 space-y-2.5 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="flex flex-wrap items-center gap-2.5">
+              <span className="font-mono tabular-nums font-semibold text-blue-300">
+                {selectedIds.size} selected
+              </span>
+              {allCurrentPageSelected && total > leads.length && !allMatchingSelected && (
+                <button
+                  onClick={handleSelectAllMatching}
+                  disabled={selectingAllMatching}
+                  className="text-blue-400 hover:text-blue-300 underline"
+                >
+                  {selectingAllMatching ? 'Selecting all...' : `Select all ${total} matching leads across all pages`}
+                </button>
+              )}
+              {allMatchingSelected && (
+                <span className="text-emerald-400 font-medium">All {selectedIds.size} matching leads selected</span>
+              )}
+              <button onClick={clearSelection} className="text-slate-400 hover:text-white underline">
+                Clear
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                onClick={handleBulkPrioritizeResearch}
+                disabled={bulkBusy}
+                className="px-3 py-1.5 font-medium bg-emerald-950/80 hover:bg-emerald-900 border border-emerald-500/40 text-emerald-200 rounded-md inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50"
+              >
+                <ArrowUpCircle className="w-3.5 h-3.5 text-emerald-300" />
+                <span>Prioritize Research</span>
+              </button>
+
+              <div className="flex items-center gap-1">
+                <select
+                  value={assignCampaignId}
+                  onChange={(e) => setAssignCampaignId(e.target.value)}
+                  className="bg-[#060913] border border-slate-700 rounded-md px-2.5 py-1.5 text-white max-w-[160px]"
+                >
+                  {campaigns.map((c) => (
+                    <option key={c.id} value={c.id}>
+                      {c.name}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  onClick={handleAssignToCampaign}
+                  disabled={!assignCampaignId || bulkBusy}
+                  className="px-2.5 py-1.5 font-medium bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white rounded-md inline-flex items-center gap-1 whitespace-nowrap"
+                >
+                  <Send className="w-3 h-3" />
+                  <span>Add to Campaign</span>
+                </button>
+              </div>
+
+              <div className="flex items-center gap-1">
+                <input
+                  value={bulkTagInput}
+                  onChange={(e) => setBulkTagInput(e.target.value)}
+                  placeholder="Tag..."
+                  className="w-24 bg-[#060913] border border-slate-700 rounded-md px-2 py-1.5 text-white"
+                />
+                <button
+                  onClick={handleBulkTag}
+                  disabled={!bulkTagInput.trim() || bulkBusy}
+                  className="px-2.5 py-1.5 font-medium bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 rounded-md inline-flex items-center gap-1"
+                >
+                  <Tag className="w-3 h-3" />
+                  <span>Tag</span>
+                </button>
+              </div>
+
+              <div className="flex items-center gap-1">
+                <select
+                  value={bulkStatusValue}
+                  onChange={(e) => setBulkStatusValue(e.target.value as Lead['outreach_status'])}
+                  className="bg-[#060913] border border-slate-700 rounded-md px-2 py-1.5 text-white"
+                >
+                  {OUTREACH_STATUS_OPTIONS.map((o) => (
+                    <option key={o.value} value={o.value}>
+                      {o.label}
+                    </option>
+                  ))}
+                </select>
+                <button
+                  onClick={handleBulkStatus}
+                  disabled={bulkBusy}
+                  className="px-2.5 py-1.5 font-medium bg-slate-800 hover:bg-slate-700 disabled:opacity-50 text-slate-200 rounded-md"
+                >
+                  Set Status
+                </button>
+              </div>
+
+              <button
+                onClick={handleExportCsv}
+                disabled={bulkBusy}
+                className="px-2.5 py-1.5 font-medium bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-md inline-flex items-center gap-1"
+              >
+                <Download className="w-3 h-3" />
+                <span>CSV</span>
+              </button>
+
+              <button
+                onClick={() => setConfirmDeleteOpen(true)}
+                disabled={bulkBusy}
+                className="px-2.5 py-1.5 font-medium bg-rose-950/80 hover:bg-rose-900 border border-rose-500/40 text-rose-200 rounded-md inline-flex items-center gap-1 whitespace-nowrap"
+              >
+                <Trash2 className="w-3 h-3 text-rose-300" />
+                <span>Delete</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Leads Table — Never unmounted during background updates */}
       <div className="bg-[#0B101E] border border-slate-800/80 rounded-lg overflow-hidden">
-        {loading ? (
+        {!hasLoadedOnce ? (
           <div className="p-6 space-y-3">
             {Array.from({ length: 5 }).map((_, i) => (
               <div key={i} className="h-10 bg-slate-900/70 rounded animate-pulse" />
             ))}
           </div>
-        ) : filteredLeads.length === 0 ? (
+        ) : leads.length === 0 ? (
           <div className="py-14 px-6 text-center">
-            <p className="text-sm text-slate-300 font-medium">No leads match your view</p>
+            <p className="text-sm text-slate-300 font-medium">No leads match your current filter</p>
             <p className="text-xs text-slate-500 mt-1">
-              Add a local home-service business manually or import a CSV spreadsheet to trigger automated Crawl4AI research.
+              Add a lead manually, import a CSV spreadsheet, or adjust your search/filter above.
             </p>
             <button
               onClick={openAddModal}
               className="mt-4 px-4 py-2 text-xs font-medium bg-blue-600 hover:bg-blue-500 text-white rounded-lg"
             >
-              Add First Lead
+              Add Lead
             </button>
           </div>
         ) : (
@@ -503,129 +1009,245 @@ export function LeadsPage({ refreshSignal }: LeadsPageProps) {
                   <th className="py-3 px-4 w-10">
                     <input
                       type="checkbox"
-                      checked={selectedIds.length === filteredLeads.length && filteredLeads.length > 0}
-                      onChange={toggleAll}
+                      checked={allCurrentPageSelected}
+                      onChange={toggleCurrentPageSelection}
                       className="rounded border-slate-700 bg-slate-900"
+                      aria-label="Select all leads on current page"
                     />
                   </th>
                   <th className="py-3 px-3 font-medium">Prospect</th>
-                  <th className="py-3 px-3 font-medium">Company & Trade</th>
+                  <th className="py-3 px-3 font-medium">
+                    <button
+                      onClick={() => toggleSort('company_name')}
+                      className="inline-flex items-center gap-1 hover:text-white"
+                    >
+                      <span>Company & Trade</span>
+                      <ArrowDownUp className="w-3 h-3" />
+                    </button>
+                  </th>
                   <th className="py-3 px-3 font-medium">Location & TZ</th>
-                  <th className="py-3 px-3 font-medium">Research</th>
-                  <th className="py-3 px-3 font-medium">Outreach</th>
+                  <th className="py-3 px-3 font-medium">
+                    <button
+                      onClick={() => toggleSort('research_status')}
+                      className="inline-flex items-center gap-1 hover:text-white"
+                    >
+                      <span>Research</span>
+                      <ArrowDownUp className="w-3 h-3" />
+                    </button>
+                  </th>
+                  <th className="py-3 px-3 font-medium">
+                    <button
+                      onClick={() => toggleSort('outreach_status')}
+                      className="inline-flex items-center gap-1 hover:text-white"
+                    >
+                      <span>Outreach</span>
+                      <ArrowDownUp className="w-3 h-3" />
+                    </button>
+                  </th>
                   <th className="py-3 px-4 font-medium text-right">Actions</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/60">
-                {filteredLeads.map((l) => (
-                  <tr
-                    key={l.id}
-                    onClick={() => openLeadDrawer(l, 'overview')}
-                    className="hover:bg-slate-900/40 cursor-pointer transition-colors"
-                  >
-                    <td className="py-3 px-4" onClick={(e) => e.stopPropagation()}>
-                      <input
-                        type="checkbox"
-                        checked={selectedIds.includes(l.id)}
-                        onChange={() =>
-                          setSelectedIds((prev) =>
-                            prev.includes(l.id) ? prev.filter((x) => x !== l.id) : [...prev, l.id]
-                          )
-                        }
-                        className="rounded border-slate-700 bg-slate-900"
-                      />
-                    </td>
-                    <td className="py-3 px-3">
-                      <div className="text-slate-100 font-medium">
-                        {`${l.first_name} ${l.last_name}`.trim() || l.email}
-                      </div>
-                      <div className="text-slate-400 font-mono text-[11px]">{l.email}</div>
-                    </td>
-                    <td className="py-3 px-3">
-                      <div className="text-slate-200">{l.company_name || '—'}</div>
-                      <div className="text-slate-500 flex items-center gap-1.5 mt-0.5">
-                        <span>{l.industry || 'Home Services'}</span>
-                        {l.website && (
-                          <>
-                            <span aria-hidden="true">·</span>
-                            <span className="truncate max-w-[160px] text-blue-400">
-                              {l.website.replace(/^https?:\/\//, '')}
-                            </span>
-                          </>
+                {leads.map((l) => {
+                  const isChecked = selectedIds.has(l.id);
+                  return (
+                    <tr
+                      key={l.id}
+                      onClick={() => openLeadDrawer(l, 'overview')}
+                      className={`hover:bg-slate-900/40 cursor-pointer transition-colors ${
+                        isChecked ? 'bg-blue-950/15' : ''
+                      }`}
+                    >
+                      <td className="py-3 px-4" onClick={(e) => e.stopPropagation()}>
+                        <input
+                          type="checkbox"
+                          checked={isChecked}
+                          onChange={() => toggleSingleLeadSelection(l.id)}
+                          className="rounded border-slate-700 bg-slate-900"
+                        />
+                      </td>
+                      <td className="py-3 px-3">
+                        <div className="text-slate-100 font-medium">
+                          {`${l.first_name} ${l.last_name}`.trim() || l.email}
+                        </div>
+                        <div className="text-slate-400 font-mono text-[11px]">{l.email}</div>
+                        {(l.tags || []).length > 0 && (
+                          <div className="flex flex-wrap gap-1 mt-1">
+                            {(l.tags || []).slice(0, 3).map((t) => (
+                              <span
+                                key={t}
+                                className="px-1.5 py-0.5 bg-slate-800/80 text-slate-300 rounded text-[10px]"
+                              >
+                                {t}
+                              </span>
+                            ))}
+                          </div>
                         )}
-                      </div>
-                    </td>
-                    <td className="py-3 px-3 text-slate-400">
-                      <div>{[l.location, l.country].filter(Boolean).join(', ') || l.country}</div>
-                      <div className="text-[11px] font-mono text-slate-500">{l.timezone}</div>
-                    </td>
-                    <td className="py-3 px-3" onClick={(e) => e.stopPropagation()}>
-                      <div className="flex items-center gap-2.5">
-                        <button
-                          onClick={() => openLeadDrawer(l, 'research')}
-                          className={`text-xs font-medium hover:underline whitespace-nowrap ${
-                            l.research_status === 'completed'
-                              ? 'text-emerald-400'
-                              : l.research_status === 'failed'
-                              ? 'text-rose-400'
-                              : l.research_status === 'researching'
-                              ? 'text-blue-400'
-                              : 'text-slate-400'
-                          }`}
-                        >
-                          {l.research_status === 'completed'
-                            ? 'View Report'
-                            : l.research_status === 'researching'
-                            ? 'Crawling...'
-                            : l.research_status === 'failed'
-                            ? 'Failed'
-                            : l.website
-                            ? 'Pending'
-                            : 'No Website'}
-                        </button>
-                        {l.website && (l.research_status === 'pending' || l.research_status === 'failed') && (
+                      </td>
+                      <td className="py-3 px-3">
+                        <div className="text-slate-200">{l.company_name || '—'}</div>
+                        <div className="text-slate-500 flex items-center gap-1.5 mt-0.5">
+                          <span>{l.industry || 'Home Services'}</span>
+                          {l.website && (
+                            <>
+                              <span aria-hidden="true">·</span>
+                              <span className="truncate max-w-[160px] text-blue-400">
+                                {l.website.replace(/^https?:\/\//, '')}
+                              </span>
+                            </>
+                          )}
+                        </div>
+                      </td>
+                      <td className="py-3 px-3 text-slate-400">
+                        <div>{[l.location, l.country].filter(Boolean).join(', ') || l.country}</div>
+                        <div className="text-[11px] font-mono text-slate-500">{l.timezone}</div>
+                      </td>
+                      <td className="py-3 px-3" onClick={(e) => e.stopPropagation()}>
+                        <div className="flex items-center gap-2.5">
                           <button
-                            onClick={() => runResearchNow(l.id)}
-                            disabled={runningResearchId === l.id}
-                            className="text-xs font-medium text-blue-400 hover:text-blue-300 disabled:opacity-50 whitespace-nowrap"
+                            onClick={() => openLeadDrawer(l, 'research')}
+                            title={l.research_error || undefined}
+                            className={`text-xs font-medium hover:underline whitespace-nowrap ${
+                              l.research_status === 'completed'
+                                ? 'text-emerald-400'
+                                : l.research_status === 'failed'
+                                ? 'text-rose-400'
+                                : l.research_status === 'researching'
+                                ? 'text-blue-400'
+                                : l.research_job_status === 'retrying'
+                                ? 'text-amber-400'
+                                : 'text-slate-400'
+                            }`}
                           >
-                            {runningResearchId === l.id ? 'Running...' : 'Run'}
+                            {l.research_status === 'completed'
+                              ? 'View Report'
+                              : l.research_status === 'researching'
+                              ? 'Crawling...'
+                              : l.research_status === 'failed'
+                              ? 'Failed'
+                              : l.research_job_status === 'retrying'
+                              ? 'Retrying'
+                              : l.research_job_status === 'paused'
+                              ? 'Paused'
+                              : l.website
+                              ? 'Queued'
+                              : 'No Website'}
                           </button>
+                          {l.website && (l.research_status === 'pending' || l.research_status === 'failed') && (
+                            <button
+                              onClick={() => runResearchNow(l.id)}
+                              disabled={runningResearchId === l.id}
+                              className="text-xs font-medium text-blue-400 hover:text-blue-300 disabled:opacity-50 whitespace-nowrap"
+                            >
+                              {runningResearchId === l.id ? 'Running...' : 'Run'}
+                            </button>
+                          )}
+                        </div>
+                      </td>
+                      <td className="py-3 px-3 capitalize text-slate-300">{l.outreach_status.replace(/_/g, ' ')}</td>
+                      <td className="py-3 px-4 text-right whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
+                        {pendingSingleDeleteId === l.id ? (
+                          <div className="inline-flex items-center gap-2">
+                            <button
+                              onClick={() => confirmDeleteSingleLead(l.id)}
+                              className="text-rose-400 hover:text-rose-300 font-medium"
+                            >
+                              Confirm
+                            </button>
+                            <button
+                              onClick={() => setPendingSingleDeleteId(null)}
+                              className="text-slate-400 hover:text-white"
+                            >
+                              Cancel
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="inline-flex items-center gap-3">
+                            <button
+                              onClick={() => openLeadDrawer(l, 'overview')}
+                              className="text-blue-400 hover:text-blue-300 inline-flex items-center gap-1"
+                            >
+                              <Eye className="w-3.5 h-3.5" />
+                              <span>Inspect</span>
+                            </button>
+                            <button
+                              onClick={() => openEditModal(l)}
+                              className="text-slate-400 hover:text-white"
+                            >
+                              Edit
+                            </button>
+                            <button
+                              onClick={() => setPendingSingleDeleteId(l.id)}
+                              className="text-slate-500 hover:text-rose-400"
+                              aria-label="Delete lead"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                            </button>
+                          </div>
                         )}
-                      </div>
-                    </td>
-                    <td className="py-3 px-3 capitalize text-slate-300">{l.outreach_status.replace(/_/g, ' ')}</td>
-                    <td className="py-3 px-4 text-right whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
-                      <div className="inline-flex items-center gap-3">
-                        <button
-                          onClick={() => openLeadDrawer(l, 'overview')}
-                          className="text-blue-400 hover:text-blue-300 inline-flex items-center gap-1"
-                        >
-                          <Eye className="w-3.5 h-3.5" />
-                          <span>Inspect</span>
-                        </button>
-                        <button
-                          onClick={() => openEditModal(l)}
-                          className="text-slate-400 hover:text-white"
-                        >
-                          Edit
-                        </button>
-                        <button
-                          onClick={() => handleDeleteLead(l.id)}
-                          className="text-slate-500 hover:text-rose-400"
-                          aria-label="Delete lead"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
+                      </td>
+                    </tr>
+                  );
+                })}
               </tbody>
             </table>
           </div>
         )}
+
+        {/* Pagination Footer */}
+        {total > 0 && (
+          <div className="px-4 py-3 border-t border-slate-800/80 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-400">
+            <span className="font-mono tabular-nums">
+              Showing {startIndex}–{endIndex} of {total} leads (Page {page} of {totalPages})
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                onClick={() => setPage((p) => Math.max(1, p - 1))}
+                disabled={page <= 1}
+                className="px-2.5 py-1.5 bg-[#060913] border border-slate-800 rounded-md hover:border-slate-700 disabled:opacity-40 inline-flex items-center gap-1 text-slate-200"
+              >
+                <ChevronLeft className="w-3.5 h-3.5" />
+                <span>Previous</span>
+              </button>
+              <button
+                onClick={() => setPage((p) => Math.min(totalPages, p + 1))}
+                disabled={page >= totalPages}
+                className="px-2.5 py-1.5 bg-[#060913] border border-slate-800 rounded-md hover:border-slate-700 disabled:opacity-40 inline-flex items-center gap-1 text-slate-200"
+              >
+                <span>Next</span>
+                <ChevronRight className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
       </div>
+
+      {/* In-UI Bulk Delete Confirmation Modal */}
+      {confirmDeleteOpen && (
+        <div className="fixed inset-0 z-50 bg-black/70 flex items-center justify-center p-4">
+          <div className="bg-[#0B101E] border border-slate-800 rounded-xl w-full max-w-md p-6 space-y-4 text-xs">
+            <h2 className="text-base font-semibold text-white">Delete {selectedIds.size} Selected Lead(s)?</h2>
+            <p className="text-slate-400 leading-relaxed">
+              This will permanently remove the selected lead records, their research reports, and any pending queued research jobs.
+            </p>
+            <div className="flex justify-end gap-3 pt-2">
+              <button
+                onClick={() => setConfirmDeleteOpen(false)}
+                className="px-4 py-2 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg"
+              >
+                Cancel
+              </button>
+              <button
+                onClick={handleBulkDeleteConfirmed}
+                disabled={bulkBusy}
+                className="px-4 py-2 bg-rose-600 hover:bg-rose-500 disabled:opacity-50 text-white font-medium rounded-lg"
+              >
+                {bulkBusy ? 'Deleting...' : `Delete ${selectedIds.size} Lead(s)`}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Add / Edit Lead Modal */}
       {showAddModal && (
@@ -743,6 +1365,15 @@ export function LeadsPage({ refreshSignal }: LeadsPageProps) {
                 />
               </div>
               <div className="sm:col-span-2">
+                <label className="block text-slate-400 mb-1">Tags (comma-separated)</label>
+                <input
+                  value={form.tagsText}
+                  onChange={(e) => setForm({ ...form, tagsText: e.target.value })}
+                  placeholder="priority, texas-hvac, q4-batch"
+                  className="w-full bg-[#060913] border border-slate-800 rounded-lg px-3 py-2 text-white"
+                />
+              </div>
+              <div className="sm:col-span-2">
                 <label className="block text-slate-400 mb-1">Custom Notes</label>
                 <textarea
                   rows={2}
@@ -787,8 +1418,7 @@ export function LeadsPage({ refreshSignal }: LeadsPageProps) {
               <code className="text-slate-200">last_name</code>, <code className="text-slate-200">email</code>,{' '}
               <code className="text-slate-200">company_name</code>, <code className="text-slate-200">website</code>,{' '}
               <code className="text-slate-200">industry</code>, <code className="text-slate-200">location</code>,{' '}
-              <code className="text-slate-200">country</code>, <code className="text-slate-200">timezone</code>.
-              Duplicates are automatically skipped.
+              <code className="text-slate-200">tags</code>. Duplicates are skipped and websites enter the persistent research queue automatically.
             </p>
             <input
               type="file"
@@ -868,9 +1498,7 @@ export function LeadsPage({ refreshSignal }: LeadsPageProps) {
                     className="px-3 py-1.5 font-medium bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white rounded-lg flex items-center gap-1.5 whitespace-nowrap"
                   >
                     <Globe className="w-3.5 h-3.5" />
-                    <span>
-                      {runningResearchId === activeLead.id ? 'Crawling...' : 'Re-Research Site'}
-                    </span>
+                    <span>{runningResearchId === activeLead.id ? 'Crawling...' : 'Re-Research Site'}</span>
                   </button>
                 )}
                 <button
@@ -944,6 +1572,27 @@ export function LeadsPage({ refreshSignal }: LeadsPageProps) {
                       </div>
                     </div>
 
+                    {leadDetail.lead.research_error && (
+                      <div className="border border-amber-500/30 bg-amber-950/20 rounded-lg p-3.5 text-amber-300 flex items-start gap-2">
+                        <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                        <div>
+                          <div className="font-medium">Last Research Note / Error</div>
+                          <div className="text-[11px] text-amber-200/80 mt-0.5">{leadDetail.lead.research_error}</div>
+                        </div>
+                      </div>
+                    )}
+
+                    {(leadDetail.lead.tags || []).length > 0 && (
+                      <div className="flex flex-wrap items-center gap-2">
+                        <span className="text-slate-400">Tags:</span>
+                        {(leadDetail.lead.tags || []).map((t) => (
+                          <span key={t} className="px-2 py-0.5 rounded bg-slate-800 text-slate-200">
+                            {t}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+
                     {leadDetail.lead.custom_notes && (
                       <div className="border border-slate-800/80 bg-[#060913] rounded-lg p-4">
                         <div className="text-slate-400 font-medium mb-1">Custom Notes</div>
@@ -992,13 +1641,13 @@ export function LeadsPage({ refreshSignal }: LeadsPageProps) {
                   </div>
                 )}
 
-                {drawerTab === 'research' && (
-                  !leadDetail.research ? (
+                {drawerTab === 'research' &&
+                  (!leadDetail.research ? (
                     <div className="py-12 text-center space-y-3 border border-slate-800/70 rounded-lg">
                       <p className="text-sm text-slate-300">No Crawl4AI research report generated yet.</p>
                       <p className="text-slate-500">
                         {activeLead.website
-                          ? 'Research runs automatically on enrollment, or click "Re-Research Site" above.'
+                          ? 'This lead is queued for autonomous background research, or click "Re-Research Site" above.'
                           : 'Add a website URL to enable automated prospect research.'}
                       </p>
                     </div>
@@ -1102,8 +1751,7 @@ export function LeadsPage({ refreshSignal }: LeadsPageProps) {
                         </div>
                       </div>
                     </div>
-                  )
-                )}
+                  ))}
 
                 {drawerTab === 'generated' && (
                   <div className="space-y-5">
@@ -1336,4 +1984,3 @@ export function LeadsPage({ refreshSignal }: LeadsPageProps) {
     </div>
   );
 }
-

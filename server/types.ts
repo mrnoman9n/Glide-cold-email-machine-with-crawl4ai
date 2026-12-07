@@ -94,6 +94,8 @@ export interface SafeUser {
   created_at: string;
 }
 
+export type ResearchJobStatus = 'waiting' | 'processing' | 'completed' | 'retrying' | 'failed' | 'paused';
+
 export interface Lead {
   id: string;
   organization_id: string;
@@ -108,9 +110,37 @@ export interface Lead {
   timezone: string;
   phone: string;
   custom_notes: string;
+  tags?: string[];
+  research_version?: number;
+  research_error?: string;
+  last_researched_at?: string | null;
+  research_job_status?: ResearchJobStatus | null;
+  research_priority?: number | null;
   research_status: ResearchStatus;
   outreach_status: OutreachStatus;
   created_at: string;
+  updated_at: string;
+}
+
+export interface ResearchJob {
+  id: string;
+  organization_id: string;
+  lead_id: string;
+  research_version: number;
+  priority: number;
+  status: ResearchJobStatus;
+  attempts: number;
+  max_attempts: number;
+  worker_id: string | null;
+  lease_expires_at: string | null;
+  created_at: string;
+  started_at: string | null;
+  completed_at: string | null;
+  next_retry_at: string | null;
+  last_error: string;
+  duration_ms: number | null;
+  provider_used: string;
+  model_used: string;
   updated_at: string;
 }
 
@@ -529,7 +559,72 @@ export interface ApplicationSettings {
   default_daily_limit: number;
   sending_window_start: string;
   sending_window_end: string;
+  research_worker_paused?: boolean;
+  research_auto_backfill?: boolean;
+  research_concurrency?: number;
+  research_max_completion_tokens?: number;
+  research_input_token_budget?: number;
+  research_request_delay_ms?: number;
+  research_tpm_limit?: number;
+  research_otpm_limit?: number;
   updated_at: string;
+}
+
+export interface PaginatedLeadsQuery {
+  page?: number;
+  pageSize?: number;
+  search?: string;
+  statusFilter?: string;
+  tag?: string;
+  sortBy?: 'created_at' | 'updated_at' | 'company_name' | 'email' | 'research_status' | 'outreach_status';
+  sortDir?: 'asc' | 'desc';
+}
+
+export interface PaginatedLeadsResult {
+  leads: Lead[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+  counts: {
+    all: number;
+    researched: number;
+    pending_research: number;
+    processing: number;
+    failed: number;
+    interested: number;
+  };
+  availableTags: string[];
+}
+
+export interface ResearchDashboardStats {
+  waiting: number;
+  processing: number;
+  completed: number;
+  retrying: number;
+  failed: number;
+  paused: number;
+  totalQueued: number;
+  avgDurationMs: number;
+  estimatedRemainingMs: number;
+  leadsPerMinute: number;
+  workerRunning: boolean;
+  isPaused: boolean;
+  concurrency: number;
+  activeProvider: string;
+  activeModel: string;
+  cooldown: {
+    inCooldown: boolean;
+    cooldownUntil: string | null;
+    cooldownReason: string;
+    tpmUsed60s: number;
+    tpmLimit: number;
+    otpmUsed60s: number;
+    otpmLimit: number;
+    activeKeysAvailable: number;
+    totalConfiguredKeys: number;
+  };
+  recentJobs: Array<ResearchJob & { lead_email?: string; company_name?: string; website?: string }>;
 }
 
 export interface LearningInsight {

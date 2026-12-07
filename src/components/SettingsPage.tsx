@@ -2,6 +2,7 @@ import React, { useEffect, useState } from 'react';
 import {
   Check,
   Copy,
+  Cpu,
   Database,
   KeyRound,
   Play,
@@ -79,6 +80,14 @@ interface SettingsPayload {
     default_daily_limit: number;
     sending_window_start: string;
     sending_window_end: string;
+    research_worker_paused?: boolean;
+    research_auto_backfill?: boolean;
+    research_concurrency?: number;
+    research_max_completion_tokens?: number;
+    research_input_token_budget?: number;
+    research_request_delay_ms?: number;
+    research_tpm_limit?: number;
+    research_otpm_limit?: number;
     crawl4aiConfigured: boolean;
     crawl4aiBaseUrl: string;
     crawl4aiTokenConfigured: boolean;
@@ -136,6 +145,15 @@ export function SettingsPage() {
   const [supabaseUrl, setSupabaseUrl] = useState('');
   const [supabaseSecret, setSupabaseSecret] = useState('');
 
+  const [researchAutoBackfill, setResearchAutoBackfill] = useState(true);
+  const [researchConcurrency, setResearchConcurrency] = useState(1);
+  const [researchMaxCompletionTokens, setResearchMaxCompletionTokens] = useState(900);
+  const [researchInputTokenBudget, setResearchInputTokenBudget] = useState(3200);
+  const [researchRequestDelayMs, setResearchRequestDelayMs] = useState(2000);
+  const [researchTpmLimit, setResearchTpmLimit] = useState(8000);
+  const [researchOtpmLimit, setResearchOtpmLimit] = useState(2500);
+  const [savingResearchSettings, setSavingResearchSettings] = useState(false);
+
   const [schemaSql, setSchemaSql] = useState('');
   const [showSchema, setShowSchema] = useState(false);
   const [copiedSql, setCopiedSql] = useState(false);
@@ -160,6 +178,13 @@ export function SettingsPage() {
     setWinEnd(res.settings.sending_window_end);
     setCrawl4aiBaseUrl(res.settings.crawl4aiBaseUrl || '');
     setSupabaseUrl(res.settings.database.supabaseUrl || '');
+    setResearchAutoBackfill(res.settings.research_auto_backfill ?? true);
+    setResearchConcurrency(res.settings.research_concurrency ?? 1);
+    setResearchMaxCompletionTokens(res.settings.research_max_completion_tokens ?? 900);
+    setResearchInputTokenBudget(res.settings.research_input_token_budget ?? 3200);
+    setResearchRequestDelayMs(res.settings.research_request_delay_ms ?? 2000);
+    setResearchTpmLimit(res.settings.research_tpm_limit ?? 8000);
+    setResearchOtpmLimit(res.settings.research_otpm_limit ?? 2500);
   };
 
   useEffect(() => {
@@ -297,6 +322,38 @@ export function SettingsPage() {
       setBanner({ type: 'ok', text: 'Application settings saved and encrypted on server.' });
     } catch (err) {
       setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Save failed.' });
+    }
+  };
+
+  const handleSaveResearchSettings = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingResearchSettings(true);
+    setBanner(null);
+    try {
+      await apiFetch('/api/settings', {
+        method: 'PUT',
+        body: JSON.stringify({
+          research_auto_backfill: researchAutoBackfill,
+          research_concurrency: researchConcurrency,
+          research_max_completion_tokens: researchMaxCompletionTokens,
+          research_input_token_budget: researchInputTokenBudget,
+          research_request_delay_ms: researchRequestDelayMs,
+          research_tpm_limit: researchTpmLimit,
+          research_otpm_limit: researchOtpmLimit,
+        }),
+      });
+      await load();
+      setBanner({
+        type: 'ok',
+        text: 'Autonomous research worker concurrency, token budgets, and rate-limit settings updated.',
+      });
+    } catch (err) {
+      setBanner({
+        type: 'err',
+        text: err instanceof Error ? err.message : 'Failed to save research engine settings.',
+      });
+    } finally {
+      setSavingResearchSettings(false);
     }
   };
 
@@ -968,6 +1025,157 @@ export function SettingsPage() {
           >
             <Save className="w-3.5 h-3.5" />
             <span>Save Settings</span>
+          </button>
+        </div>
+      </form>
+
+      {/* Autonomous Lead Research & Groq Rate Limit Controls */}
+      <form
+        onSubmit={handleSaveResearchSettings}
+        className="bg-[#0B101E] border border-slate-800/80 rounded-lg p-5 space-y-4 text-xs"
+      >
+        <div className="flex flex-wrap items-start justify-between gap-3">
+          <div>
+            <div className="flex items-center gap-2 text-sm font-semibold text-white">
+              <Cpu className="w-4 h-4 text-blue-400" />
+              <h2>Autonomous Lead Research &amp; Groq Rate Limit Controls</h2>
+            </div>
+            <p className="text-slate-400 mt-1 max-w-3xl leading-relaxed">
+              Tune background worker concurrency, Crawl4AI prompt context sizing, request pacing, and Groq TPM/OTPM ceilings to prevent HTTP 413 Request Too Large and token-per-minute bursts without editing code.
+            </p>
+          </div>
+          <label className="inline-flex items-center gap-2.5 bg-[#060913] border border-slate-800 rounded-lg px-3 py-2 cursor-pointer">
+            <input
+              type="checkbox"
+              checked={researchAutoBackfill}
+              onChange={(e) => setResearchAutoBackfill(e.target.checked)}
+              className="rounded border-slate-700 bg-[#0B101E] text-blue-600"
+            />
+            <span className="text-slate-200 font-medium">Automatic Backfill for Unresearched Leads</span>
+          </label>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 pt-2 border-t border-slate-800/70">
+          <div>
+            <label className="block text-slate-400 mb-1">Worker Concurrency (1–5)</label>
+            <input
+              type="number"
+              min={1}
+              max={5}
+              value={researchConcurrency}
+              onChange={(e) => setResearchConcurrency(Math.max(1, Math.min(5, Number(e.target.value) || 1)))}
+              className="w-full bg-[#060913] border border-slate-800 rounded-lg px-3 py-2 text-white font-mono"
+            />
+            <p className="text-[11px] text-slate-500 mt-1">
+              Recommended: 1 for free/tier-1 Groq accounts to avoid concurrent TPM spikes.
+            </p>
+          </div>
+
+          <div>
+            <label className="block text-slate-400 mb-1">Max Completion Tokens (250–4096)</label>
+            <input
+              type="number"
+              min={250}
+              max={4096}
+              step={50}
+              value={researchMaxCompletionTokens}
+              onChange={(e) =>
+                setResearchMaxCompletionTokens(Math.max(250, Math.min(4096, Number(e.target.value) || 900)))
+              }
+              className="w-full bg-[#060913] border border-slate-800 rounded-lg px-3 py-2 text-white font-mono"
+            />
+            <p className="text-[11px] text-slate-500 mt-1">
+              Caps generated research JSON length to protect Output Tokens Per Minute (OTPM).
+            </p>
+          </div>
+
+          <div>
+            <label className="block text-slate-400 mb-1">Input Context Token Budget (800–12000)</label>
+            <input
+              type="number"
+              min={800}
+              max={12000}
+              step={100}
+              value={researchInputTokenBudget}
+              onChange={(e) =>
+                setResearchInputTokenBudget(Math.max(800, Math.min(12000, Number(e.target.value) || 3200)))
+              }
+              className="w-full bg-[#060913] border border-slate-800 rounded-lg px-3 py-2 text-white font-mono"
+            />
+            <p className="text-[11px] text-slate-500 mt-1">
+              Sanitized Crawl4AI markdown is trimmed to this token ceiling before calling Groq.
+            </p>
+          </div>
+
+          <div>
+            <label className="block text-slate-400 mb-1">Request Pacing Delay (ms)</label>
+            <input
+              type="number"
+              min={0}
+              max={30000}
+              step={250}
+              value={researchRequestDelayMs}
+              onChange={(e) =>
+                setResearchRequestDelayMs(Math.max(0, Math.min(30000, Number(e.target.value) || 0)))
+              }
+              className="w-full bg-[#060913] border border-slate-800 rounded-lg px-3 py-2 text-white font-mono"
+            />
+            <p className="text-[11px] text-slate-500 mt-1">
+              Minimum spacing between consecutive research calls (default 2000 ms).
+            </p>
+          </div>
+
+          <div>
+            <label className="block text-slate-400 mb-1">Rolling 60s TPM Budget</label>
+            <input
+              type="number"
+              min={1000}
+              max={200000}
+              step={500}
+              value={researchTpmLimit}
+              onChange={(e) =>
+                setResearchTpmLimit(Math.max(1000, Math.min(200000, Number(e.target.value) || 8000)))
+              }
+              className="w-full bg-[#060913] border border-slate-800 rounded-lg px-3 py-2 text-white font-mono"
+            />
+            <p className="text-[11px] text-slate-500 mt-1">
+              Total estimated tokens per minute tracked per organization before pacing waits.
+            </p>
+          </div>
+
+          <div>
+            <label className="block text-slate-400 mb-1">Rolling 60s OTPM Budget</label>
+            <input
+              type="number"
+              min={500}
+              max={100000}
+              step={250}
+              value={researchOtpmLimit}
+              onChange={(e) =>
+                setResearchOtpmLimit(Math.max(500, Math.min(100000, Number(e.target.value) || 2500)))
+              }
+              className="w-full bg-[#060913] border border-slate-800 rounded-lg px-3 py-2 text-white font-mono"
+            />
+            <p className="text-[11px] text-slate-500 mt-1">
+              Output tokens per minute budget tracked alongside retry-after &amp; header cooldowns.
+            </p>
+          </div>
+        </div>
+
+        <div className="flex items-center justify-between pt-2">
+          <div className="text-[11px] text-slate-500">
+            Worker status:{' '}
+            <span className={data?.settings.research_worker_paused ? 'text-amber-400 font-medium' : 'text-emerald-400 font-medium'}>
+              {data?.settings.research_worker_paused ? 'Paused' : 'Autonomous Active'}
+            </span>
+          </div>
+          <button
+            type="submit"
+            disabled={savingResearchSettings}
+            className="px-4 py-2 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-medium rounded-lg inline-flex items-center gap-2"
+          >
+            <Save className="w-3.5 h-3.5" />
+            <span>{savingResearchSettings ? 'Saving...' : 'Save Research Settings'}</span>
           </button>
         </div>
       </form>

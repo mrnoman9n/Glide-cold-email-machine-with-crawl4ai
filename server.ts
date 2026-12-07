@@ -43,7 +43,8 @@ import {
   researchLeadWebsite,
   testCrawl4AIConnection,
 } from './server/research.ts';
-import type { AgentProviderSetting, AIProvider, SafeMailbox, SafeUser, User } from './server/types.ts';
+import { buildResearchDashboardData, triggerResearchWorker } from './server/researchWorker.ts';
+import type { AgentProviderSetting, AIProvider, Lead, SafeMailbox, SafeUser, User } from './server/types.ts';
 import { attachWebSocketServer, broadcastToOrg, getConnectedClientCount } from './server/ws.ts';
 import {
   enqueueLeadResearchIfNeeded,
@@ -550,30 +551,260 @@ async function startServer() {
   });
 
   // ===== Leads & Research =====
+  const ALLOWED_OUTREACH_STATUSES = new Set<Lead['outreach_status']>([
+    'new',
+    'queued',
+    'in_sequence',
+    'replied',
+    'interested',
+    'bounced',
+    'unsubscribed',
+    'suppressed',
+    'completed',
+  ]);
+
+  function escapeCsvCell(val: unknown): string {
+    let s = String(val ?? '');
+    if (/^[=+\-@]/.test(s)) {
+      s = `'${s}`;
+    }
+    if (/[",\n\r]/.test(s)) {
+      return `"${s.replace(/"/g, '""')}"`;
+    }
+    return s;
+  }
+
   app.get('/api/leads', requireAuth, async (req: AuthedRequest, res) => {
-    const leads = await db.listLeads(req.user!.organization_id);
-    res.json({ leads });
+    try {
+      const orgId = req.user!.organization_id;
+      const hasPagination =
+        req.query.page !== undefined ||
+        req.query.pageSize !== undefined ||
+        req.query.search !== undefined ||
+        req.query.statusFilter !== undefined ||
+        req.query.tag !== undefined ||
+        req.query.sortBy !== undefined;
+
+      if (!hasPagination) {
+        const leads = await db.listLeads(orgId);
+        res.json({ leads, total: leads.length });
+        return;
+      }
+
+      const allowedSortColumns = new Set([
+        'created_at',
+        'updated_at',
+        'company_name',
+        'email',
+        'research_status',
+        'outreach_status',
+      ]);
+      const requestedSortBy = typeof req.query.sortBy === 'string' && allowedSortColumns.has(req.query.sortBy)
+        ? (req.query.sortBy as 'created_at' | 'updated_at' | 'company_name' | 'email' | 'research_status' | 'outreach_status')
+        : 'created_at';
+
+      const result = await db.queryLeadsPaginated(orgId, {
+        page: req.query.page ? Number(req.query.page) : 1,
+        pageSize: req.query.pageSize ? Number(req.query.pageSize) : 50,
+        search: typeof req.query.search === 'string' ? req.query.search : '',
+        statusFilter: typeof req.query.statusFilter === 'string' ? (req.query.statusFilter as 'all') : 'all',
+        tag: typeof req.query.tag === 'string' ? req.query.tag : '',
+        sortBy: requestedSortBy,
+        sortDir: req.query.sortDir === 'asc' ? 'asc' : 'desc',
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load leads.' });
+    }
+  });
+
+  app.get('/api/leads/ids', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const ids = await db.listMatchingLeadIds(orgId, {
+        search: typeof req.query.search === 'string' ? req.query.search : '',
+        statusFilter: typeof req.query.statusFilter === 'string' ? (req.query.statusFilter as 'all') : 'all',
+        tag: typeof req.query.tag === 'string' ? req.query.tag : '',
+      });
+      res.json({ ids, total: ids.length });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to list matching lead IDs.' });
+    }
+  });
+
+  app.post('/api/leads/bulk-delete', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const { leadIds } = req.body as { leadIds?: unknown };
+      if (!Array.isArray(leadIds) || leadIds.length === 0) {
+        res.status(400).json({ error: 'Provide at least one lead ID.' });
+        return;
+      }
+      const cleanIds = leadIds.map(String).filter(Boolean);
+      const deleted = await db.bulkDeleteLeads(orgId, cleanIds);
+      broadcastToOrg(orgId, 'leads:bulk_updated', { action: 'delete', count: deleted });
+      res.json({ ok: true, deleted });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Bulk delete failed.' });
+    }
+  });
+
+  app.post('/api/leads/bulk-status', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const { leadIds, outreach_status } = req.body as { leadIds?: unknown; outreach_status?: string };
+      if (!Array.isArray(leadIds) || leadIds.length === 0) {
+        res.status(400).json({ error: 'Provide at least one lead ID.' });
+        return;
+      }
+      if (!outreach_status || !ALLOWED_OUTREACH_STATUSES.has(outreach_status as Lead['outreach_status'])) {
+        res.status(400).json({ error: 'Invalid outreach status.' });
+        return;
+      }
+      const cleanIds = leadIds.map(String).filter(Boolean);
+      const updated = await db.bulkUpdateLeadsStatus(orgId, cleanIds, outreach_status as Lead['outreach_status']);
+      broadcastToOrg(orgId, 'leads:bulk_updated', { action: 'status', count: updated });
+      res.json({ ok: true, updated });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Bulk status update failed.' });
+    }
+  });
+
+  app.post('/api/leads/bulk-tag', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const { leadIds, tag } = req.body as { leadIds?: unknown; tag?: string };
+      if (!Array.isArray(leadIds) || leadIds.length === 0) {
+        res.status(400).json({ error: 'Provide at least one lead ID.' });
+        return;
+      }
+      const cleanTag = String(tag || '').trim().slice(0, 64);
+      if (!cleanTag) {
+        res.status(400).json({ error: 'Tag cannot be empty.' });
+        return;
+      }
+      const cleanIds = leadIds.map(String).filter(Boolean);
+      const updated = await db.bulkAddTagToLeads(orgId, cleanIds, cleanTag);
+      broadcastToOrg(orgId, 'leads:bulk_updated', { action: 'tag', count: updated });
+      res.json({ ok: true, updated, tag: cleanTag });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Bulk tag update failed.' });
+    }
+  });
+
+  app.post('/api/leads/bulk-priority', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const { leadIds, priority } = req.body as { leadIds?: unknown; priority?: number };
+      if (!Array.isArray(leadIds) || leadIds.length === 0) {
+        res.status(400).json({ error: 'Provide at least one lead ID.' });
+        return;
+      }
+      const cleanIds = leadIds.map(String).filter(Boolean);
+      const clampedPriority = Math.max(1, Math.min(200, Number(priority ?? 100)));
+      const result = await db.prioritizeResearchLeads(orgId, cleanIds, clampedPriority);
+      triggerResearchWorker();
+      const stats = await buildResearchDashboardData(orgId);
+      broadcastToOrg(orgId, 'research:stats_updated', stats);
+      broadcastToOrg(orgId, 'leads:bulk_updated', { action: 'priority', ...result });
+      res.json({ ok: true, ...result, stats });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to prioritize leads.' });
+    }
+  });
+
+  app.post('/api/leads/export', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const { leadIds, search, statusFilter, tag } = req.body as {
+        leadIds?: string[];
+        search?: string;
+        statusFilter?: string;
+        tag?: string;
+      };
+      const ids =
+        Array.isArray(leadIds) && leadIds.length > 0
+          ? leadIds.map(String)
+          : await db.listMatchingLeadIds(orgId, {
+              search: search || '',
+              statusFilter: (statusFilter as 'all') || 'all',
+              tag: tag || '',
+            });
+      const rows = await db.listLeadsByIds(orgId, ids);
+      const headers = [
+        'first_name',
+        'last_name',
+        'email',
+        'company_name',
+        'website',
+        'industry',
+        'location',
+        'country',
+        'timezone',
+        'tags',
+        'research_status',
+        'outreach_status',
+      ];
+      const lines = [
+        headers.join(','),
+        ...rows.map((l) =>
+          [
+            l.first_name,
+            l.last_name,
+            l.email,
+            l.company_name,
+            l.website,
+            l.industry,
+            l.location,
+            l.country,
+            l.timezone,
+            (l.tags || []).join('; '),
+            l.research_status,
+            l.outreach_status,
+          ]
+            .map(escapeCsvCell)
+            .join(',')
+        ),
+      ];
+      res.json({
+        filename: `glide-leads-${new Date().toISOString().slice(0, 10)}.csv`,
+        count: rows.length,
+        csv: lines.join('\n'),
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'CSV export failed.' });
+    }
   });
 
   app.post('/api/leads', requireAuth, async (req: AuthedRequest, res) => {
     try {
       const orgId = req.user!.organization_id;
-      const body = req.body as Record<string, string>;
-      if (!body.email || !body.email.includes('@')) {
+      const body = req.body as Record<string, unknown>;
+      const emailStr = String(body.email || '');
+      if (!emailStr || !emailStr.includes('@')) {
         res.status(400).json({ error: 'A valid lead email address is required.' });
         return;
       }
-      const { lead, duplicate } = await db.createLead(orgId, { ...body, email: body.email });
+      const rawTags = Array.isArray(body.tags)
+        ? body.tags.map(String).filter(Boolean)
+        : typeof body.tags === 'string'
+        ? body.tags.split(',').map((t) => t.trim()).filter(Boolean)
+        : [];
+      const { lead, duplicate } = await db.createLead(orgId, {
+        ...(body as Record<string, string>),
+        tags: rawTags,
+        email: emailStr,
+      });
       if (duplicate) {
         res.status(409).json({ error: `Duplicate lead detected for ${lead.email}.`, lead });
         return;
       }
       let shouldTick = false;
-      if (lead.website) {
-        await db.enqueueJob(orgId, 'research_lead', { leadId: lead.id });
-        shouldTick = true;
+      if (lead.website?.trim()) {
+        await db.enqueueResearchJob(orgId, { leadId: lead.id, priority: 50, researchVersion: lead.research_version });
+        triggerResearchWorker();
       }
-      if (body.campaignId) {
+      if (typeof body.campaignId === 'string' && body.campaignId) {
         const camp = await db.getCampaign(orgId, body.campaignId);
         if (camp && !(await db.isSuppressed(orgId, lead.email, camp.id))) {
           const enrolled = await db.addLeadToCampaign(orgId, camp.id, lead.id);
@@ -626,6 +857,7 @@ async function startServer() {
       let invalidCount = 0;
       let queuedForCampaign = 0;
       const importedLeads = [];
+      const researchLeadIds: string[] = [];
 
       for (const raw of rows) {
         const email = (raw.email || '').trim().toLowerCase();
@@ -633,14 +865,19 @@ async function startServer() {
           invalidCount++;
           continue;
         }
-        const { lead, duplicate } = await db.createLead(orgId, { ...raw, email });
+        const rawTags = typeof raw.tags === 'string'
+          ? raw.tags.split(/[;,]/).map((t) => t.trim()).filter(Boolean)
+          : Array.isArray(raw.tags)
+          ? (raw.tags as string[]).map(String).filter(Boolean)
+          : [];
+        const { lead, duplicate } = await db.createLead(orgId, { ...raw, tags: rawTags, email });
         if (duplicate) {
           duplicateCount++;
         } else {
           createdCount++;
           importedLeads.push(lead);
-          if (lead.website) {
-            await db.enqueueJob(orgId, 'research_lead', { leadId: lead.id });
+          if (lead.website?.trim()) {
+            researchLeadIds.push(lead.id);
           }
         }
         if (targetCampaign && !(await db.isSuppressed(orgId, lead.email, targetCampaign.id))) {
@@ -658,7 +895,16 @@ async function startServer() {
         }
       }
 
-      if (createdCount > 0 || queuedForCampaign > 0) {
+      let researchQueuedCount = 0;
+      if (researchLeadIds.length > 0) {
+        const enq = await db.bulkEnqueueResearchJobs(orgId, researchLeadIds, { priority: 50 });
+        researchQueuedCount = enq.enqueued;
+        if (researchQueuedCount > 0) {
+          triggerResearchWorker();
+        }
+      }
+
+      if (queuedForCampaign > 0) {
         triggerAsyncWorkerTick();
       }
 
@@ -668,13 +914,13 @@ async function startServer() {
         entity_type: 'lead',
         entity_id: campaignId || 'bulk',
         action: 'leads_imported',
-        summary: `Imported ${createdCount} leads (${duplicateCount} duplicates skipped, ${invalidCount} invalid)`,
+        summary: `Imported ${createdCount} leads (${duplicateCount} duplicates skipped, ${invalidCount} invalid, ${researchQueuedCount} queued for autonomous research)`,
         level: 'info',
       });
-      broadcastToOrg(orgId, 'leads:imported', { createdCount, duplicateCount });
+      broadcastToOrg(orgId, 'leads:imported', { createdCount, duplicateCount, researchQueuedCount });
       broadcastToOrg(orgId, 'activity:logged', log);
 
-      res.json({ createdCount, duplicateCount, invalidCount, leads: importedLeads });
+      res.json({ createdCount, duplicateCount, invalidCount, researchQueuedCount, leads: importedLeads });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Bulk lead import failed.' });
     }
@@ -726,6 +972,105 @@ async function startServer() {
       res.json({ research });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Lead research failed.' });
+    }
+  });
+
+  // ===== Autonomous Lead Research Engine Dashboard & Queue Controls =====
+  app.get('/api/research/dashboard', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const stats = await buildResearchDashboardData(req.user!.organization_id);
+      res.json(stats);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load research dashboard.' });
+    }
+  });
+
+  app.post('/api/research/pause', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const pausedCount = await db.pauseResearchQueue(orgId);
+      const stats = await buildResearchDashboardData(orgId);
+      broadcastToOrg(orgId, 'research:stats_updated', stats);
+      res.json({ ok: true, pausedCount, stats });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to pause research queue.' });
+    }
+  });
+
+  app.post('/api/research/resume', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const resumedCount = await db.resumeResearchQueue(orgId);
+      triggerResearchWorker();
+      const stats = await buildResearchDashboardData(orgId);
+      broadcastToOrg(orgId, 'research:stats_updated', stats);
+      res.json({ ok: true, resumedCount, stats });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to resume research queue.' });
+    }
+  });
+
+  app.post('/api/research/retry-failed', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const { leadIds } = (req.body || {}) as { leadIds?: string[] };
+      const retriedCount = await db.retryFailedResearchJobs(
+        orgId,
+        Array.isArray(leadIds) && leadIds.length > 0 ? leadIds.map(String) : undefined
+      );
+      if (retriedCount > 0) {
+        triggerResearchWorker();
+      }
+      const stats = await buildResearchDashboardData(orgId);
+      broadcastToOrg(orgId, 'research:stats_updated', stats);
+      res.json({ ok: true, retriedCount, stats });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to retry failed research jobs.' });
+    }
+  });
+
+  app.post('/api/research/clear-failed', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const clearedCount = await db.clearEligibleFailedResearchJobs(orgId);
+      const stats = await buildResearchDashboardData(orgId);
+      broadcastToOrg(orgId, 'research:stats_updated', stats);
+      res.json({ ok: true, clearedCount, stats });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to clear failed research jobs.' });
+    }
+  });
+
+  app.post('/api/research/backfill', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const result = await db.runResearchBackfill(orgId, 1000);
+      if (result.enqueued > 0) {
+        triggerResearchWorker();
+      }
+      const stats = await buildResearchDashboardData(orgId);
+      broadcastToOrg(orgId, 'research:stats_updated', stats);
+      res.json({ ok: true, ...result, stats });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to run research backfill.' });
+    }
+  });
+
+  app.post('/api/research/prioritize', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const { leadIds, priority } = req.body as { leadIds?: string[]; priority?: number };
+      if (!Array.isArray(leadIds) || leadIds.length === 0) {
+        res.status(400).json({ error: 'Select at least one lead to prioritize.' });
+        return;
+      }
+      const result = await db.prioritizeResearchLeads(orgId, leadIds.map(String), Number(priority ?? 100));
+      triggerResearchWorker();
+      const stats = await buildResearchDashboardData(orgId);
+      broadcastToOrg(orgId, 'research:stats_updated', stats);
+      res.json({ ok: true, ...result, stats });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to prioritize research leads.' });
     }
   });
 
@@ -2170,6 +2515,14 @@ async function startServer() {
         default_daily_limit: settings.default_daily_limit,
         sending_window_start: settings.sending_window_start,
         sending_window_end: settings.sending_window_end,
+        research_worker_paused: settings.research_worker_paused,
+        research_auto_backfill: settings.research_auto_backfill,
+        research_concurrency: settings.research_concurrency,
+        research_max_completion_tokens: settings.research_max_completion_tokens,
+        research_input_token_budget: settings.research_input_token_budget,
+        research_request_delay_ms: settings.research_request_delay_ms,
+        research_tpm_limit: settings.research_tpm_limit,
+        research_otpm_limit: settings.research_otpm_limit,
         crawl4aiConfigured: Boolean(crawl4ai.baseUrl),
         crawl4aiBaseUrl: crawl4ai.baseUrl,
         crawl4aiTokenConfigured: Boolean(crawl4ai.apiToken),
@@ -2198,11 +2551,48 @@ async function startServer() {
         patch.discord_webhook_enc = encryptSecret(b.discord_webhook_url.trim());
       }
       if (b.default_timezone !== undefined) patch.default_timezone = String(b.default_timezone);
-      if (b.default_daily_limit !== undefined) patch.default_daily_limit = Number(b.default_daily_limit);
+      if (b.default_daily_limit !== undefined) {
+        patch.default_daily_limit = Math.max(1, Math.min(1000, Number(b.default_daily_limit)));
+      }
       if (b.sending_window_start !== undefined) patch.sending_window_start = String(b.sending_window_start);
       if (b.sending_window_end !== undefined) patch.sending_window_end = String(b.sending_window_end);
+      if (b.research_worker_paused !== undefined) patch.research_worker_paused = Boolean(b.research_worker_paused);
+      if (b.research_auto_backfill !== undefined) patch.research_auto_backfill = Boolean(b.research_auto_backfill);
+      if (b.research_concurrency !== undefined) {
+        patch.research_concurrency = Math.max(1, Math.min(5, Math.round(Number(b.research_concurrency) || 1)));
+      }
+      if (b.research_max_completion_tokens !== undefined) {
+        patch.research_max_completion_tokens = Math.max(
+          250,
+          Math.min(4096, Math.round(Number(b.research_max_completion_tokens) || 900))
+        );
+      }
+      if (b.research_input_token_budget !== undefined) {
+        patch.research_input_token_budget = Math.max(
+          800,
+          Math.min(12000, Math.round(Number(b.research_input_token_budget) || 3200))
+        );
+      }
+      if (b.research_request_delay_ms !== undefined) {
+        patch.research_request_delay_ms = Math.max(
+          0,
+          Math.min(30000, Math.round(Number(b.research_request_delay_ms) || 0))
+        );
+      }
+      if (b.research_tpm_limit !== undefined) {
+        patch.research_tpm_limit = Math.max(1000, Math.min(200000, Math.round(Number(b.research_tpm_limit) || 8000)));
+      }
+      if (b.research_otpm_limit !== undefined) {
+        patch.research_otpm_limit = Math.max(500, Math.min(100000, Math.round(Number(b.research_otpm_limit) || 2500)));
+      }
 
       await db.upsertSettings(orgId, patch);
+      if (patch.research_auto_backfill === true) {
+        await db.runResearchBackfill(orgId, 500).catch(() => {});
+        triggerResearchWorker();
+      }
+      const stats = await buildResearchDashboardData(orgId).catch(() => null);
+      if (stats) broadcastToOrg(orgId, 'research:stats_updated', stats);
       res.json({ ok: true });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to save settings.' });

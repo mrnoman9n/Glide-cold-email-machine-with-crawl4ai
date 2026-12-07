@@ -1,34 +1,64 @@
+export function estimateTokens(text: string): number {
+  if (!text) return 0;
+  return Math.ceil(text.length / 3.5);
+}
+
 export function sanitizeAndChunkWebsiteMarkdown(
   rawMarkdown: string,
-  maxChars = 18000
-): { cleanedText: string; totalChars: number; chunkCount: number } {
+  maxChars = 11000
+): { cleanedText: string; totalChars: number; estimatedTokens: number; chunkCount: number } {
   if (!rawMarkdown) {
-    return { cleanedText: '', totalChars: 0, chunkCount: 0 };
+    return { cleanedText: '', totalChars: 0, estimatedTokens: 0, chunkCount: 0 };
   }
 
-  // 1. Remove navigation bars, footers, cookie banners, SVG markup, and repetitive boilerplate
+  // 1. Remove navigation bars, footers, cookie banners, SVG/base64 markup, scripts, and repetitive boilerplate
   let cleaned = rawMarkdown
     .replace(/<nav[\s\S]*?>[\s\S]*?<\/nav>/gi, ' ')
     .replace(/<footer[\s\S]*?>[\s\S]*?<\/footer>/gi, ' ')
     .replace(/<script[\s\S]*?>[\s\S]*?<\/script>/gi, ' ')
     .replace(/<style[\s\S]*?>[\s\S]*?<\/style>/gi, ' ')
     .replace(/<svg[\s\S]*?>[\s\S]*?<\/svg>/gi, ' ')
-    .replace(/cookie consent|accept all cookies|privacy policy|terms of service|all rights reserved/gi, ' ')
-    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '$1') // Strip markdown URLs keeping anchor text
+    .replace(/data:image\/[a-z0-9+]+;base64,[a-z0-9+/=]+/gi, ' ')
+    .replace(
+      /cookie consent|accept all cookies|manage cookies|privacy policy|terms of service|terms & conditions|all rights reserved|skip to main content/gi,
+      ' '
+    )
+    .replace(/!\[[^\]]*\]\([^)]+\)/g, ' ') // Strip markdown images
+    .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '$1') // Keep anchor text, strip long URLs
     .replace(/[ \t]+/g, ' ')
-    .replace(/\n\s*\n\s*\n/g, '\n\n')
+    .replace(/\n\s*\n\s*\n+/g, '\n\n')
     .trim();
 
-  if (cleaned.length > maxChars) {
-    // Keep most relevant first 70% and last 30% or truncate safely
-    const head = cleaned.slice(0, Math.floor(maxChars * 0.75));
-    const tail = cleaned.slice(cleaned.length - Math.floor(maxChars * 0.25));
-    cleaned = `${head}\n\n[...truncated middle content to fit model token limits...]\n\n${tail}`;
+  // Deduplicate repeated short nav/menu lines across crawled subpages
+  const lines = cleaned.split('\n');
+  const seenShortLines = new Set<string>();
+  const filteredLines: string[] = [];
+  for (const line of lines) {
+    const t = line.trim();
+    if (!t) {
+      filteredLines.push('');
+      continue;
+    }
+    const normalized = t.toLowerCase();
+    if (t.length < 70 && !t.startsWith('### SOURCE:')) {
+      if (seenShortLines.has(normalized)) continue;
+      seenShortLines.add(normalized);
+    }
+    filteredLines.push(t);
+  }
+  cleaned = filteredLines.join('\n').replace(/\n{3,}/g, '\n\n').trim();
+
+  const safeLimit = Math.max(1500, maxChars);
+  if (cleaned.length > safeLimit) {
+    const head = cleaned.slice(0, Math.floor(safeLimit * 0.72));
+    const tail = cleaned.slice(cleaned.length - Math.floor(safeLimit * 0.25));
+    cleaned = `${head}\n\n[...truncated middle content to fit token budget...]\n\n${tail}`;
   }
 
   return {
     cleanedText: cleaned,
     totalChars: cleaned.length,
+    estimatedTokens: estimateTokens(cleaned),
     chunkCount: 1,
   };
 }

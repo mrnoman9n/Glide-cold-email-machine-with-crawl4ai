@@ -21,6 +21,8 @@ export interface SafeUser {
   created_at: string;
 }
 
+export type ResearchJobStatus = 'waiting' | 'processing' | 'completed' | 'retrying' | 'failed' | 'paused';
+
 export interface Lead {
   id: string;
   first_name: string;
@@ -34,10 +36,84 @@ export interface Lead {
   timezone: string;
   phone: string;
   custom_notes: string;
+  tags?: string[];
+  research_version?: number;
+  research_error?: string;
+  last_researched_at?: string | null;
+  research_job_status?: ResearchJobStatus | null;
+  research_priority?: number | null;
   research_status: 'pending' | 'researching' | 'completed' | 'failed' | 'skipped';
   outreach_status: 'new' | 'queued' | 'in_sequence' | 'replied' | 'interested' | 'bounced' | 'unsubscribed' | 'suppressed' | 'completed';
   created_at: string;
   updated_at: string;
+}
+
+export interface PaginatedLeadsResponse {
+  leads: Lead[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+  counts: {
+    all: number;
+    researched: number;
+    pending_research: number;
+    processing: number;
+    failed: number;
+    interested: number;
+  };
+  availableTags: string[];
+}
+
+export interface ResearchJobSummary {
+  id: string;
+  lead_id: string;
+  research_version: number;
+  priority: number;
+  status: ResearchJobStatus;
+  attempts: number;
+  max_attempts: number;
+  created_at: string;
+  started_at: string | null;
+  completed_at: string | null;
+  next_retry_at: string | null;
+  last_error: string;
+  duration_ms: number | null;
+  provider_used: string;
+  model_used: string;
+  lead_email?: string;
+  company_name?: string;
+  website?: string;
+}
+
+export interface ResearchDashboardStats {
+  waiting: number;
+  processing: number;
+  completed: number;
+  retrying: number;
+  failed: number;
+  paused: number;
+  totalQueued: number;
+  avgDurationMs: number;
+  estimatedRemainingMs: number;
+  leadsPerMinute: number;
+  workerRunning: boolean;
+  isPaused: boolean;
+  concurrency: number;
+  activeProvider: string;
+  activeModel: string;
+  cooldown: {
+    inCooldown: boolean;
+    cooldownUntil: string | null;
+    cooldownReason: string;
+    tpmUsed60s: number;
+    tpmLimit: number;
+    otpmUsed60s: number;
+    otpmLimit: number;
+    activeKeysAvailable: number;
+    totalConfiguredKeys: number;
+  };
+  recentJobs: ResearchJobSummary[];
 }
 
 export type VariantCode = 'A' | 'B' | 'C';

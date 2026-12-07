@@ -74,6 +74,7 @@ export default function App() {
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [overviewLoading, setOverviewLoading] = useState(false);
   const [refreshSignal, setRefreshSignal] = useState(0);
+  const [lastRealtimeEvent, setLastRealtimeEvent] = useState<RealtimeEvent | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [runningTick, setRunningTick] = useState(false);
 
@@ -99,16 +100,25 @@ export default function App() {
   const handleRealtimeEvent = useCallback(
     (evt: RealtimeEvent) => {
       if (evt.event === 'ws:connected') return;
-      setRefreshSignal((s) => s + 1);
+      setLastRealtimeEvent(evt);
+
+      // Avoid blasting coarse Overview reloads on high-frequency background worker ticks
+      const isFineGrainedResearchEvent =
+        evt.event === 'research:stats_updated' ||
+        evt.event === 'research:job_updated' ||
+        evt.event === 'job:updated' ||
+        evt.event === 'activity:logged';
+
+      if (!isFineGrainedResearchEvent) {
+        setRefreshSignal((s) => s + 1);
+      }
+
       if (evt.event === 'reply:received') {
         const p = evt.payload as { classification?: string };
         setToast(`New reply received (${p.classification || 'Classified'})`);
         setTimeout(() => setToast(null), 5000);
       } else if (evt.event === 'email:sent') {
         setToast('Scheduled email sent via SpaceMail SMTP');
-        setTimeout(() => setToast(null), 4000);
-      } else if (evt.event === 'lead:researched') {
-        setToast('Prospect website research completed');
         setTimeout(() => setToast(null), 4000);
       }
     },
@@ -318,7 +328,7 @@ export default function App() {
               onNavigate={setActivePage}
             />
           )}
-          {activePage === 'leads' && <LeadsPage refreshSignal={refreshSignal} />}
+          {activePage === 'leads' && <LeadsPage lastEvent={lastRealtimeEvent} />}
           {activePage === 'campaigns' && <CampaignsPage refreshSignal={refreshSignal} />}
           {activePage === 'history' && <EmailHistoryPage refreshSignal={refreshSignal} />}
           {activePage === 'inbox' && <InboxPage refreshSignal={refreshSignal} />}
