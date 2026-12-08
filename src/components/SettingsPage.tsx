@@ -147,11 +147,11 @@ export function SettingsPage() {
 
   const [researchAutoBackfill, setResearchAutoBackfill] = useState(true);
   const [researchConcurrency, setResearchConcurrency] = useState(1);
-  const [researchMaxCompletionTokens, setResearchMaxCompletionTokens] = useState(900);
-  const [researchInputTokenBudget, setResearchInputTokenBudget] = useState(3200);
-  const [researchRequestDelayMs, setResearchRequestDelayMs] = useState(2000);
+  const [researchMaxCompletionTokens, setResearchMaxCompletionTokens] = useState(800);
+  const [researchInputTokenBudget, setResearchInputTokenBudget] = useState(2800);
+  const [researchRequestDelayMs, setResearchRequestDelayMs] = useState(4000);
   const [researchTpmLimit, setResearchTpmLimit] = useState(8000);
-  const [researchOtpmLimit, setResearchOtpmLimit] = useState(2500);
+  const [researchOtpmLimit, setResearchOtpmLimit] = useState(2000);
   const [savingResearchSettings, setSavingResearchSettings] = useState(false);
 
   const [schemaSql, setSchemaSql] = useState('');
@@ -180,11 +180,11 @@ export function SettingsPage() {
     setSupabaseUrl(res.settings.database.supabaseUrl || '');
     setResearchAutoBackfill(res.settings.research_auto_backfill ?? true);
     setResearchConcurrency(res.settings.research_concurrency ?? 1);
-    setResearchMaxCompletionTokens(res.settings.research_max_completion_tokens ?? 900);
-    setResearchInputTokenBudget(res.settings.research_input_token_budget ?? 3200);
-    setResearchRequestDelayMs(res.settings.research_request_delay_ms ?? 2000);
+    setResearchMaxCompletionTokens(res.settings.research_max_completion_tokens ?? 800);
+    setResearchInputTokenBudget(res.settings.research_input_token_budget ?? 2800);
+    setResearchRequestDelayMs(res.settings.research_request_delay_ms ?? 4000);
     setResearchTpmLimit(res.settings.research_tpm_limit ?? 8000);
-    setResearchOtpmLimit(res.settings.research_otpm_limit ?? 2500);
+    setResearchOtpmLimit(res.settings.research_otpm_limit ?? 2000);
   };
 
   useEffect(() => {
@@ -1080,12 +1080,12 @@ export function SettingsPage() {
               step={50}
               value={researchMaxCompletionTokens}
               onChange={(e) =>
-                setResearchMaxCompletionTokens(Math.max(250, Math.min(4096, Number(e.target.value) || 900)))
+                setResearchMaxCompletionTokens(Math.max(250, Math.min(4096, Number(e.target.value) || 800)))
               }
               className="w-full bg-[#060913] border border-slate-800 rounded-lg px-3 py-2 text-white font-mono"
             />
             <p className="text-[11px] text-slate-500 mt-1">
-              Caps generated research JSON length to protect Output Tokens Per Minute (OTPM).
+              Caps generated research JSON length to protect Output Tokens Per Minute (OTPM, default 800).
             </p>
           </div>
 
@@ -1098,12 +1098,12 @@ export function SettingsPage() {
               step={100}
               value={researchInputTokenBudget}
               onChange={(e) =>
-                setResearchInputTokenBudget(Math.max(800, Math.min(12000, Number(e.target.value) || 3200)))
+                setResearchInputTokenBudget(Math.max(800, Math.min(12000, Number(e.target.value) || 2800)))
               }
               className="w-full bg-[#060913] border border-slate-800 rounded-lg px-3 py-2 text-white font-mono"
             />
             <p className="text-[11px] text-slate-500 mt-1">
-              Sanitized Crawl4AI markdown is trimmed to this token ceiling before calling Groq.
+              Sanitized Crawl4AI markdown is trimmed or chunked to this token ceiling before calling Groq (default 2800).
             </p>
           </div>
 
@@ -1121,7 +1121,7 @@ export function SettingsPage() {
               className="w-full bg-[#060913] border border-slate-800 rounded-lg px-3 py-2 text-white font-mono"
             />
             <p className="text-[11px] text-slate-500 mt-1">
-              Minimum spacing between consecutive research calls (default 2000 ms).
+              Minimum spacing between consecutive research calls (default 4000 ms).
             </p>
           </div>
 
@@ -1139,7 +1139,7 @@ export function SettingsPage() {
               className="w-full bg-[#060913] border border-slate-800 rounded-lg px-3 py-2 text-white font-mono"
             />
             <p className="text-[11px] text-slate-500 mt-1">
-              Total estimated tokens per minute tracked per organization before pacing waits.
+              Total estimated tokens per minute tracked per organization before pacing waits (default 8000).
             </p>
           </div>
 
@@ -1152,12 +1152,12 @@ export function SettingsPage() {
               step={250}
               value={researchOtpmLimit}
               onChange={(e) =>
-                setResearchOtpmLimit(Math.max(500, Math.min(100000, Number(e.target.value) || 2500)))
+                setResearchOtpmLimit(Math.max(500, Math.min(100000, Number(e.target.value) || 2000)))
               }
               className="w-full bg-[#060913] border border-slate-800 rounded-lg px-3 py-2 text-white font-mono"
             />
             <p className="text-[11px] text-slate-500 mt-1">
-              Output tokens per minute budget tracked alongside retry-after &amp; header cooldowns.
+              Output tokens per minute budget tracked alongside retry-after &amp; header cooldowns (default 2000).
             </p>
           </div>
         </div>

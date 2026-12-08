@@ -62,3 +62,30 @@ export function sanitizeAndChunkWebsiteMarkdown(
     chunkCount: 1,
   };
 }
+
+export function splitMarkdownIntoResearchChunks(
+  rawMarkdown: string,
+  maxCharsPerChunk = 5800,
+  maxTotalChunks = 3
+): string[] {
+  if (!rawMarkdown) return [];
+  const { cleanedText } = sanitizeAndChunkWebsiteMarkdown(rawMarkdown, maxCharsPerChunk * maxTotalChunks + 500);
+  if (!cleanedText) return [];
+  if (cleanedText.length <= maxCharsPerChunk) return [cleanedText];
+
+  const chunks: string[] = [];
+  let cursor = 0;
+  while (cursor < cleanedText.length && chunks.length < maxTotalChunks) {
+    let end = Math.min(cleanedText.length, cursor + maxCharsPerChunk);
+    if (end < cleanedText.length) {
+      const lastBreak = cleanedText.lastIndexOf('\n', end);
+      if (lastBreak > cursor + Math.floor(maxCharsPerChunk * 0.5)) {
+        end = lastBreak;
+      }
+    }
+    const slice = cleanedText.slice(cursor, end).trim();
+    if (slice) chunks.push(slice);
+    cursor = end;
+  }
+  return chunks;
+}

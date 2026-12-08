@@ -116,16 +116,17 @@ async function processSingleResearchJob(job: ResearchJob): Promise<void> {
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     const classified = classifyAiError(err);
-    const isNetworkTransient =
+    const isRetryable =
       classified.isTransient ||
       classified.status === 'rate_limited' ||
+      classified.isJsonValidation ||
       /fetch failed|ECONNREFUSED|ECONNRESET|ETIMEDOUT|timeout|network/i.test(msg);
 
-    if (isNetworkTransient) {
+    if (isRetryable) {
       const explicitRetryMs = classified.retryAfterMs || 0;
       const isTestMode = process.env.GLIDE_TEST_MODE === '1';
       const baseBackoffMs = isTestMode
-        ? Math.max(200, explicitRetryMs || 400)
+        ? Math.max(150, explicitRetryMs || 250)
         : Math.max(explicitRetryMs, Math.min(8 * 60_000, 12_000 * Math.pow(2, Math.min(4, job.attempts))));
       const jitterMs = isTestMode ? Math.floor(Math.random() * 150) : Math.floor(Math.random() * 4000);
       const nextRetryAt = new Date(Date.now() + baseBackoffMs + jitterMs).toISOString();
@@ -192,8 +193,13 @@ export async function runResearchWorkerCycle(options?: {
 
   if (!options?.skipBackfill && now - lastBackfillAt >= BACKFILL_SWEEP_MS) {
     lastBackfillAt = now;
+    let morePending = false;
     for (const orgId of orgIds) {
-      await db.runResearchBackfill(orgId, 200).catch(() => ({ enqueued: 0, eligibleFound: 0 }));
+      const bfRes = await db.runResearchBackfill(orgId, 200).catch(() => ({ enqueued: 0, eligibleFound: 0 }));
+      if (bfRes.enqueued >= 200) morePending = true;
+    }
+    if (morePending) {
+      lastBackfillAt = 0;
     }
   }
 
@@ -212,7 +218,7 @@ export async function runResearchWorkerCycle(options?: {
     if (freeSlots === 0) continue;
 
     for (let slot = 0; slot < freeSlots; slot++) {
-      const budget = await checkResearchRateBudget(orgId, settings.research_input_token_budget || 3200);
+      const budget = await checkResearchRateBudget(orgId, settings.research_input_token_budget || 2800);
       if (!budget.allowed) {
         if (budget.inCooldown) {
           await emitResearchStats(orgId);

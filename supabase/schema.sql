@@ -413,10 +413,10 @@ CREATE TABLE IF NOT EXISTS application_settings (
   research_worker_paused BOOLEAN NOT NULL DEFAULT FALSE,
   research_auto_backfill BOOLEAN NOT NULL DEFAULT TRUE,
   research_concurrency INTEGER NOT NULL DEFAULT 1,
-  research_max_completion_tokens INTEGER NOT NULL DEFAULT 900,
-  research_input_token_budget INTEGER NOT NULL DEFAULT 3200,
-  research_request_delay_ms INTEGER NOT NULL DEFAULT 2000,
-  research_tpm_limit INTEGER NOT NULL DEFAULT 6000,
+  research_max_completion_tokens INTEGER NOT NULL DEFAULT 800,
+  research_input_token_budget INTEGER NOT NULL DEFAULT 2800,
+  research_request_delay_ms INTEGER NOT NULL DEFAULT 4000,
+  research_tpm_limit INTEGER NOT NULL DEFAULT 8000,
   research_otpm_limit INTEGER NOT NULL DEFAULT 2000,
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );

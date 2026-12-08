@@ -2,12 +2,14 @@ import React, { useEffect, useState } from 'react';
 import {
   AlertTriangle,
   Check,
+  ChevronLeft,
   ChevronRight,
   Copy,
   Pause,
   Play,
   Plus,
   RotateCw,
+  Search,
   Settings2,
   Sparkles,
   Square,
@@ -22,6 +24,7 @@ import type {
   EmailSequenceStep,
   EmailVariation,
   Lead,
+  PaginatedLeadsResponse,
   SafeMailbox,
   ScheduledEmail,
 } from '../types.ts';
@@ -112,9 +115,14 @@ export function CampaignsPage({ refreshSignal }: CampaignsPageProps) {
   });
   const [savingSettings, setSavingSettings] = useState(false);
 
-  // Enroll leads modal
+  // Enroll leads modal (paginated server-side for 50k+ lead support)
   const [showEnrollModal, setShowEnrollModal] = useState(false);
   const [enrollLeadIds, setEnrollLeadIds] = useState<string[]>([]);
+  const [enrollSearch, setEnrollSearch] = useState('');
+  const [enrollPage, setEnrollPage] = useState(1);
+  const [enrollTotal, setEnrollTotal] = useState(0);
+  const [enrollTotalPages, setEnrollTotalPages] = useState(1);
+  const [enrollLoading, setEnrollLoading] = useState(false);
 
   // AI Copywriter & QC Inspector drawer
   const [inspectLead, setInspectLead] = useState<CampaignLeadDetail | null>(null);
@@ -126,17 +134,37 @@ export function CampaignsPage({ refreshSignal }: CampaignsPageProps) {
   const [editBody, setEditBody] = useState('');
   const [copiedVarId, setCopiedVarId] = useState<string | null>(null);
 
+  const loadEnrollLeads = async (targetPage: number, searchTerm: string) => {
+    setEnrollLoading(true);
+    try {
+      const qs = new URLSearchParams({
+        page: String(targetPage),
+        pageSize: '50',
+        search: searchTerm.trim(),
+        sortBy: 'created_at',
+        sortDir: 'desc',
+      });
+      const lRes = await apiFetch<PaginatedLeadsResponse>(`/api/leads?${qs.toString()}`);
+      setAllLeads(lRes.leads);
+      setEnrollPage(lRes.page);
+      setEnrollTotal(lRes.total);
+      setEnrollTotalPages(lRes.totalPages);
+    } catch (err) {
+      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Failed to load leads.' });
+    } finally {
+      setEnrollLoading(false);
+    }
+  };
+
   const loadList = async () => {
     setLoading(true);
     try {
-      const [cRes, mRes, lRes] = await Promise.all([
+      const [cRes, mRes] = await Promise.all([
         apiFetch<{ campaigns: Campaign[] }>('/api/campaigns'),
         apiFetch<{ mailboxes: SafeMailbox[] }>('/api/mailboxes'),
-        apiFetch<{ leads: Lead[] }>('/api/leads'),
       ]);
       setCampaigns(cRes.campaigns);
       setMailboxes(mRes.mailboxes);
-      setAllLeads(lRes.leads);
       if (cRes.campaigns.length > 0 && !selectedCampaignId) {
         setSelectedCampaignId(cRes.campaigns[0].id);
       }
@@ -178,6 +206,14 @@ export function CampaignsPage({ refreshSignal }: CampaignsPageProps) {
   useEffect(() => {
     if (selectedCampaignId) loadDetail(selectedCampaignId);
   }, [selectedCampaignId]);
+
+  useEffect(() => {
+    if (!showEnrollModal) return;
+    const handle = setTimeout(() => {
+      loadEnrollLeads(1, enrollSearch);
+    }, 200);
+    return () => clearTimeout(handle);
+  }, [showEnrollModal, enrollSearch]);
 
   const handleCreateCampaign = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -596,7 +632,11 @@ export function CampaignsPage({ refreshSignal }: CampaignsPageProps) {
                 <span>Autonomous Controls</span>
               </button>
               <button
-                onClick={() => setShowEnrollModal(true)}
+                onClick={() => {
+                  setEnrollSearch('');
+                  setEnrollPage(1);
+                  setShowEnrollModal(true);
+                }}
                 className="px-3 py-2 text-xs font-medium bg-blue-600 hover:bg-blue-500 text-white rounded-lg whitespace-nowrap"
               >
                 + Enroll Leads
@@ -1351,51 +1391,94 @@ export function CampaignsPage({ refreshSignal }: CampaignsPageProps) {
                 <X className="w-4 h-4" />
               </button>
             </div>
-            <div className="max-h-72 overflow-y-auto divide-y divide-slate-800/60 border border-slate-800 rounded-lg">
-              {allLeads.map((l) => {
-                const already = detailData.campaignLeads.some((cl) => cl.lead_id === l.id);
-                return (
-                  <label
-                    key={l.id}
-                    className={`flex items-center justify-between px-3 py-2.5 text-xs ${
-                      already ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer hover:bg-slate-900/50'
-                    }`}
-                  >
-                    <div className="flex items-center gap-2.5">
-                      <input
-                        type="checkbox"
-                        disabled={already}
-                        checked={already || enrollLeadIds.includes(l.id)}
-                        onChange={() =>
-                          setEnrollLeadIds((prev) =>
-                            prev.includes(l.id) ? prev.filter((x) => x !== l.id) : [...prev, l.id]
-                          )
-                        }
-                      />
-                      <div>
-                        <div className="text-slate-200">{l.company_name || l.email}</div>
-                        <div className="text-slate-500 font-mono text-[11px]">{l.email}</div>
-                      </div>
-                    </div>
-                    <span className="text-slate-400 capitalize">{already ? 'Enrolled' : l.research_status}</span>
-                  </label>
-                );
-              })}
+            <div className="flex items-center gap-2">
+              <div className="relative flex-1">
+                <Search className="w-3.5 h-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  value={enrollSearch}
+                  onChange={(e) => setEnrollSearch(e.target.value)}
+                  placeholder="Search leads by name, email, company, website..."
+                  className="w-full bg-[#060913] border border-slate-800 rounded-lg pl-8 pr-3 py-2 text-xs text-white"
+                />
+              </div>
+              <span className="text-[11px] font-mono text-slate-400 whitespace-nowrap">
+                {enrollTotal.toLocaleString()} total
+              </span>
             </div>
-            <div className="flex justify-end gap-3">
-              <button
-                onClick={() => setShowEnrollModal(false)}
-                className="px-4 py-2 text-xs bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg"
-              >
-                Cancel
-              </button>
-              <button
-                disabled={enrollLeadIds.length === 0}
-                onClick={handleEnrollLeads}
-                className="px-4 py-2 text-xs font-medium bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white rounded-lg"
-              >
-                Enroll {enrollLeadIds.length} Lead(s)
-              </button>
+            <div className="max-h-72 overflow-y-auto divide-y divide-slate-800/60 border border-slate-800 rounded-lg">
+              {enrollLoading ? (
+                <div className="py-10 text-center text-xs text-slate-400">Loading leads...</div>
+              ) : allLeads.length === 0 ? (
+                <div className="py-10 text-center text-xs text-slate-500">No leads match this search.</div>
+              ) : (
+                allLeads.map((l) => {
+                  const already = detailData.campaignLeads.some((cl) => cl.lead_id === l.id);
+                  return (
+                    <label
+                      key={l.id}
+                      className={`flex items-center justify-between px-3 py-2.5 text-xs ${
+                        already ? 'opacity-40 cursor-not-allowed' : 'cursor-pointer hover:bg-slate-900/50'
+                      }`}
+                    >
+                      <div className="flex items-center gap-2.5">
+                        <input
+                          type="checkbox"
+                          disabled={already}
+                          checked={already || enrollLeadIds.includes(l.id)}
+                          onChange={() =>
+                            setEnrollLeadIds((prev) =>
+                              prev.includes(l.id) ? prev.filter((x) => x !== l.id) : [...prev, l.id]
+                            )
+                          }
+                        />
+                        <div>
+                          <div className="text-slate-200">{l.company_name || l.email}</div>
+                          <div className="text-slate-500 font-mono text-[11px]">{l.email}</div>
+                        </div>
+                      </div>
+                      <span className="text-slate-400 capitalize">{already ? 'Enrolled' : l.research_status}</span>
+                    </label>
+                  );
+                })
+              )}
+            </div>
+            <div className="flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2 text-xs text-slate-400">
+                <button
+                  type="button"
+                  disabled={enrollLoading || enrollPage <= 1}
+                  onClick={() => loadEnrollLeads(enrollPage - 1, enrollSearch)}
+                  className="p-1.5 rounded bg-slate-900 border border-slate-800 disabled:opacity-40 text-slate-300"
+                >
+                  <ChevronLeft className="w-3.5 h-3.5" />
+                </button>
+                <span className="font-mono text-[11px]">
+                  Page {enrollPage} / {enrollTotalPages}
+                </span>
+                <button
+                  type="button"
+                  disabled={enrollLoading || enrollPage >= enrollTotalPages}
+                  onClick={() => loadEnrollLeads(enrollPage + 1, enrollSearch)}
+                  className="p-1.5 rounded bg-slate-900 border border-slate-800 disabled:opacity-40 text-slate-300"
+                >
+                  <ChevronRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+              <div className="flex justify-end gap-3">
+                <button
+                  onClick={() => setShowEnrollModal(false)}
+                  className="px-4 py-2 text-xs bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg"
+                >
+                  Cancel
+                </button>
+                <button
+                  disabled={enrollLeadIds.length === 0}
+                  onClick={handleEnrollLeads}
+                  className="px-4 py-2 text-xs font-medium bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white rounded-lg"
+                >
+                  Enroll {enrollLeadIds.length} Lead(s)
+                </button>
+              </div>
             </div>
           </div>
         </div>

@@ -1,7 +1,7 @@
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { decryptSecret } from './crypto.ts';
 import { db, getSupabaseClient } from './db.ts';
-import { estimateTokens, sanitizeAndChunkWebsiteMarkdown } from './research-sanitize.ts';
+import { estimateTokens, sanitizeAndChunkWebsiteMarkdown, splitMarkdownIntoResearchChunks } from './research-sanitize.ts';
 import type {
   AgentKeyPoolMode,
   AgentProviderSetting,
@@ -47,7 +47,7 @@ export const SUGGESTED_MODELS_BY_PROVIDER: Record<AIProvider, string[]> = {
   openai: ['gpt-4o-mini', 'gpt-4o', 'gpt-4.1-mini', 'gpt-4.1', 'o4-mini'],
   anthropic: ['claude-sonnet-4-5', 'claude-3-5-haiku-latest', 'claude-opus-4-1'],
   openrouter: ['openai/gpt-4o-mini', 'anthropic/claude-3.5-sonnet', 'google/gemini-2.5-flash', 'meta-llama/llama-3.3-70b-instruct'],
-  groq: ['llama-3.3-70b-versatile', 'llama-3.1-8b-instant', 'mixtral-8x7b-32768'],
+  groq: ['openai/gpt-oss-120b', 'openai/gpt-oss-20b', 'llama-3.3-70b-versatile', 'llama-3.1-8b-instant', 'mixtral-8x7b-32768'],
   deepseek: ['deepseek-chat', 'deepseek-reasoner'],
   custom: [],
 };
@@ -96,6 +96,7 @@ export function normalizeBaseUrl(provider: AIProvider, rawBaseUrl?: string): str
 export function inferProviderFromModel(model: string): AIProvider | null {
   const m = model.trim().toLowerCase();
   if (!m) return null;
+  if (m.startsWith('openai/gpt-oss')) return 'groq';
   if (m.includes('/')) return 'openrouter';
   if (m.startsWith('gemini')) return 'gemini';
   if (m.startsWith('claude')) return 'anthropic';
@@ -268,11 +269,28 @@ export class HttpStatusError extends Error {
   status: number;
   retryAfterMs?: number;
   isRateLimit?: boolean;
-  constructor(status: number, message: string, options?: { retryAfterMs?: number; isRateLimit?: boolean }) {
+  rawOutput?: string;
+  constructor(
+    status: number,
+    message: string,
+    options?: { retryAfterMs?: number; isRateLimit?: boolean; rawOutput?: string }
+  ) {
     super(message);
     this.status = status;
     this.retryAfterMs = options?.retryAfterMs;
     this.isRateLimit = options?.isRateLimit;
+    this.rawOutput = options?.rawOutput;
+  }
+}
+
+export class JsonValidationError extends Error {
+  rawOutput: string;
+  code: string;
+  constructor(message: string, options?: { rawOutput?: string; code?: string }) {
+    super(message);
+    this.name = 'JsonValidationError';
+    this.rawOutput = options?.rawOutput || '';
+    this.code = options?.code || 'json_validate_failed';
   }
 }
 
@@ -382,7 +400,8 @@ export function setOrganizationRateCooldown(
 
 export async function checkResearchRateBudget(
   organizationId: string,
-  estimatedInputTokens = 2800
+  estimatedInputTokens = 2800,
+  estimatedOutputTokens?: number
 ): Promise<{
   allowed: boolean;
   waitMs: number;
@@ -398,16 +417,27 @@ export async function checkResearchRateBudget(
   const state = getOrgRateState(organizationId);
   const now = Date.now();
 
-  const tpmLimit = Math.max(1000, settings.research_tpm_limit || 8000);
-  const otpmLimit = Math.max(500, settings.research_otpm_limit || 2500);
-  const pacingDelayMs = Math.max(0, settings.research_request_delay_ms ?? 2000);
-  const reservedOutputTokens = Math.max(250, settings.research_max_completion_tokens || 900);
+  const runtime = await getAgentRuntime(organizationId, 'research').catch(() => null);
+  const modelLower = (runtime?.model || '').toLowerCase();
+  const isGptOss = modelLower.includes('gpt-oss');
+
+  const tpmLimit = isGptOss
+    ? Math.min(8000, Math.max(1000, settings.research_tpm_limit || 8000))
+    : Math.max(1000, settings.research_tpm_limit || 8000);
+  const otpmLimit = isGptOss
+    ? Math.min(2000, Math.max(500, settings.research_otpm_limit || 2000))
+    : Math.max(500, settings.research_otpm_limit || 2000);
+  const pacingDelayMs = Math.max(0, settings.research_request_delay_ms ?? 4000);
+  const configuredOut = Math.max(250, settings.research_max_completion_tokens || 800);
+  const reservedOutputTokens = estimatedOutputTokens !== undefined
+    ? Math.max(50, estimatedOutputTokens)
+    : isGptOss
+    ? Math.min(800, configuredOut)
+    : configuredOut;
 
   const tpmUsed60s = state.entries.reduce((acc, e) => acc + e.inputTokens + e.outputTokens, 0);
   const otpmUsed60s = state.entries.reduce((acc, e) => acc + e.outputTokens, 0);
 
-  // Check DB persisted key cooldowns for research agent provider
-  const runtime = await getAgentRuntime(organizationId, 'research').catch(() => null);
   let activePoolAvailable = true;
   let dbEarliestRecoveryMs = 0;
 
@@ -428,7 +458,6 @@ export async function checkResearchRateBudget(
     }
   }
 
-  // Only block at org-cooldown level if no other key in pool is available OR explicit org cooldown is active
   if (!activePoolAvailable) {
     const waitMs = Math.max(1500, dbEarliestRecoveryMs);
     return {
@@ -462,7 +491,7 @@ export async function checkResearchRateBudget(
   // Rolling 60s TPM / OTPM budget check
   if (state.entries.length > 0 && tpmUsed60s + estimatedInputTokens + reservedOutputTokens > tpmLimit) {
     const oldest = state.entries[0];
-    const waitMs = Math.max(1000, oldest.ts + 60_500 - now);
+    const waitMs = Math.max(500, oldest.ts + 60_500 - now);
     return {
       allowed: false,
       waitMs,
@@ -478,7 +507,7 @@ export async function checkResearchRateBudget(
 
   if (state.entries.length > 0 && otpmUsed60s + reservedOutputTokens > otpmLimit) {
     const oldest = state.entries[0];
-    const waitMs = Math.max(1000, oldest.ts + 60_500 - now);
+    const waitMs = Math.max(500, oldest.ts + 60_500 - now);
     return {
       allowed: false,
       waitMs,
@@ -521,6 +550,32 @@ export async function checkResearchRateBudget(
     inCooldown: false,
     cooldownUntil: null,
   };
+}
+
+export async function waitForResearchRateBudget(
+  organizationId: string,
+  estimatedInputTokens: number,
+  estimatedOutputTokens: number,
+  maxInlineWaitMs = 15_000
+): Promise<void> {
+  const deadline = Date.now() + maxInlineWaitMs;
+  while (true) {
+    const budget = await checkResearchRateBudget(
+      organizationId,
+      estimatedInputTokens,
+      estimatedOutputTokens
+    );
+    if (budget.allowed) return;
+
+    const remainingInline = deadline - Date.now();
+    if (budget.waitMs > remainingInline) {
+      throw new HttpStatusError(429, budget.reason, {
+        retryAfterMs: budget.waitMs,
+        isRateLimit: true,
+      });
+    }
+    await new Promise((r) => setTimeout(r, Math.max(50, Math.min(budget.waitMs, remainingInline))));
+  }
 }
 
 export async function getResearchRateLimitStatus(organizationId: string): Promise<{
@@ -597,6 +652,7 @@ export function classifyAiError(err: unknown): {
   httpStatus: number | null;
   isTransient: boolean;
   isAuthError: boolean;
+  isJsonValidation?: boolean;
   retryAfterMs?: number;
   message: string;
 } {
@@ -676,11 +732,26 @@ export function classifyAiError(err: unknown): {
     };
   }
 
+  if (
+    err instanceof JsonValidationError ||
+    /json_validate_failed|Invalid research JSON|did not return valid JSON|truncated at max_completion_tokens/i.test(msg)
+  ) {
+    return {
+      status: 'error',
+      httpStatus: Number.isFinite(statusProp) ? statusProp : 422,
+      isTransient: true,
+      isAuthError: false,
+      isJsonValidation: true,
+      message: msg,
+    };
+  }
+
   return {
     status: 'error',
     httpStatus: Number.isFinite(statusProp) ? statusProp : null,
     isTransient: false,
     isAuthError: false,
+    isJsonValidation: false,
     message: msg,
   };
 }
@@ -870,27 +941,206 @@ async function resolveCandidates(
   };
 }
 
-function parseJsonFromModelText(raw: string): Record<string, unknown> {
+export function parseAndRepairTruncatedJson(raw: string): Record<string, unknown> {
   const trimmed = raw.trim();
-  if (!trimmed) return {};
-  try {
-    return JSON.parse(trimmed) as Record<string, unknown>;
-  } catch {
-    const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
-    if (fenced && fenced[1]) {
-      try {
-        return JSON.parse(fenced[1].trim()) as Record<string, unknown>;
-      } catch {
-        // continue
+  if (!trimmed) {
+    throw new JsonValidationError('json_validate_failed: Model returned empty output', { rawOutput: raw });
+  }
+
+  const tryParseObj = (candidate: string): Record<string, unknown> | null => {
+    try {
+      const val = JSON.parse(candidate) as unknown;
+      if (val && typeof val === 'object' && !Array.isArray(val)) {
+        return val as Record<string, unknown>;
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  };
+
+  const direct = tryParseObj(trimmed);
+  if (direct) return direct;
+
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)(?:```|$)/i);
+  const working = (fenced?.[1] || trimmed).trim();
+  const fencedParsed = tryParseObj(working);
+  if (fencedParsed) return fencedParsed;
+
+  const firstBrace = working.indexOf('{');
+  if (firstBrace === -1) {
+    throw new JsonValidationError(`json_validate_failed: Model did not return JSON object: ${trimmed.slice(0, 160)}`, {
+      rawOutput: raw,
+    });
+  }
+
+  const lastBrace = working.lastIndexOf('}');
+  if (lastBrace > firstBrace) {
+    const sliced = tryParseObj(working.slice(firstBrace, lastBrace + 1));
+    if (sliced) return sliced;
+  }
+
+  // Safely attempt structural bracket closure on truncated JSON (never fabricates fields)
+  const slice = working.slice(firstBrace);
+  const stack: string[] = [];
+  let inString = false;
+  let escaped = false;
+  let output = '';
+
+  for (let i = 0; i < slice.length; i++) {
+    const ch = slice[i];
+    output += ch;
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && inString) {
+      escaped = true;
+      continue;
+    }
+    if (ch === '"') {
+      inString = !inString;
+      continue;
+    }
+    if (!inString) {
+      if (ch === '{') stack.push('}');
+      else if (ch === '[') stack.push(']');
+      else if (ch === '}' || ch === ']') {
+        if (stack[stack.length - 1] === ch) stack.pop();
       }
     }
-    const firstBrace = trimmed.indexOf('{');
-    const lastBrace = trimmed.lastIndexOf('}');
-    if (firstBrace !== -1 && lastBrace > firstBrace) {
-      return JSON.parse(trimmed.slice(firstBrace, lastBrace + 1)) as Record<string, unknown>;
-    }
-    throw new Error(`Model did not return valid JSON: ${trimmed.slice(0, 180)}`);
   }
+
+  if (escaped) output = output.slice(0, -1);
+  if (inString) output += '"';
+
+  // Trim dangling key-value colon or trailing comma before closing brackets
+  output = output.replace(/,\s*"[^"]*"\s*:\s*$/s, '');
+  output = output.replace(/,\s*"[^"]*"\s*$/s, '');
+  output = output.replace(/,\s*$/s, '');
+  output = output.replace(/:\s*$/s, ': null');
+
+  while (stack.length > 0) {
+    output += stack.pop();
+  }
+
+  const repaired = tryParseObj(output);
+  if (repaired) return repaired;
+
+  throw new JsonValidationError(`json_validate_failed: Unrecoverable malformed/truncated JSON: ${trimmed.slice(0, 160)}`, {
+    rawOutput: raw,
+  });
+}
+
+function parseJsonFromModelText(raw: string): Record<string, unknown> {
+  return parseAndRepairTruncatedJson(raw);
+}
+
+export function validateResearchPayload(
+  parsed: unknown
+):
+  | {
+      valid: true;
+      data: {
+        company_overview: string;
+        main_services: string[];
+        target_audience: string;
+        business_positioning: string;
+        website_observations: string[];
+        operational_challenges: string[];
+        bottleneck_hypotheses: string[];
+        opportunities: string[];
+        personalization_angles: string[];
+        recommended_framework: VariantCode;
+        recommended_reason: string;
+        verified_facts: string[];
+        unknown_fields: string[];
+        confidence_score: number;
+      };
+    }
+  | { valid: false; errors: string[] } {
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { valid: false, errors: ['Response root must be a JSON object'] };
+  }
+  const obj = parsed as Record<string, unknown>;
+  const errors: string[] = [];
+
+  const reqStr = (key: string, minLen: number): string => {
+    const val = obj[key];
+    if (typeof val !== 'string' || val.trim().length < minLen) {
+      errors.push(`${key} must be a non-empty string (>= ${minLen} chars)`);
+      return '';
+    }
+    return val.trim();
+  };
+
+  const reqStrArray = (key: string, minItems = 0): string[] => {
+    const val = obj[key];
+    if (!Array.isArray(val)) {
+      errors.push(`${key} must be an array of strings`);
+      return [];
+    }
+    const items: string[] = [];
+    for (const item of val) {
+      if (typeof item !== 'string') {
+        errors.push(`${key} must contain only strings`);
+        return [];
+      }
+      const trimmed = item.trim();
+      if (trimmed) items.push(trimmed);
+    }
+    if (items.length < minItems) {
+      errors.push(`${key} must contain at least ${minItems} item(s)`);
+    }
+    return items;
+  };
+
+  const company_overview = reqStr('company_overview', 8);
+  const main_services = reqStrArray('main_services', 1);
+  const target_audience = reqStr('target_audience', 2);
+  const business_positioning = reqStr('business_positioning', 2);
+  const website_observations = reqStrArray('website_observations', 0);
+  const operational_challenges = reqStrArray('operational_challenges', 0);
+  const bottleneck_hypotheses = reqStrArray('bottleneck_hypotheses', 0);
+  const opportunities = reqStrArray('opportunities', 0);
+  const personalization_angles = reqStrArray('personalization_angles', 0);
+
+  const fwRaw = typeof obj.recommended_framework === 'string' ? obj.recommended_framework.trim().toUpperCase() : '';
+  if (fwRaw !== 'A' && fwRaw !== 'B' && fwRaw !== 'C') {
+    errors.push("recommended_framework must be 'A', 'B', or 'C'");
+  }
+  const recommended_reason = reqStr('recommended_reason', 5);
+  const verified_facts = reqStrArray('verified_facts', 1);
+  const unknown_fields = reqStrArray('unknown_fields', 0);
+
+  const rawScore = typeof obj.confidence_score === 'string' ? Number(obj.confidence_score) : obj.confidence_score;
+  if (typeof rawScore !== 'number' || !Number.isFinite(rawScore) || rawScore < 0 || rawScore > 100) {
+    errors.push('confidence_score must be a number between 0 and 100');
+  }
+
+  if (errors.length > 0) {
+    return { valid: false, errors };
+  }
+
+  return {
+    valid: true,
+    data: {
+      company_overview,
+      main_services,
+      target_audience,
+      business_positioning,
+      website_observations,
+      operational_challenges,
+      bottleneck_hypotheses,
+      opportunities,
+      personalization_angles,
+      recommended_framework: fwRaw as VariantCode,
+      recommended_reason,
+      verified_facts,
+      unknown_fields,
+      confidence_score: Math.round(rawScore as number),
+    },
+  };
 }
 
 function mapThinkingLevel(level: string | undefined, model: string): ThinkingLevel | undefined {
@@ -953,6 +1203,7 @@ async function invokeOpenAICompatibleModel(
     responseFormat: 'json' | 'text';
     jsonSchemaHint?: string;
     organizationId?: string;
+    trackResearchRateUsage?: boolean;
   }
 ): Promise<string> {
   if (!candidate.baseUrl) {
@@ -974,8 +1225,11 @@ async function invokeOpenAICompatibleModel(
   }
 
   const configuredMaxTokens = params.maxCompletionTokens
-    ? Math.max(250, Math.min(4096, params.maxCompletionTokens))
+    ? Math.max(150, Math.min(4096, params.maxCompletionTokens))
     : 2048;
+
+  const isGroqGptOss =
+    candidate.provider === 'groq' && params.model.trim().toLowerCase().includes('gpt-oss');
 
   const sendOnce = async (useResponseFormat: boolean, currentPrompt = params.prompt, maxTokens = configuredMaxTokens) => {
     const body: Record<string, unknown> = {
@@ -986,6 +1240,9 @@ async function invokeOpenAICompatibleModel(
         { role: 'user', content: currentPrompt },
       ],
     };
+    if (isGroqGptOss) {
+      body.reasoning_effort = 'low';
+    }
     if (params.temperature !== undefined && !/^o[134]/i.test(params.model)) {
       body.temperature = params.temperature;
     }
@@ -1009,6 +1266,13 @@ async function invokeOpenAICompatibleModel(
         res.status === 413 ||
         /413|too large|TPM|OTPM|tokens per minute|output tokens per minute/i.test(txt)
       ) {
+        if (params.organizationId && params.trackResearchRateUsage) {
+          recordOrganizationTokenUsage(
+            params.organizationId,
+            estimateTokens(`${systemText}\n${currentPrompt}`),
+            0
+          );
+        }
         throw new HttpStatusError(
           413,
           `${candidate.provider} 413 Request Too Large / TPM/OTPM limit exceeded: ${txt.slice(0, 220)}`,
@@ -1021,8 +1285,25 @@ async function invokeOpenAICompatibleModel(
           isRateLimit: true,
         });
       }
-      if (res.status === 400 && /json_validate_failed|max completion tokens reached/i.test(txt)) {
-        throw new HttpStatusError(400, `${candidate.provider} JSON validation / token limit exceeded: ${txt.slice(0, 200)}`);
+      if (res.status === 400 && /json_validate_failed|failed_generation|max completion tokens reached/i.test(txt)) {
+        let failedGen = '';
+        try {
+          const parsedErr = JSON.parse(txt) as { error?: { failed_generation?: string } };
+          failedGen = parsedErr?.error?.failed_generation || '';
+        } catch {
+          failedGen = '';
+        }
+        if (params.organizationId && params.trackResearchRateUsage) {
+          recordOrganizationTokenUsage(
+            params.organizationId,
+            estimateTokens(`${systemText}\n${currentPrompt}`),
+            failedGen ? estimateTokens(failedGen) : 250
+          );
+        }
+        throw new JsonValidationError(
+          `json_validate_failed (${candidate.provider}/${params.model}): ${txt.slice(0, 200)}`,
+          { rawOutput: failedGen }
+        );
       }
       throw new HttpStatusError(res.status, `${candidate.provider} returned ${res.status}: ${txt.slice(0, 260)}`, {
         retryAfterMs: msgRetryMs,
@@ -1040,24 +1321,30 @@ async function invokeOpenAICompatibleModel(
       };
     };
 
-    if (params.organizationId) {
+    if (params.organizationId && params.trackResearchRateUsage) {
       const inTok = json.usage?.prompt_tokens ?? estimateTokens(`${systemText}\n${currentPrompt}`);
-      const outTok = json.usage?.completion_tokens ?? 450;
+      const outTok = json.usage?.completion_tokens ?? 350;
       recordOrganizationTokenUsage(params.organizationId, inTok, outTok);
     }
 
     const choice = json.choices?.[0];
     const content = choice?.message?.content;
-    if (choice?.finish_reason === 'length') {
-      throw new HttpStatusError(400, 'Model reached max_completion_tokens before completing JSON generation.');
-    }
 
     let textContent = '';
     if (typeof content === 'string') textContent = content;
     else if (Array.isArray(content)) textContent = content.map((p) => p.text || '').join('\n');
 
+    if (choice?.finish_reason === 'length') {
+      if (params.responseFormat === 'json') {
+        throw new JsonValidationError('json_validate_failed: Model reached max_completion_tokens before completing JSON.', {
+          rawOutput: textContent,
+          code: 'truncated_json',
+        });
+      }
+    }
+
     if (params.responseFormat === 'json') {
-      parseJsonFromModelText(textContent);
+      parseAndRepairTruncatedJson(textContent);
     }
 
     return textContent;
@@ -1066,23 +1353,6 @@ async function invokeOpenAICompatibleModel(
   try {
     return await sendOnce(params.responseFormat === 'json', params.prompt, configuredMaxTokens);
   } catch (err) {
-    // Do NOT blindly retry 413/429 inside sendOnce with larger completion tokens; let rate limiter rotate keys or enter backoff cooldown!
-    if (err instanceof HttpStatusError && (err.status === 413 || err.status === 429)) {
-      throw err;
-    }
-    if (err instanceof HttpStatusError && err.status === 400 && /json_validate_failed|max completion tokens|incomplete/i.test(err.message)) {
-      const reducedPrompt = params.prompt.slice(0, Math.floor(params.prompt.length * 0.72));
-      const bumpTokens = params.maxCompletionTokens
-        ? Math.min(params.maxCompletionTokens + 250, 1500)
-        : 3072;
-      console.warn(`[AI] Caught JSON generation limit error. Retrying once with shorter prompt and ${bumpTokens} tokens.`);
-      return await sendOnce(params.responseFormat === 'json', reducedPrompt, bumpTokens);
-    }
-    if (params.responseFormat === 'json' && err instanceof Error && /did not return valid JSON|Unexpected token/i.test(err.message)) {
-      const reducedPrompt = params.prompt.slice(0, Math.floor(params.prompt.length * 0.75));
-      console.warn(`[AI] JSON parse failed. Retrying once with concise prompt.`);
-      return await sendOnce(params.responseFormat === 'json', reducedPrompt, configuredMaxTokens);
-    }
     if (
       params.responseFormat === 'json' &&
       err instanceof HttpStatusError &&
@@ -1106,6 +1376,7 @@ async function invokeAnthropicModel(
     responseFormat: 'json' | 'text';
     jsonSchemaHint?: string;
     organizationId?: string;
+    trackResearchRateUsage?: boolean;
   }
 ): Promise<string> {
   const base = (candidate.baseUrl || PROVIDER_DEFAULT_BASE_URLS.anthropic).replace(/\/+$/, '');
@@ -1149,7 +1420,7 @@ async function invokeAnthropicModel(
     content?: Array<{ type?: string; text?: string }>;
     usage?: { input_tokens?: number; output_tokens?: number };
   };
-  if (params.organizationId) {
+  if (params.organizationId && params.trackResearchRateUsage) {
     recordOrganizationTokenUsage(
       params.organizationId,
       json.usage?.input_tokens ?? estimateTokens(`${systemText}\n${params.prompt}`),
@@ -1377,6 +1648,11 @@ async function executeAiWithRotationMeta<T>(input: {
         prompt: input.testPayload.prompt,
         systemInstruction: input.testPayload.systemInstruction,
       });
+      if (input.agentSlug === 'research') {
+        const inTok = estimateTokens(`${input.testPayload.systemInstruction}\n${input.testPayload.prompt}`);
+        const outTok = estimateTokens(String(mocked || ''));
+        recordOrganizationTokenUsage(input.organizationId, inTok, outTok);
+      }
       return {
         result: mocked as unknown as T,
         usedKeyName: 'test-mock-key',
@@ -1459,6 +1735,7 @@ async function dispatchProviderModel(
     geminiSchema?: unknown;
     jsonSchemaHint?: string;
     organizationId?: string;
+    trackResearchRateUsage?: boolean;
   }
 ): Promise<string> {
   if (candidate.provider === 'gemini') {
@@ -2169,6 +2446,12 @@ async function getAgentRuntime(organizationId: string, slug: AgentSlug) {
   };
 }
 
+function compactResearchSystemInstruction(raw: string): string {
+  const cleaned = raw.replace(/\s+/g, ' ').trim();
+  if (estimateTokens(cleaned) <= 240) return raw.trim();
+  return `B2B Prospect Research Analyst for GLIDE Media (24/7 call answering, missed-call text-back, website chat, automated booking). Never invent facts; separate verified facts from bottleneck hypotheses; put unverified items in unknown_fields. Recommend framework A (bottleneck audit), B (high-volume emergency 24/7 speed-to-lead), or C (thin site/short question).`;
+}
+
 export async function runResearchAnalysisWithMeta(
   organizationId: string,
   lead: Lead,
@@ -2184,137 +2467,293 @@ export async function runResearchAnalysisWithMeta(
     db.getSettings(organizationId),
   ]);
 
-  const inputTokenBudget = Math.max(800, Math.min(12000, settings.research_input_token_budget || 3200));
-  const maxCompletionTokens = Math.max(250, Math.min(4096, settings.research_max_completion_tokens || 900));
+  const effectiveProvider =
+    runtime.provider && runtime.provider !== 'auto'
+      ? runtime.provider
+      : inferProviderFromModel(runtime.model) || 'gemini';
+  const isGroq = effectiveProvider === 'groq';
 
-  const schemaHint = `{
-  "company_overview": "string",
-  "main_services": ["string"],
-  "target_audience": "string",
-  "business_positioning": "string",
-  "website_observations": ["string"],
-  "operational_challenges": ["string"],
-  "bottleneck_hypotheses": ["string"],
-  "opportunities": ["string"],
-  "personalization_angles": ["string"],
-  "recommended_framework": "A" | "B" | "C",
-  "recommended_reason": "string",
-  "verified_facts": ["string"],
-  "unknown_fields": ["string"],
-  "confidence_score": 0..100
-}`;
+  const inputTokenBudget = isGroq
+    ? Math.min(2800, Math.max(800, settings.research_input_token_budget || 2800))
+    : Math.max(800, Math.min(12000, settings.research_input_token_budget || 2800));
+  const maxCompletionTokens = isGroq
+    ? Math.min(800, Math.max(250, settings.research_max_completion_tokens || 800))
+    : Math.max(250, Math.min(4096, settings.research_max_completion_tokens || 800));
 
-  const overheadTokens = estimateTokens(runtime.systemInstruction) + estimateTokens(schemaHint) + 320;
-  const contentTokenBudget = Math.max(450, inputTokenBudget - overheadTokens);
-  const contentCharLimit = Math.floor(contentTokenBudget * 3.5);
-  const { cleanedText: budgetedMarkdown } = sanitizeAndChunkWebsiteMarkdown(extractedMarkdown, contentCharLimit);
+  const systemInstruction = isGroq
+    ? compactResearchSystemInstruction(runtime.systemInstruction)
+    : runtime.systemInstruction;
 
-  const prompt = `Analyze this prospect using ONLY the verified lead info and crawled website pages below.
-Keep strings concise and scannable so the complete JSON fits comfortably within ${maxCompletionTokens} completion tokens.
-Do not invent services, team sizes, or website features not present in the source pages. Mark unconfirmed items in unknown_fields.
+  const schemaHint = `{"company_overview":"string","main_services":["string"],"target_audience":"string","business_positioning":"string","website_observations":["string"],"operational_challenges":["string"],"bottleneck_hypotheses":["string"],"opportunities":["string"],"personalization_angles":["string"],"recommended_framework":"A|B|C","recommended_reason":"string","verified_facts":["string"],"unknown_fields":["string"],"confidence_score":0}`;
 
-PROSPECT LEAD RECORD:
-- Company: ${lead.company_name || 'Unknown'}
-- Contact: ${lead.first_name} ${lead.last_name} (${lead.email})
-- Industry: ${lead.industry || 'Unknown'}
-- Location: ${lead.location || 'Unknown'}, ${lead.country}
-- Website: ${lead.website}
-- Notes: ${lead.custom_notes || 'None'}
+  const compactNotes = lead.custom_notes ? lead.custom_notes.trim().slice(0, 100) : '';
+  const leadBlock = [
+    `Company: ${lead.company_name || 'Unknown'}`,
+    `Industry: ${lead.industry || 'Unknown'}`,
+    `Location: ${[lead.location, lead.country].filter(Boolean).join(', ') || 'Unknown'}`,
+    `Website: ${lead.website}`,
+    compactNotes ? `Notes: ${compactNotes}` : '',
+    `URLs: ${sourceUrls.slice(0, 3).join(', ')}`,
+  ]
+    .filter(Boolean)
+    .join('\n');
 
-CRAWLED SOURCE URLS:
-${sourceUrls.slice(0, 6).join('\n')}
+  const promptPrefix = `Analyze prospect using ONLY verified data below. Keep JSON concise (<= ${maxCompletionTokens} tokens).\n\nLEAD:\n${leadBlock}\n\nCONTENT:\n`;
+  const overheadTokens =
+    estimateTokens(systemInstruction) +
+    estimateTokens(schemaHint) +
+    estimateTokens(promptPrefix) +
+    65;
+  const contentTokenBudget = Math.max(400, inputTokenBudget - overheadTokens);
+  const contentCharBudget = Math.floor(contentTokenBudget * 3.35);
 
-EXTRACTED WEBSITE CONTENT:
-${budgetedMarkdown}`;
+  const fullSanitized = sanitizeAndChunkWebsiteMarkdown(extractedMarkdown, contentCharBudget * 3 + 500);
+  let analysisInputContent = fullSanitized.cleanedText;
 
-  const out = await executeAiWithRotationMeta({
-    organizationId,
-    agentSlug: 'research',
-    primaryProvider: runtime.provider,
-    primaryModel: runtime.model,
-    fallbackProvider: runtime.fallbackProvider,
-    fallbackModel: runtime.fallbackModel,
-    keyPoolMode: runtime.keyPoolMode,
-    assignedKeyIds: runtime.assignedKeyIds,
-    maxRetries: runtime.maxRetries,
-    retryBackoffMs: runtime.retryBackoffMs,
-    operation: 'research_analysis',
-    testPayload: { prompt, systemInstruction: runtime.systemInstruction },
-    fn: (candidate, activeModel) =>
-      dispatchProviderModel(candidate, {
-        organizationId,
-        model: activeModel,
-        systemInstruction: runtime.systemInstruction,
-        prompt,
-        temperature: runtime.temperature,
-        thinkingLevel: runtime.thinkingLevel,
-        maxCompletionTokens,
-        responseFormat: 'json',
-        jsonSchemaHint: schemaHint,
-        geminiSchema: {
-          type: Type.OBJECT,
-          properties: {
-            company_overview: { type: Type.STRING },
-            main_services: { type: Type.ARRAY, items: { type: Type.STRING } },
-            target_audience: { type: Type.STRING },
-            business_positioning: { type: Type.STRING },
-            website_observations: { type: Type.ARRAY, items: { type: Type.STRING } },
-            operational_challenges: { type: Type.ARRAY, items: { type: Type.STRING } },
-            bottleneck_hypotheses: { type: Type.ARRAY, items: { type: Type.STRING } },
-            opportunities: { type: Type.ARRAY, items: { type: Type.STRING } },
-            personalization_angles: { type: Type.ARRAY, items: { type: Type.STRING } },
-            recommended_framework: { type: Type.STRING, enum: ['A', 'B', 'C'] },
-            recommended_reason: { type: Type.STRING },
-            verified_facts: { type: Type.ARRAY, items: { type: Type.STRING } },
-            unknown_fields: { type: Type.ARRAY, items: { type: Type.STRING } },
-            confidence_score: { type: Type.INTEGER },
+  // Stage 1: If website content exceeds single-pass compact budget, split into smaller stages under TPM limits
+  if (fullSanitized.cleanedText.length > contentCharBudget) {
+    const chunkCharLimit = Math.min(contentCharBudget, Math.max(1800, contentCharBudget - 150));
+    const chunks = splitMarkdownIntoResearchChunks(extractedMarkdown, chunkCharLimit, 3);
+    if (chunks.length > 1) {
+      const stageNotes: string[] = [];
+      for (let i = 0; i < chunks.length; i++) {
+        const stagePrompt = `Extract verified business facts, services, hours, booking/contact methods, and operational gaps for ${lead.company_name || lead.website} (${lead.industry || 'Home Services'}). Bullet points only, max 160 words:\n\n${chunks[i]}`;
+        const stageInTok = estimateTokens(`${systemInstruction}\n${stagePrompt}`);
+        const stageOutTok = Math.min(280, maxCompletionTokens);
+        await waitForResearchRateBudget(organizationId, stageInTok, stageOutTok);
+        const stageRes = await executeAiWithRotationMeta({
+          organizationId,
+          agentSlug: 'research',
+          primaryProvider: runtime.provider,
+          primaryModel: runtime.model,
+          fallbackProvider: runtime.fallbackProvider,
+          fallbackModel: runtime.fallbackModel,
+          keyPoolMode: runtime.keyPoolMode,
+          assignedKeyIds: runtime.assignedKeyIds,
+          maxRetries: 0,
+          retryBackoffMs: runtime.retryBackoffMs,
+          operation: 'research_stage_extract',
+          testPayload: { prompt: stagePrompt, systemInstruction },
+          fn: (candidate, activeModel) =>
+            dispatchProviderModel(candidate, {
+              organizationId,
+              trackResearchRateUsage: true,
+              model: activeModel,
+              systemInstruction,
+              prompt: stagePrompt,
+              temperature: 0.1,
+              thinkingLevel: runtime.thinkingLevel,
+              maxCompletionTokens: stageOutTok,
+              responseFormat: 'text',
+            }),
+        });
+        if (stageRes.result && stageRes.result.trim()) {
+          stageNotes.push(`[Page Group ${i + 1}]\n${stageRes.result.trim()}`);
+        }
+      }
+      if (stageNotes.length > 0) {
+        analysisInputContent = sanitizeAndChunkWebsiteMarkdown(
+          stageNotes.join('\n\n'),
+          contentCharBudget
+        ).cleanedText;
+      } else {
+        analysisInputContent = sanitizeAndChunkWebsiteMarkdown(
+          fullSanitized.cleanedText,
+          contentCharBudget
+        ).cleanedText;
+      }
+    } else {
+      analysisInputContent = sanitizeAndChunkWebsiteMarkdown(
+        fullSanitized.cleanedText,
+        contentCharBudget
+      ).cleanedText;
+    }
+  }
+
+  const prompt = `${promptPrefix}${analysisInputContent}`;
+  const mainInputTokens = estimateTokens(`${systemInstruction}\n${schemaHint}\n${prompt}`);
+  await waitForResearchRateBudget(organizationId, mainInputTokens, maxCompletionTokens);
+
+  let rawResultText = '';
+  let finalProviderUsed = effectiveProvider;
+  let finalModelUsed = runtime.model;
+  let initialValidationErr: string | null = null;
+
+  try {
+    const out = await executeAiWithRotationMeta({
+      organizationId,
+      agentSlug: 'research',
+      primaryProvider: runtime.provider,
+      primaryModel: runtime.model,
+      fallbackProvider: runtime.fallbackProvider,
+      fallbackModel: runtime.fallbackModel,
+      keyPoolMode: runtime.keyPoolMode,
+      assignedKeyIds: runtime.assignedKeyIds,
+      maxRetries: 0,
+      retryBackoffMs: runtime.retryBackoffMs,
+      operation: 'research_analysis',
+      testPayload: { prompt, systemInstruction },
+      fn: (candidate, activeModel) =>
+        dispatchProviderModel(candidate, {
+          organizationId,
+          trackResearchRateUsage: true,
+          model: activeModel,
+          systemInstruction,
+          prompt,
+          temperature: runtime.temperature,
+          thinkingLevel: runtime.thinkingLevel,
+          maxCompletionTokens,
+          responseFormat: 'json',
+          jsonSchemaHint: schemaHint,
+          geminiSchema: {
+            type: Type.OBJECT,
+            properties: {
+              company_overview: { type: Type.STRING },
+              main_services: { type: Type.ARRAY, items: { type: Type.STRING } },
+              target_audience: { type: Type.STRING },
+              business_positioning: { type: Type.STRING },
+              website_observations: { type: Type.ARRAY, items: { type: Type.STRING } },
+              operational_challenges: { type: Type.ARRAY, items: { type: Type.STRING } },
+              bottleneck_hypotheses: { type: Type.ARRAY, items: { type: Type.STRING } },
+              opportunities: { type: Type.ARRAY, items: { type: Type.STRING } },
+              personalization_angles: { type: Type.ARRAY, items: { type: Type.STRING } },
+              recommended_framework: { type: Type.STRING, enum: ['A', 'B', 'C'] },
+              recommended_reason: { type: Type.STRING },
+              verified_facts: { type: Type.ARRAY, items: { type: Type.STRING } },
+              unknown_fields: { type: Type.ARRAY, items: { type: Type.STRING } },
+              confidence_score: { type: Type.INTEGER },
+            },
+            required: [
+              'company_overview',
+              'main_services',
+              'target_audience',
+              'business_positioning',
+              'website_observations',
+              'operational_challenges',
+              'bottleneck_hypotheses',
+              'opportunities',
+              'personalization_angles',
+              'recommended_framework',
+              'recommended_reason',
+              'verified_facts',
+              'unknown_fields',
+              'confidence_score',
+            ],
           },
-          required: [
-            'company_overview',
-            'main_services',
-            'target_audience',
-            'business_positioning',
-            'website_observations',
-            'operational_challenges',
-            'bottleneck_hypotheses',
-            'opportunities',
-            'personalization_angles',
-            'recommended_framework',
-            'recommended_reason',
-            'verified_facts',
-            'unknown_fields',
-            'confidence_score',
-          ],
-        },
-      }),
-  });
+        }),
+    });
+    rawResultText = out.result;
+    finalProviderUsed = out.usedProvider;
+    finalModelUsed = out.usedModel;
+  } catch (err) {
+    if (err instanceof JsonValidationError) {
+      rawResultText = err.rawOutput || '';
+      initialValidationErr = err.message;
+    } else {
+      throw err;
+    }
+  }
 
-  const parsed = parseJsonFromModelText(out.result);
-  const recFramework: VariantCode =
-    parsed.recommended_framework === 'B' || parsed.recommended_framework === 'C'
-      ? parsed.recommended_framework
-      : 'A';
+  let validated: ReturnType<typeof validateResearchPayload> | null = null;
+  if (rawResultText) {
+    try {
+      const candidateObj = parseAndRepairTruncatedJson(rawResultText);
+      const check = validateResearchPayload(candidateObj);
+      if (check.valid) {
+        validated = check;
+      } else {
+        initialValidationErr = `json_validate_failed: Missing or invalid fields (${check.errors.join('; ')})`;
+      }
+    } catch (parseErr) {
+      initialValidationErr = parseErr instanceof Error ? parseErr.message : String(parseErr);
+    }
+  } else if (!initialValidationErr) {
+    initialValidationErr = 'json_validate_failed: Empty response from research model';
+  }
+
+  // Retry malformed/incomplete JSON AT MOST ONCE using a compact repair prompt
+  if (!validated || !validated.valid) {
+    const snippet = (rawResultText || '').slice(0, 900);
+    const repairPrompt = `Fix/complete into ONLY valid JSON matching schema ${schemaHint}. Keep values short.\nLead: ${lead.company_name || lead.website} (${lead.industry || 'Home Services'})\nError: ${(initialValidationErr || 'invalid JSON').slice(0, 160)}\nPartial JSON:\n${snippet || analysisInputContent.slice(0, 900)}`;
+    const repairInTok = estimateTokens(`${systemInstruction}\n${repairPrompt}`);
+    await waitForResearchRateBudget(organizationId, repairInTok, maxCompletionTokens);
+
+    try {
+      const repairOut = await executeAiWithRotationMeta({
+        organizationId,
+        agentSlug: 'research',
+        primaryProvider: runtime.provider,
+        primaryModel: runtime.model,
+        fallbackProvider: runtime.fallbackProvider,
+        fallbackModel: runtime.fallbackModel,
+        keyPoolMode: runtime.keyPoolMode,
+        assignedKeyIds: runtime.assignedKeyIds,
+        maxRetries: 0,
+        retryBackoffMs: runtime.retryBackoffMs,
+        operation: 'research_analysis_repair',
+        testPayload: { prompt: repairPrompt, systemInstruction },
+        fn: (candidate, activeModel) =>
+          dispatchProviderModel(candidate, {
+            organizationId,
+            trackResearchRateUsage: true,
+            model: activeModel,
+            systemInstruction: 'Return ONLY a compact valid JSON object matching the requested schema.',
+            prompt: repairPrompt,
+            temperature: 0.1,
+            thinkingLevel: runtime.thinkingLevel,
+            maxCompletionTokens,
+            responseFormat: 'json',
+            jsonSchemaHint: schemaHint,
+          }),
+      });
+      finalProviderUsed = repairOut.usedProvider;
+      finalModelUsed = repairOut.usedModel;
+      const repairedObj = parseAndRepairTruncatedJson(repairOut.result);
+      const recheck = validateResearchPayload(repairedObj);
+      if (!recheck.valid) {
+        throw new JsonValidationError(
+          `json_validate_failed: Incomplete research JSON after repair (${recheck.errors.join('; ')})`,
+          { rawOutput: repairOut.result }
+        );
+      }
+      validated = recheck;
+    } catch (repairErr) {
+      if (repairErr instanceof HttpStatusError && (repairErr.status === 413 || repairErr.status === 429)) {
+        throw repairErr;
+      }
+      if (repairErr instanceof JsonValidationError && repairErr.rawOutput) {
+        try {
+          const recovered = parseAndRepairTruncatedJson(repairErr.rawOutput);
+          const recoveredCheck = validateResearchPayload(recovered);
+          if (recoveredCheck.valid) {
+            validated = recoveredCheck;
+          } else {
+            throw new JsonValidationError(
+              `json_validate_failed: Incomplete research JSON after repair (${recoveredCheck.errors.join('; ')})`
+            );
+          }
+        } catch (finalParseErr) {
+          throw finalParseErr instanceof JsonValidationError
+            ? finalParseErr
+            : new JsonValidationError(
+                `json_validate_failed: Invalid research JSON after repair (${finalParseErr instanceof Error ? finalParseErr.message : String(finalParseErr)})`
+              );
+        }
+      } else {
+        throw new JsonValidationError(
+          `json_validate_failed: ${repairErr instanceof Error ? repairErr.message : String(repairErr)}`
+        );
+      }
+    }
+  }
 
   return {
-    providerUsed: out.usedProvider,
-    modelUsed: out.usedModel,
+    providerUsed: finalProviderUsed,
+    modelUsed: finalModelUsed,
     research: {
-      company_overview: String(parsed.company_overview || ''),
-      main_services: Array.isArray(parsed.main_services) ? parsed.main_services.map(String) : [],
-      target_audience: String(parsed.target_audience || 'Unknown'),
-      business_positioning: String(parsed.business_positioning || 'Unknown'),
-      website_observations: Array.isArray(parsed.website_observations) ? parsed.website_observations.map(String) : [],
-      operational_challenges: Array.isArray(parsed.operational_challenges) ? parsed.operational_challenges.map(String) : [],
-      bottleneck_hypotheses: Array.isArray(parsed.bottleneck_hypotheses) ? parsed.bottleneck_hypotheses.map(String) : [],
-      opportunities: Array.isArray(parsed.opportunities) ? parsed.opportunities.map(String) : [],
-      personalization_angles: Array.isArray(parsed.personalization_angles) ? parsed.personalization_angles.map(String) : [],
-      recommended_framework: recFramework,
-      recommended_reason: String(parsed.recommended_reason || 'Matched to strongest verified operational trigger.'),
-      verified_facts: Array.isArray(parsed.verified_facts) ? parsed.verified_facts.map(String) : [],
-      unknown_fields: Array.isArray(parsed.unknown_fields) ? parsed.unknown_fields.map(String) : [],
-      confidence_score: Math.min(100, Math.max(0, Number(parsed.confidence_score || 0))),
+      ...validated.data,
       source_urls: sourceUrls,
-      raw_markdown: budgetedMarkdown.slice(0, 20000),
+      raw_markdown: analysisInputContent.slice(0, 20000),
     },
   };
 }

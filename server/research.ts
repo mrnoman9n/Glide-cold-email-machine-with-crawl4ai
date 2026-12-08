@@ -391,9 +391,9 @@ export async function researchLeadWebsiteWithMeta(
       .map((p) => `### SOURCE: ${p.url}\n\n${p.markdown}`)
       .join('\n\n---\n\n');
 
-    const inputTokenBudget = Math.max(800, Math.min(12000, settings.research_input_token_budget || 3200));
-    const maxMarkdownChars = Math.max(2000, Math.floor((inputTokenBudget - 450) * 3.5));
-    const { cleanedText: combinedMarkdown } = sanitizeAndChunkWebsiteMarkdown(rawCombinedMarkdown, maxMarkdownChars);
+    const inputTokenBudget = Math.max(800, Math.min(12000, settings.research_input_token_budget || 2800));
+    const maxSanitizedChars = Math.max(4000, Math.min(20000, Math.floor(inputTokenBudget * 6.5)));
+    const { cleanedText: combinedMarkdown } = sanitizeAndChunkWebsiteMarkdown(rawCombinedMarkdown, maxSanitizedChars);
 
     const { research: analysis, providerUsed, modelUsed } = await runResearchAnalysisWithMeta(
       organizationId,
@@ -428,8 +428,11 @@ export async function researchLeadWebsiteWithMeta(
     const msg = err instanceof Error ? err.message : String(err);
     const classified = classifyAiError(err);
 
-    if (options?.managedByQueue && (classified.isTransient || classified.status === 'rate_limited')) {
-      // Queue worker will put job into retrying / cooldown; keep lead research_status pending rather than failed
+    if (
+      options?.managedByQueue &&
+      (classified.isTransient || classified.status === 'rate_limited' || classified.isJsonValidation)
+    ) {
+      // Queue worker will put job into retrying / cooldown; keep lead research_status pending rather than failed or completed
       await db.updateLead(organizationId, leadId, {
         research_status: 'pending',
         research_error: msg.slice(0, 500),

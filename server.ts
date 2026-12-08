@@ -313,9 +313,9 @@ async function startServer() {
   app.get('/api/analytics/overview', requireAuth, async (req: AuthedRequest, res) => {
     try {
       const orgId = req.user!.organization_id;
-      const [leads, campaigns, mailboxes, events, scheduled, conversations, activity, jobs, notifications, variantPerformance] =
+      const [leadCounts, campaigns, mailboxes, events, scheduled, conversations, activity, jobs, notifications, variantPerformance] =
         await Promise.all([
-          db.listLeads(orgId),
+          db.getLeadCounts(orgId),
           db.listCampaigns(orgId),
           db.listMailboxes(orgId),
           db.listEmailEvents(orgId, 2000),
@@ -412,8 +412,8 @@ async function startServer() {
 
       res.json({
         kpis: {
-          totalLeads: leads.length,
-          researchedLeads: leads.filter((l) => l.research_status === 'completed').length,
+          totalLeads: leadCounts.totalLeads,
+          researchedLeads: leadCounts.researchedLeads,
           totalCampaigns: campaigns.length,
           activeCampaigns: campaigns.filter((c) => c.status === 'active').length,
           emailsSent,
@@ -453,8 +453,8 @@ async function startServer() {
   app.post('/api/analytics/optimize', requireAuth, async (req: AuthedRequest, res) => {
     try {
       const orgId = req.user!.organization_id;
-      const [leads, campaigns, events, conversations, mailboxes] = await Promise.all([
-        db.listLeads(orgId),
+      const [leadCounts, campaigns, events, conversations, mailboxes] = await Promise.all([
+        db.getLeadCounts(orgId),
         db.listCampaigns(orgId),
         db.listEmailEvents(orgId, 1000),
         db.listConversations(orgId),
@@ -462,8 +462,8 @@ async function startServer() {
       ]);
 
       const snapshot = {
-        totalLeads: leads.length,
-        researchedLeads: leads.filter((l) => l.research_status === 'completed').length,
+        totalLeads: leadCounts.totalLeads,
+        researchedLeads: leadCounts.researchedLeads,
         campaigns: campaigns.map((c) => ({
           name: c.name,
           status: c.status,
@@ -1138,16 +1138,17 @@ async function startServer() {
       res.status(404).json({ error: 'Campaign not found.' });
       return;
     }
-    const [sequences, campaignLeads, allLeads, scheduledEmails, metrics, activityLogs] = await Promise.all([
+    const [sequences, campaignLeads, scheduledEmails, metrics, activityLogs] = await Promise.all([
       db.listCampaignSequences(orgId, campaign.id),
       db.listCampaignLeads(orgId, campaign.id),
-      db.listLeads(orgId),
       db.listScheduledEmails(orgId, campaign.id),
       db.getCampaignDashboardMetrics(orgId, campaign.id),
       db.listActivityLogsForCampaign(orgId, campaign.id, 80),
     ]);
 
-    const leadMap = new Map(allLeads.map((l) => [l.id, l]));
+    const neededLeadIds = Array.from(new Set(campaignLeads.map((cl) => cl.lead_id).filter(Boolean)));
+    const campaignLeadRows = await db.listLeadsByIds(orgId, neededLeadIds);
+    const leadMap = new Map(campaignLeadRows.map((l) => [l.id, l]));
     const enrichedLeads = await Promise.all(
       campaignLeads.map(async (cl) => ({
         ...cl,
@@ -1671,11 +1672,14 @@ async function startServer() {
   // ===== Unified Inbox =====
   app.get('/api/inbox/conversations', requireAuth, async (req: AuthedRequest, res) => {
     const orgId = req.user!.organization_id;
-    const [conversations, campaigns, leads] = await Promise.all([
+    const [conversations, campaigns] = await Promise.all([
       db.listConversations(orgId),
       db.listCampaigns(orgId),
-      db.listLeads(orgId),
     ]);
+    const neededLeadIds = Array.from(
+      new Set(conversations.map((c) => c.lead_id).filter((id): id is string => Boolean(id)))
+    );
+    const leads = await db.listLeadsByIds(orgId, neededLeadIds);
     const campMap = new Map(campaigns.map((c) => [c.id, c.name]));
     const leadMap = new Map(leads.map((l) => [l.id, l]));
     res.json({
@@ -2564,26 +2568,27 @@ async function startServer() {
       if (b.research_max_completion_tokens !== undefined) {
         patch.research_max_completion_tokens = Math.max(
           250,
-          Math.min(4096, Math.round(Number(b.research_max_completion_tokens) || 900))
+          Math.min(4096, Math.round(Number(b.research_max_completion_tokens) || 800))
         );
       }
       if (b.research_input_token_budget !== undefined) {
         patch.research_input_token_budget = Math.max(
           800,
-          Math.min(12000, Math.round(Number(b.research_input_token_budget) || 3200))
+          Math.min(12000, Math.round(Number(b.research_input_token_budget) || 2800))
         );
       }
       if (b.research_request_delay_ms !== undefined) {
+        const parsedDelay = Number(b.research_request_delay_ms);
         patch.research_request_delay_ms = Math.max(
           0,
-          Math.min(30000, Math.round(Number(b.research_request_delay_ms) || 0))
+          Math.min(30000, Math.round(Number.isFinite(parsedDelay) ? parsedDelay : 4000))
         );
       }
       if (b.research_tpm_limit !== undefined) {
         patch.research_tpm_limit = Math.max(1000, Math.min(200000, Math.round(Number(b.research_tpm_limit) || 8000)));
       }
       if (b.research_otpm_limit !== undefined) {
-        patch.research_otpm_limit = Math.max(500, Math.min(100000, Math.round(Number(b.research_otpm_limit) || 2500)));
+        patch.research_otpm_limit = Math.max(500, Math.min(100000, Math.round(Number(b.research_otpm_limit) || 2000)));
       }
 
       await db.upsertSettings(orgId, patch);
