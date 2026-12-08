@@ -1077,10 +1077,13 @@ async function startServer() {
         force: true,
         researchVersion: lead.research_version,
       });
-      await db.updateLead(orgId, leadId, {
-        research_status: 'pending',
-        research_error: '',
-      });
+      const targetResearchStatus = enq.job?.status === 'processing' ? 'researching' : 'pending';
+      if (enq.job?.status !== 'processing') {
+        await db.updateLead(orgId, leadId, {
+          research_status: 'pending',
+          research_error: '',
+        });
+      }
       const updatedLead = await db.getLead(orgId, leadId);
       triggerResearchWorker();
       const stats = await buildResearchDashboardData(orgId).catch(() => null);
@@ -1089,7 +1092,7 @@ async function startServer() {
       }
       broadcastToOrg(orgId, 'lead:updated', {
         leadId,
-        research_status: 'pending',
+        research_status: targetResearchStatus,
         research_error: '',
       });
       res.json({ ok: true, queued: true, job: enq.job, lead: updatedLead, stats });
@@ -2660,6 +2663,7 @@ async function startServer() {
         research_request_delay_ms: settings.research_request_delay_ms,
         research_tpm_limit: settings.research_tpm_limit,
         research_otpm_limit: settings.research_otpm_limit,
+        research_depth: settings.research_depth || 'standard',
         crawl4aiConfigured: Boolean(crawl4ai.baseUrl),
         crawl4aiBaseUrl: crawl4ai.baseUrl,
         crawl4aiTokenConfigured: Boolean(crawl4ai.apiToken),
@@ -2718,10 +2722,13 @@ async function startServer() {
         );
       }
       if (b.research_tpm_limit !== undefined) {
-        patch.research_tpm_limit = Math.max(1000, Math.min(200000, Math.round(Number(b.research_tpm_limit) || 8000)));
+        patch.research_tpm_limit = Math.max(1000, Math.min(2_000_000, Math.round(Number(b.research_tpm_limit) || 8000)));
       }
       if (b.research_otpm_limit !== undefined) {
-        patch.research_otpm_limit = Math.max(500, Math.min(100000, Math.round(Number(b.research_otpm_limit) || 2000)));
+        patch.research_otpm_limit = Math.max(500, Math.min(500_000, Math.round(Number(b.research_otpm_limit) || 2000)));
+      }
+      if (b.research_depth === 'fast' || b.research_depth === 'standard' || b.research_depth === 'deep') {
+        patch.research_depth = b.research_depth;
       }
 
       await db.upsertSettings(orgId, patch);

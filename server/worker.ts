@@ -4,7 +4,12 @@ import { db } from './db.ts';
 import { sendDiscordNotification } from './discord.ts';
 import { pollMailboxImap, sendMailViaSmtp } from './mailer.ts';
 import { researchLeadWebsite } from './research.ts';
-import { runResearchWorkerCycle, startResearchWorker, triggerResearchWorker } from './researchWorker.ts';
+import {
+  getResearchWorkerRuntimeStatus,
+  runResearchWorkerCycle,
+  startResearchWorker,
+  triggerResearchWorker,
+} from './researchWorker.ts';
 import { computeNextValidSendUtc, isWithinLocalSendingWindow } from './timezone.ts';
 import type { Campaign, EmailSequenceStep, Lead, Mailbox, SentEmailSnapshot } from './types.ts';
 import { broadcastToOrg } from './ws.ts';
@@ -170,12 +175,12 @@ export async function generateStepForCampaignLead(
     return;
   }
 
-  // Automatic research if pending/failed; NEVER re-crawl if already completed
+  // Automatic research if pending/failed; NEVER re-crawl if already completed or actively researching
   if (lead.website && (lead.research_status === 'pending' || lead.research_status === 'failed')) {
     try {
       await researchLeadWebsite(organizationId, lead.id);
     } catch {
-      // Proceed cleanly even if Crawl4AI fails or is offline; copywriter respects missing verified facts
+      // Proceed cleanly even if website research fails or is offline; copywriter respects missing verified facts
     }
   }
 
@@ -902,10 +907,13 @@ export async function runWorkerTick(
   workerRunning = true;
   try {
     await resetRolledOverMailboxes(now);
-    const researchDispatched = await runResearchWorkerCycle({
-      skipBackfill: true,
-      waitForCompletion: true,
-    }).catch(() => 0);
+    const researchStatus = getResearchWorkerRuntimeStatus();
+    const researchDispatched = researchStatus.started
+      ? (triggerResearchWorker(), 0)
+      : await runResearchWorkerCycle({
+          skipBackfill: true,
+          waitForCompletion: true,
+        }).catch(() => 0);
     const jobsProcessed = (await processDueJobs(now)) + researchDispatched;
     const emailsSent = await processDueEmails(now);
     let imapIngested = 0;

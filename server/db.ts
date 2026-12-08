@@ -17,6 +17,7 @@ import type {
   Campaign,
   CampaignLead,
   CampaignMetrics,
+  ConfidenceBreakdown,
   Conversation,
   CrawlCacheEntry,
   EmailEvent,
@@ -41,6 +42,8 @@ import type {
   PaginatedLeadsQuery,
   PaginatedLeadsResult,
   PromptVersion,
+  ResearchBusinessProfile,
+  ResearchDepth,
   ResearchJob,
   ResearchJobStatus,
   ScheduledEmail,
@@ -139,6 +142,12 @@ CREATE TABLE IF NOT EXISTS lead_research (
   confidence_score INTEGER NOT NULL DEFAULT 0,
   source_urls TEXT NOT NULL DEFAULT '[]',
   raw_markdown TEXT NOT NULL DEFAULT '',
+  is_partial INTEGER NOT NULL DEFAULT 0,
+  research_depth TEXT NOT NULL DEFAULT 'standard',
+  business_profile TEXT,
+  supporting_evidence TEXT NOT NULL DEFAULT '[]',
+  contradictions TEXT NOT NULL DEFAULT '[]',
+  confidence_breakdown TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -448,6 +457,7 @@ CREATE TABLE IF NOT EXISTS application_settings (
   research_request_delay_ms INTEGER NOT NULL DEFAULT 4000,
   research_tpm_limit INTEGER NOT NULL DEFAULT 8000,
   research_otpm_limit INTEGER NOT NULL DEFAULT 2000,
+  research_depth TEXT NOT NULL DEFAULT 'standard',
   updated_at TEXT NOT NULL
 );
 
@@ -624,7 +634,13 @@ ensureColumn('application_settings', 'research_input_token_budget', 'research_in
 ensureColumn('application_settings', 'research_request_delay_ms', 'research_request_delay_ms INTEGER NOT NULL DEFAULT 4000');
 ensureColumn('application_settings', 'research_tpm_limit', 'research_tpm_limit INTEGER NOT NULL DEFAULT 8000');
 ensureColumn('application_settings', 'research_otpm_limit', 'research_otpm_limit INTEGER NOT NULL DEFAULT 2000');
+ensureColumn('application_settings', 'research_depth', "research_depth TEXT NOT NULL DEFAULT 'standard'");
 ensureColumn('lead_research', 'is_partial', 'is_partial INTEGER NOT NULL DEFAULT 0');
+ensureColumn('lead_research', 'research_depth', "research_depth TEXT NOT NULL DEFAULT 'standard'");
+ensureColumn('lead_research', 'business_profile', 'business_profile TEXT');
+ensureColumn('lead_research', 'supporting_evidence', "supporting_evidence TEXT NOT NULL DEFAULT '[]'");
+ensureColumn('lead_research', 'contradictions', "contradictions TEXT NOT NULL DEFAULT '[]'");
+ensureColumn('lead_research', 'confidence_breakdown', 'confidence_breakdown TEXT');
 ensureColumn('research_jobs', 'stage', "stage TEXT NOT NULL DEFAULT 'queued'");
 ensureColumn('research_jobs', 'progress_pct', 'progress_pct INTEGER NOT NULL DEFAULT 0');
 ensureColumn('research_jobs', 'last_attempt_at', 'last_attempt_at TEXT');
@@ -907,8 +923,12 @@ function mapSettingsRow(row: Partial<ApplicationSettings> & Record<string, unkno
     research_max_completion_tokens: Math.max(250, Math.min(4096, Number(row.research_max_completion_tokens ?? 800))),
     research_input_token_budget: Math.max(800, Math.min(12000, Number(row.research_input_token_budget ?? 2800))),
     research_request_delay_ms: Math.max(0, Math.min(30000, Number(row.research_request_delay_ms ?? 4000))),
-    research_tpm_limit: Math.max(1000, Math.min(200000, Number(row.research_tpm_limit ?? 8000))),
-    research_otpm_limit: Math.max(500, Math.min(100000, Number(row.research_otpm_limit ?? 2000))),
+    research_tpm_limit: Math.max(1000, Math.min(2000000, Number(row.research_tpm_limit ?? 8000))),
+    research_otpm_limit: Math.max(500, Math.min(500000, Number(row.research_otpm_limit ?? 2000))),
+    research_depth:
+      row.research_depth === 'fast' || row.research_depth === 'deep' || row.research_depth === 'standard'
+        ? row.research_depth
+        : 'standard',
     updated_at: String(row.updated_at || nowIso()),
   };
 }
@@ -976,6 +996,14 @@ function mapResearchRow(r: Record<string, unknown>): LeadResearch {
     source_urls: parseJson<string[]>(r.source_urls, []),
     raw_markdown: String(r.raw_markdown || ''),
     is_partial: Boolean(r.is_partial),
+    research_depth:
+      r.research_depth === 'fast' || r.research_depth === 'deep' || r.research_depth === 'standard'
+        ? r.research_depth
+        : 'standard',
+    business_profile: parseJson<ResearchBusinessProfile | null>(r.business_profile, null),
+    supporting_evidence: parseJson<string[]>(r.supporting_evidence, []),
+    contradictions: parseJson<string[]>(r.contradictions, []),
+    confidence_breakdown: parseJson<ConfidenceBreakdown | null>(r.confidence_breakdown, null),
     created_at: String(r.created_at),
     updated_at: String(r.updated_at),
   };
@@ -1522,6 +1550,7 @@ export const db = {
           research_request_delay_ms: patch.research_request_delay_ms ?? 4000,
           research_tpm_limit: patch.research_tpm_limit ?? 8000,
           research_otpm_limit: patch.research_otpm_limit ?? 2000,
+          research_depth: patch.research_depth ?? 'standard',
           updated_at: now,
         };
         await supabaseClient.from('application_settings').insert(record);
@@ -1553,8 +1582,8 @@ export const db = {
             default_timezone, default_daily_limit, sending_window_start, sending_window_end,
             research_worker_paused, research_auto_backfill, research_concurrency,
             research_max_completion_tokens, research_input_token_budget, research_request_delay_ms,
-            research_tpm_limit, research_otpm_limit, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+            research_tpm_limit, research_otpm_limit, research_depth, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           record.id,
@@ -1574,6 +1603,7 @@ export const db = {
           record.research_request_delay_ms ?? 4000,
           record.research_tpm_limit ?? 8000,
           record.research_otpm_limit ?? 2000,
+          record.research_depth ?? 'standard',
           record.updated_at
         );
       return record;
@@ -1603,6 +1633,7 @@ export const db = {
           research_request_delay_ms = ?,
           research_tpm_limit = ?,
           research_otpm_limit = ?,
+          research_depth = ?,
           updated_at = ?
          WHERE organization_id = ?`
       )
@@ -1622,6 +1653,7 @@ export const db = {
         next.research_request_delay_ms ?? 4000,
         next.research_tpm_limit ?? 8000,
         next.research_otpm_limit ?? 2000,
+        next.research_depth ?? 'standard',
         next.updated_at,
         organizationId
       );
@@ -2354,8 +2386,8 @@ export const db = {
       (report.recommended_framework !== 'A' &&
         report.recommended_framework !== 'B' &&
         report.recommended_framework !== 'C') ||
-      !hasNonEmptyArray(report.main_services) ||
-      !hasNonEmptyArray(report.verified_facts) ||
+      !Array.isArray(report.main_services) ||
+      !Array.isArray(report.verified_facts) ||
       typeof report.confidence_score !== 'number' ||
       !Number.isFinite(report.confidence_score) ||
       report.confidence_score < 0 ||
@@ -2374,6 +2406,11 @@ export const db = {
       lead_id: leadId,
       ...report,
       is_partial: Boolean(report.is_partial),
+      research_depth: report.research_depth || 'standard',
+      business_profile: report.business_profile ?? null,
+      supporting_evidence: Array.isArray(report.supporting_evidence) ? report.supporting_evidence : [],
+      contradictions: Array.isArray(report.contradictions) ? report.contradictions : [],
+      confidence_breakdown: report.confidence_breakdown ?? null,
       created_at: createdAt,
       updated_at: now,
     };
@@ -2390,8 +2427,10 @@ export const db = {
           id, organization_id, lead_id, company_overview, main_services, target_audience, business_positioning,
           website_observations, operational_challenges, bottleneck_hypotheses, opportunities, personalization_angles,
           recommended_framework, recommended_reason, verified_facts,
-          unknown_fields, confidence_score, source_urls, raw_markdown, is_partial, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          unknown_fields, confidence_score, source_urls, raw_markdown, is_partial,
+          research_depth, business_profile, supporting_evidence, contradictions, confidence_breakdown,
+          created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(lead_id) DO UPDATE SET
           company_overview = excluded.company_overview,
           main_services = excluded.main_services,
@@ -2410,6 +2449,11 @@ export const db = {
           source_urls = excluded.source_urls,
           raw_markdown = excluded.raw_markdown,
           is_partial = excluded.is_partial,
+          research_depth = excluded.research_depth,
+          business_profile = excluded.business_profile,
+          supporting_evidence = excluded.supporting_evidence,
+          contradictions = excluded.contradictions,
+          confidence_breakdown = excluded.confidence_breakdown,
           updated_at = excluded.updated_at`
       )
       .run(
@@ -2433,6 +2477,11 @@ export const db = {
         JSON.stringify(full.source_urls),
         full.raw_markdown,
         full.is_partial ? 1 : 0,
+        full.research_depth,
+        full.business_profile ? JSON.stringify(full.business_profile) : null,
+        JSON.stringify(full.supporting_evidence || []),
+        JSON.stringify(full.contradictions || []),
+        full.confidence_breakdown ? JSON.stringify(full.confidence_breakdown) : null,
         full.created_at,
         full.updated_at
       );
@@ -4492,6 +4541,32 @@ export const db = {
         .limit(1);
       const existing = activeRows?.[0] ? mapResearchJobRow(activeRows[0] as Record<string, unknown>) : null;
       if (existing) {
+        if (input.force && existing.status !== 'processing') {
+          const resetPriority = Math.max(existing.priority, priority);
+          const { data: resetRow } = await supabaseClient
+            .from('research_jobs')
+            .update({
+              status: initialStatus,
+              stage: initialStatus === 'paused' ? 'paused' : 'queued',
+              progress_pct: 0,
+              attempts: 0,
+              priority: resetPriority,
+              next_retry_at: null,
+              last_error: '',
+              updated_at: now,
+            })
+            .eq('id', existing.id)
+            .select('*')
+            .single();
+          if (lead.research_status !== 'pending' || lead.research_error) {
+            await this.updateLead(organizationId, lead.id, { research_status: 'pending', research_error: '' });
+          }
+          return {
+            job: resetRow ? mapResearchJobRow(resetRow as Record<string, unknown>) : existing,
+            created: false,
+            reason: 'reset_to_waiting',
+          };
+        }
         if (priority > existing.priority && existing.status !== 'processing') {
           const { data: upgraded } = await supabaseClient
             .from('research_jobs')
@@ -4551,6 +4626,37 @@ export const db = {
 
     if (existingRow) {
       const existing = mapResearchJobRow(existingRow);
+      if (input.force && existing.status !== 'processing') {
+        const resetPriority = Math.max(existing.priority, priority);
+        const resetStage = initialStatus === 'paused' ? 'paused' : 'queued';
+        sqlite
+          .prepare(
+            `UPDATE research_jobs
+             SET status = ?, stage = ?, progress_pct = 0, attempts = 0, priority = ?, next_retry_at = NULL, last_error = '', updated_at = ?
+             WHERE id = ?`
+          )
+          .run(initialStatus, resetStage, resetPriority, now, existing.id);
+        if (lead.research_status !== 'pending' || lead.research_error) {
+          sqlite
+            .prepare("UPDATE leads SET research_status = 'pending', research_error = '', updated_at = ? WHERE organization_id = ? AND id = ?")
+            .run(now, organizationId, lead.id);
+        }
+        return {
+          job: {
+            ...existing,
+            status: initialStatus,
+            stage: resetStage,
+            progress_pct: 0,
+            attempts: 0,
+            priority: resetPriority,
+            next_retry_at: null,
+            last_error: '',
+            updated_at: now,
+          },
+          created: false,
+          reason: 'reset_to_waiting',
+        };
+      }
       if (priority > existing.priority && existing.status !== 'processing') {
         sqlite
           .prepare('UPDATE research_jobs SET priority = ?, updated_at = ? WHERE id = ?')
@@ -4680,7 +4786,13 @@ export const db = {
           .in('status', ['waiting', 'retrying'])
           .select('*');
         if (Array.isArray(claimed) && claimed.length > 0) {
-          return mapResearchJobRow(claimed[0] as Record<string, unknown>);
+          const mapped = mapResearchJobRow(claimed[0] as Record<string, unknown>);
+          await supabaseClient
+            .from('leads')
+            .update({ research_status: 'researching', updated_at: now })
+            .eq('organization_id', mapped.organization_id)
+            .eq('id', mapped.lead_id);
+          return mapped;
         }
       }
       return null;
@@ -4720,6 +4832,9 @@ export const db = {
         )
         .run(workerId, leaseUntil, now, now, now, cand.id);
       if (info.changes > 0) {
+        sqlite
+          .prepare("UPDATE leads SET research_status = 'researching', updated_at = ? WHERE organization_id = ? AND id = ?")
+          .run(now, cand.organization_id, cand.lead_id);
         const updated = sqlite.prepare('SELECT * FROM research_jobs WHERE id = ?').get(cand.id) as Record<string, unknown>;
         return mapResearchJobRow(updated);
       }
@@ -5245,6 +5360,9 @@ export const db = {
     let prioritized = 0;
     let enqueued = 0;
     const now = nowIso();
+    const settings = await this.getSettings(organizationId);
+    const isWorkerPaused = Boolean(settings.research_worker_paused);
+
     for (const leadId of leadIds) {
       const lead = await this.getLead(organizationId, leadId);
       if (!lead || !lead.website?.trim()) continue;
@@ -5256,9 +5374,15 @@ export const db = {
           )
           .get(organizationId, leadId) as Record<string, unknown> | undefined;
         if (active) {
+          const nextStatus = isWorkerPaused ? 'paused' : 'waiting';
           sqlite
-            .prepare("UPDATE research_jobs SET priority = ?, next_retry_at = NULL, status = CASE WHEN status = 'retrying' THEN 'waiting' ELSE status END, updated_at = ? WHERE id = ?")
-            .run(priority, now, String(active.id));
+            .prepare("UPDATE research_jobs SET priority = ?, next_retry_at = NULL, status = ?, updated_at = ? WHERE id = ?")
+            .run(priority, nextStatus, now, String(active.id));
+          if (lead.research_status !== 'pending') {
+            sqlite
+              .prepare("UPDATE leads SET research_status = 'pending', research_error = '', updated_at = ? WHERE organization_id = ? AND id = ?")
+              .run(now, organizationId, leadId);
+          }
           prioritized++;
           continue;
         }
@@ -5266,10 +5390,10 @@ export const db = {
       const res = await this.enqueueResearchJob(organizationId, {
         leadId,
         priority,
-        force: lead.research_status === 'failed' || lead.research_status === 'completed',
+        force: lead.research_status === 'failed' || lead.research_status === 'completed' || lead.research_status === 'pending',
       });
       if (res.created) enqueued++;
-      else if (res.reason === 'priority_updated') prioritized++;
+      else if (res.reason === 'priority_updated' || res.reason === 'reset_to_waiting') prioritized++;
     }
     return { prioritized, enqueued };
   },
@@ -5308,8 +5432,9 @@ export const db = {
         }>;
         if (list.length === 0) break;
 
-        // Filter out leads that already have active or failed jobs for their current research_version
-        const activeOrFailed = new Set<string>();
+        // Track active jobs separately from failed jobs: a 'pending' lead must be picked up even if a past 'failed' job exists at that version
+        const activeJobs = new Set<string>();
+        const failedJobs = new Set<string>();
         for (let i = 0; i < list.length; i += 100) {
           const chunkIds = list.slice(i, i + 100).map((l) => l.id);
           const { data: existingJobs } = await client
@@ -5318,8 +5443,10 @@ export const db = {
             .eq('organization_id', organizationId)
             .in('lead_id', chunkIds)
             .in('status', ['waiting', 'processing', 'retrying', 'paused', 'failed']);
-          for (const ej of (existingJobs || []) as Array<{ lead_id: string; research_version?: number }>) {
-            activeOrFailed.add(`${ej.lead_id}:${Number(ej.research_version ?? 1)}`);
+          for (const ej of (existingJobs || []) as Array<{ lead_id: string; research_version?: number; status?: string }>) {
+            const key = `${ej.lead_id}:${Number(ej.research_version ?? 1)}`;
+            if (ej.status === 'failed') failedJobs.add(key);
+            else activeJobs.add(key);
           }
         }
 
@@ -5327,7 +5454,9 @@ export const db = {
           if (enqueued >= limit) break;
           if (!l.website?.trim()) continue;
           const ver = Number(l.research_version ?? 1);
-          if (activeOrFailed.has(`${l.id}:${ver}`)) continue;
+          const key = `${l.id}:${ver}`;
+          if (activeJobs.has(key)) continue;
+          if (l.research_status === 'failed' && failedJobs.has(key)) continue;
           eligibleFound++;
           const r = await this.enqueueResearchJob(organizationId, {
             leadId: l.id,
@@ -5360,7 +5489,10 @@ export const db = {
              WHERE rj.organization_id = l.organization_id
                AND rj.lead_id = l.id
                AND rj.research_version = COALESCE(l.research_version, 1)
-               AND rj.status IN ('waiting', 'processing', 'retrying', 'paused', 'failed')
+               AND (
+                 rj.status IN ('waiting', 'processing', 'retrying', 'paused')
+                 OR (rj.status = 'failed' AND l.research_status = 'failed')
+               )
            )
          ORDER BY l.created_at DESC
          LIMIT ?`
@@ -5387,6 +5519,7 @@ export const db = {
     failed: number;
     paused: number;
     partial: number;
+    avgConfidenceScore: number;
     avgDurationMs: number;
     completedLast5Min: number;
     recentJobs: Array<ResearchJob & { lead_email?: string; company_name?: string; website?: string }>;
@@ -5405,7 +5538,7 @@ export const db = {
         return Number(count ?? 0);
       };
 
-      const [waiting, processing, completed, retrying, failed, paused, partialRes, recent5mRes, durRes, activeJobsRes, recentFallbackRes] =
+      const [waiting, processing, completed, retrying, failed, paused, partialRes, confRes, recent5mRes, durRes, activeJobsRes, recentFallbackRes] =
         await Promise.all([
           countJobStatus('waiting'),
           countJobStatus('processing'),
@@ -5418,6 +5551,12 @@ export const db = {
             .select('id', { count: 'exact', head: true })
             .eq('organization_id', organizationId)
             .eq('is_partial', true),
+          client
+            .from('lead_research')
+            .select('confidence_score')
+            .eq('organization_id', organizationId)
+            .order('updated_at', { ascending: false })
+            .limit(500),
           client
             .from('research_jobs')
             .select('id', { count: 'exact', head: true })
@@ -5455,6 +5594,11 @@ export const db = {
         completedDurations.length > 0
           ? Math.round(completedDurations.reduce((a, b) => a + b, 0) / completedDurations.length)
           : 0;
+      const confScores = ((confRes.data || []) as Array<{ confidence_score?: number | null }>)
+        .map((r) => Number(r.confidence_score ?? -1))
+        .filter((s) => s >= 0);
+      const avgConfidenceScore =
+        confScores.length > 0 ? Math.round(confScores.reduce((a, b) => a + b, 0) / confScores.length) : 0;
       const completedLast5Min = Number(recent5mRes.count ?? 0);
 
       const seenIds = new Set<string>();
@@ -5482,6 +5626,7 @@ export const db = {
         failed,
         paused,
         partial: Number(partialRes.count ?? 0),
+        avgConfidenceScore,
         avgDurationMs,
         completedLast5Min,
         recentJobs: combinedJobs.map((j) => {
@@ -5513,6 +5658,9 @@ export const db = {
       .get(fiveMinAgo, organizationId) as Record<string, number | null>;
 
     const partialRow = sqlite
+      .prepare('SELECT COUNT(*) AS cnt, AVG(confidence_score) AS avg_conf FROM lead_research WHERE organization_id = ?')
+      .get(organizationId) as { cnt?: number; avg_conf?: number | null } | undefined;
+    const partialOnlyRow = sqlite
       .prepare('SELECT COUNT(*) AS cnt FROM lead_research WHERE organization_id = ? AND COALESCE(is_partial, 0) = 1')
       .get(organizationId) as { cnt?: number } | undefined;
 
@@ -5537,7 +5685,8 @@ export const db = {
       retrying: Number(countsRow?.retrying_cnt || 0),
       failed: Number(countsRow?.failed_cnt || 0),
       paused: Number(countsRow?.paused_cnt || 0),
-      partial: Number(partialRow?.cnt || 0),
+      partial: Number(partialOnlyRow?.cnt || 0),
+      avgConfidenceScore: Math.round(Number(partialRow?.avg_conf || 0)),
       avgDurationMs: Math.round(Number(countsRow?.avg_dur || 0)),
       completedLast5Min: Number(countsRow?.completed_5m || 0),
       recentJobs: recentRows.map((r) => ({

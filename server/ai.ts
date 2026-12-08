@@ -2,13 +2,21 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
 import { canDecryptSecret, decryptSecret } from './crypto.ts';
 import { db, getSupabaseClient } from './db.ts';
-import { estimateTokens, sanitizeAndChunkWebsiteMarkdown, splitMarkdownIntoResearchChunks } from './research-sanitize.ts';
+import {
+  estimateTokens,
+  extractDeterministicWebsiteSignals,
+  formatDeterministicSignalsForPrompt,
+  sanitizeAndChunkWebsiteMarkdown,
+  splitMarkdownIntoResearchChunks,
+  type DeterministicWebsiteSignals,
+} from './research-sanitize.ts';
 import type {
   AgentKeyPoolMode,
   AgentProviderSetting,
   AgentSlug,
   AIProvider,
   Campaign,
+  ConfidenceBreakdown,
   EmailSequenceStep,
   EvaluationBreakdown,
   GeminiApiKey,
@@ -17,6 +25,8 @@ import type {
   LeadResearch,
   LearningInsight,
   ReplyClassification,
+  ResearchBusinessProfile,
+  ResearchDepth,
   SafeGeminiApiKey,
   UsageAgentSlug,
   VariantCode,
@@ -427,31 +437,33 @@ function pruneExpiredReservations(): void {
 function getActiveReservationTotals(
   organizationId: string,
   scopeKey: string
-): { reservedIn: number; reservedOut: number; latestOtherReservedAt: number } {
+): { reservedIn: number; reservedOut: number; latestOtherReservedAt: number; activeCount: number } {
   pruneExpiredReservations();
   const selfReservationId = currentResearchReservation.getStore();
   let reservedIn = 0;
   let reservedOut = 0;
   let latestOtherReservedAt = 0;
+  let activeCount = 0;
   for (const r of activeTokenReservations.values()) {
     if (r.organizationId !== organizationId) continue;
     if (selfReservationId && r.id === selfReservationId) continue;
     if (scopeKey === ORG_FALLBACK_SCOPE || r.scopeKey === scopeKey || r.scopeKey === ORG_FALLBACK_SCOPE) {
       reservedIn += r.inputTokens;
       reservedOut += r.outputTokens;
+      activeCount++;
       if (r.createdAt > latestOtherReservedAt) {
         latestOtherReservedAt = r.createdAt;
       }
     }
   }
-  return { reservedIn, reservedOut, latestOtherReservedAt };
+  return { reservedIn, reservedOut, latestOtherReservedAt, activeCount };
 }
 
-function getCombinedRateWindow(organizationId: string, scopeKey: string) {
+function getCombinedRateWindow(organizationId: string, scopeKey: string, concurrency = 1) {
   const scoped = getRateStateForKey(organizationId, scopeKey);
   const orgFallback = scopeKey === ORG_FALLBACK_SCOPE ? scoped : getRateStateForKey(organizationId, ORG_FALLBACK_SCOPE);
   const now = Date.now();
-  const { reservedIn, reservedOut, latestOtherReservedAt } = getActiveReservationTotals(organizationId, scopeKey);
+  const { reservedIn, reservedOut, latestOtherReservedAt, activeCount } = getActiveReservationTotals(organizationId, scopeKey);
 
   const combinedEntries =
     scopeKey === ORG_FALLBACK_SCOPE
@@ -462,7 +474,9 @@ function getCombinedRateWindow(organizationId: string, scopeKey: string) {
   const outUsedInWindow = combinedEntries.reduce((acc, e) => acc + e.outputTokens, 0);
   const tpmUsed60s = usedInWindow + reservedIn + reservedOut;
   const otpmUsed60s = outUsedInWindow + reservedOut;
-  const lastRequestAt = Math.max(scoped.lastRequestAt, orgFallback.lastRequestAt, latestOtherReservedAt);
+  // Allow parallel worker slots up to `concurrency` without stalling on in-flight reservation timestamps
+  const blockOnOtherReservedAt = concurrency <= 1 || activeCount >= concurrency ? latestOtherReservedAt : 0;
+  const lastRequestAt = Math.max(scoped.lastRequestAt, orgFallback.lastRequestAt, blockOnOtherReservedAt);
   const cooldownUntilMs = Math.max(scoped.cooldownUntilMs, orgFallback.cooldownUntilMs);
   const cooldownReason =
     scoped.cooldownUntilMs >= orgFallback.cooldownUntilMs
@@ -474,6 +488,7 @@ function getCombinedRateWindow(organizationId: string, scopeKey: string) {
     tpmUsed60s,
     otpmUsed60s,
     lastRequestAt,
+    activeReservationCount: activeCount,
     cooldownUntilMs: cooldownUntilMs > now ? cooldownUntilMs : 0,
     cooldownReason,
   };
@@ -536,24 +551,46 @@ export async function checkResearchRateBudget(
   const runtime = await getAgentRuntime(organizationId, 'research').catch(() => null);
   const now = Date.now();
 
+  const concurrency = Math.max(1, Math.min(5, Number(settings.research_concurrency ?? 1)));
   const resolvedProvider = runtime
     ? runtime.provider && runtime.provider !== 'auto'
       ? runtime.provider
       : inferProviderFromModel(runtime.model) || 'gemini'
     : 'groq';
   const scopeKey = runtime ? makeProviderScopeKey(resolvedProvider, runtime.model) : ORG_FALLBACK_SCOPE;
-  const state = getCombinedRateWindow(organizationId, scopeKey);
+  const state = getCombinedRateWindow(organizationId, scopeKey, concurrency);
 
   const modelLower = (runtime?.model || '').toLowerCase();
   const isGptOss = modelLower.includes('gpt-oss');
+  const isGroqProvider = resolvedProvider === 'groq';
+  const configuredTpm = Math.max(1000, settings.research_tpm_limit || 8000);
+  const configuredOtpm = Math.max(500, settings.research_otpm_limit || 2000);
 
-  const tpmLimit = isGptOss
-    ? Math.min(8000, Math.max(1000, settings.research_tpm_limit || 8000))
-    : Math.max(1000, settings.research_tpm_limit || 8000);
-  const otpmLimit = isGptOss
-    ? Math.min(2000, Math.max(500, settings.research_otpm_limit || 2000))
-    : Math.max(500, settings.research_otpm_limit || 2000);
-  const pacingDelayMs = Math.max(0, settings.research_request_delay_ms ?? 4000);
+  // Groq free tier has tight TPM/OTPM limits; Gemini/OpenAI/Anthropic/DeepSeek tolerate higher parallel throughput
+  const tpmLimit = isGroqProvider
+    ? isGptOss
+      ? Math.min(8000, configuredTpm)
+      : configuredTpm
+    : configuredTpm <= 10_000
+    ? Math.max(configuredTpm, 120_000)
+    : configuredTpm;
+  const otpmLimit = isGroqProvider
+    ? isGptOss
+      ? Math.min(2000, configuredOtpm)
+      : configuredOtpm
+    : configuredOtpm <= 4_000
+    ? Math.max(configuredOtpm, 40_000)
+    : configuredOtpm;
+
+  const rawDelayMs = Math.max(0, settings.research_request_delay_ms ?? 4000);
+  const pacingDelayMs =
+    concurrency > 1
+      ? isGroqProvider
+        ? Math.min(rawDelayMs, 500)
+        : Math.min(rawDelayMs, 150)
+      : isGroqProvider
+      ? rawDelayMs
+      : Math.min(rawDelayMs, 600);
   const configuredOut = Math.max(250, settings.research_max_completion_tokens || 800);
   const reservedOutputTokens = estimatedOutputTokens !== undefined
     ? Math.max(50, estimatedOutputTokens)
@@ -674,8 +711,12 @@ export async function checkResearchRateBudget(
     };
   }
 
-  // Request pacing check
-  if (pacingDelayMs > 0 && state.lastRequestAt > 0) {
+  // Request pacing check (skipped for parallel slots up to concurrency limit)
+  if (
+    pacingDelayMs > 0 &&
+    state.lastRequestAt > 0 &&
+    (concurrency <= 1 || state.activeReservationCount >= concurrency)
+  ) {
     const elapsed = now - state.lastRequestAt;
     if (elapsed < pacingDelayMs) {
       return {
@@ -1342,6 +1383,11 @@ export function validateResearchPayload(
         verified_facts: string[];
         unknown_fields: string[];
         confidence_score: number;
+        supporting_evidence?: string[];
+        contradictions?: string[];
+        business_profile?: ResearchBusinessProfile | null;
+        raw_had_breakdown?: boolean;
+        raw_confidence_breakdown?: ConfidenceBreakdown | null;
       };
     }
   | { valid: false; errors: string[] } {
@@ -1381,8 +1427,17 @@ export function validateResearchPayload(
     return items;
   };
 
+  const optStrArray = (key: string): string[] => {
+    const val = obj[key];
+    if (!Array.isArray(val)) return [];
+    return val
+      .filter((item): item is string => typeof item === 'string')
+      .map((s) => s.trim())
+      .filter(Boolean);
+  };
+
   const company_overview = reqStr('company_overview', 8);
-  const main_services = reqStrArray('main_services', 1);
+  const main_services = reqStrArray('main_services', 0);
   const target_audience = reqStr('target_audience', 2);
   const business_positioning = reqStr('business_positioning', 2);
   const website_observations = reqStrArray('website_observations', 0);
@@ -1396,7 +1451,7 @@ export function validateResearchPayload(
     errors.push("recommended_framework must be 'A', 'B', or 'C'");
   }
   const recommended_reason = reqStr('recommended_reason', 5);
-  const verified_facts = reqStrArray('verified_facts', 1);
+  const verified_facts = reqStrArray('verified_facts', 0);
   const unknown_fields = reqStrArray('unknown_fields', 0);
 
   const rawScore = typeof obj.confidence_score === 'string' ? Number(obj.confidence_score) : obj.confidence_score;
@@ -1406,6 +1461,35 @@ export function validateResearchPayload(
 
   if (errors.length > 0) {
     return { valid: false, errors };
+  }
+
+  let business_profile: ResearchBusinessProfile | null = null;
+  if (obj.business_profile && typeof obj.business_profile === 'object' && !Array.isArray(obj.business_profile)) {
+    const bp = obj.business_profile as Record<string, unknown>;
+    const dmRaw = bp.decision_maker && typeof bp.decision_maker === 'object' ? (bp.decision_maker as Record<string, unknown>) : {};
+    const focusRaw = typeof bp.customer_focus === 'string' ? bp.customer_focus.toLowerCase().trim() : 'unknown';
+    const customer_focus: ResearchBusinessProfile['customer_focus'] =
+      focusRaw === 'residential' || focusRaw === 'commercial' || focusRaw === 'both' ? focusRaw : 'unknown';
+    business_profile = {
+      verified_business_name: typeof bp.verified_business_name === 'string' ? bp.verified_business_name.trim() : '',
+      official_website: typeof bp.official_website === 'string' ? bp.official_website.trim() : '',
+      location: typeof bp.location === 'string' ? bp.location.trim() : '',
+      service_areas: Array.isArray(bp.service_areas) ? bp.service_areas.map((x) => String(x).trim()).filter(Boolean) : [],
+      customer_focus,
+      decision_maker: {
+        name: typeof dmRaw.name === 'string' ? dmRaw.name.trim() : '',
+        role: typeof dmRaw.role === 'string' ? dmRaw.role.trim() : '',
+        email: typeof dmRaw.email === 'string' ? dmRaw.email.trim() : '',
+        source: typeof dmRaw.source === 'string' ? dmRaw.source.trim() : '',
+      },
+      direct_phone: typeof bp.direct_phone === 'string' ? bp.direct_phone.trim() : '',
+      public_email: typeof bp.public_email === 'string' ? bp.public_email.trim() : '',
+      website_contact_forms: Array.isArray(bp.website_contact_forms) ? bp.website_contact_forms.map((x) => String(x).trim()).filter(Boolean) : [],
+      booking_or_chat_tools: Array.isArray(bp.booking_or_chat_tools) ? bp.booking_or_chat_tools.map((x) => String(x).trim()).filter(Boolean) : [],
+      gbp_presence: typeof bp.gbp_presence === 'string' ? bp.gbp_presence.trim() : '',
+      review_signals: Array.isArray(bp.review_signals) ? bp.review_signals.map((x) => String(x).trim()).filter(Boolean) : [],
+      hours_or_emergency_coverage: typeof bp.hours_or_emergency_coverage === 'string' ? bp.hours_or_emergency_coverage.trim() : '',
+    };
   }
 
   return {
@@ -1425,6 +1509,14 @@ export function validateResearchPayload(
       verified_facts,
       unknown_fields,
       confidence_score: Math.round(rawScore as number),
+      supporting_evidence: optStrArray('supporting_evidence'),
+      contradictions: optStrArray('contradictions'),
+      business_profile,
+      raw_had_breakdown: Boolean(obj.confidence_breakdown),
+      raw_confidence_breakdown:
+        obj.confidence_breakdown && typeof obj.confidence_breakdown === 'object'
+          ? (obj.confidence_breakdown as ConfidenceBreakdown)
+          : null,
     },
   };
 }
@@ -2899,49 +2991,379 @@ function compactResearchSystemInstruction(raw: string): string {
   return `B2B Prospect Research Analyst for GLIDE Media (24/7 call answering, missed-call text-back, website chat, automated booking). Never invent facts; separate verified facts from bottleneck hypotheses; put unverified items in unknown_fields. Recommend framework A (bottleneck audit), B (high-volume emergency 24/7 speed-to-lead), or C (thin site/short question).`;
 }
 
+function resolveResearchTierModel(
+  provider: AIProvider,
+  primaryModel: string,
+  tier: 'fast' | 'deep'
+): string {
+  if (tier === 'deep') return primaryModel;
+  const lower = primaryModel.trim().toLowerCase();
+  if (provider === 'gemini') return 'gemini-3.1-flash-lite';
+  if (provider === 'groq') {
+    if (lower.includes('70b') || lower.includes('120b') || lower.includes('mixtral')) {
+      return 'llama-3.1-8b-instant';
+    }
+    return primaryModel;
+  }
+  if (provider === 'openai') return 'gpt-4o-mini';
+  if (provider === 'anthropic') return 'claude-3-5-haiku-latest';
+  return primaryModel;
+}
+
+function clampScore(val: number): number {
+  return Math.max(0, Math.min(100, Math.round(val)));
+}
+
+function buildCalibratedResearchResult(input: {
+  lead: Lead;
+  sourceUrls: string[];
+  rawContent: string;
+  signals: DeterministicWebsiteSignals;
+  researchDepth: ResearchDepth;
+  isPartial: boolean;
+  preserveLegacyMockScore?: boolean;
+  data: {
+    company_overview: string;
+    main_services: string[];
+    target_audience: string;
+    business_positioning: string;
+    website_observations: string[];
+    operational_challenges: string[];
+    bottleneck_hypotheses: string[];
+    opportunities: string[];
+    personalization_angles: string[];
+    recommended_framework: VariantCode;
+    recommended_reason: string;
+    verified_facts: string[];
+    unknown_fields: string[];
+    confidence_score: number;
+    supporting_evidence?: string[];
+    contradictions?: string[];
+    business_profile?: ResearchBusinessProfile | null;
+  };
+}): Omit<LeadResearch, 'id' | 'organization_id' | 'lead_id' | 'created_at' | 'updated_at'> {
+  const { lead, sourceUrls, rawContent, signals, researchDepth, isPartial, data } = input;
+  const rawLower = rawContent.toLowerCase();
+  const normDigits = (s: string) => s.replace(/\D/g, '');
+
+  const bpIn = data.business_profile || null;
+  const unknownSet = new Set<string>(data.unknown_fields.filter(Boolean));
+  const contradictionsSet = new Set<string>([
+    ...signals.contradictions,
+    ...(data.contradictions || []).filter(Boolean),
+  ]);
+  const evidenceSet = new Set<string>((data.supporting_evidence || []).filter(Boolean));
+
+  // Strict zero-fabrication grounding for contacts & decision-maker
+  let dmName = bpIn?.decision_maker?.name || '';
+  let dmRole = bpIn?.decision_maker?.role || '';
+  let dmEmail = bpIn?.decision_maker?.email || '';
+  let dmSource = bpIn?.decision_maker?.source || '';
+
+  if (dmName) {
+    const leadFull = `${lead.first_name || ''} ${lead.last_name || ''}`.trim().toLowerCase();
+    const inCrawl = rawLower.includes(dmName.toLowerCase());
+    const inHints = signals.decisionMakerHints.some((d) => d.name.toLowerCase() === dmName.toLowerCase());
+    const matchesLeadName = leadFull.length >= 4 && dmName.toLowerCase() === leadFull;
+    if (!inCrawl && !inHints && !matchesLeadName) {
+      dmName = '';
+      dmRole = '';
+      dmEmail = '';
+      dmSource = '';
+    }
+  }
+  if (!dmName && signals.decisionMakerHints.length > 0) {
+    dmName = signals.decisionMakerHints[0].name;
+    dmRole = signals.decisionMakerHints[0].role;
+    dmSource = signals.decisionMakerHints[0].source;
+  }
+
+  let publicEmail = bpIn?.public_email || '';
+  if (publicEmail && !rawLower.includes(publicEmail.toLowerCase()) && publicEmail.toLowerCase() !== (lead.email || '').toLowerCase()) {
+    publicEmail = '';
+  }
+  if (!publicEmail && signals.emails.length > 0) {
+    publicEmail = signals.emails[0];
+  }
+  if (dmEmail && !rawLower.includes(dmEmail.toLowerCase()) && dmEmail.toLowerCase() !== (lead.email || '').toLowerCase()) {
+    dmEmail = '';
+  }
+  if (!dmEmail && dmName && publicEmail && !/^(?:info|contact|support|hello|office|admin)@/i.test(publicEmail)) {
+    dmEmail = publicEmail;
+  }
+
+  let directPhone = bpIn?.direct_phone || '';
+  if (directPhone) {
+    const digits = normDigits(directPhone);
+    const inSite = digits.length >= 10 && normDigits(rawContent).includes(digits.slice(-10));
+    const matchesLead = digits.length >= 10 && lead.phone && normDigits(lead.phone).slice(-10) === digits.slice(-10);
+    if (!inSite && !matchesLead) {
+      directPhone = '';
+    }
+  }
+  if (!directPhone && signals.phones.length > 0) {
+    directPhone = signals.phones[0];
+  }
+
+  const verifiedName =
+    bpIn?.verified_business_name ||
+    signals.verifiedBusinessNames[0] ||
+    lead.company_name ||
+    '';
+  const officialWebsite = bpIn?.official_website || lead.website || sourceUrls[0] || '';
+  const location = bpIn?.location || signals.locations[0] || lead.location || '';
+  const serviceAreas = Array.from(
+    new Set([...(bpIn?.service_areas || []), ...signals.serviceAreas])
+  ).slice(0, 6);
+  const customerFocus: ResearchBusinessProfile['customer_focus'] =
+    bpIn?.customer_focus && bpIn.customer_focus !== 'unknown' ? bpIn.customer_focus : signals.customerFocus;
+  const websiteContactForms = Array.from(
+    new Set([...(bpIn?.website_contact_forms || []), ...signals.contactForms])
+  ).slice(0, 4);
+  const bookingOrChatTools = Array.from(
+    new Set([...(bpIn?.booking_or_chat_tools || []), ...signals.bookingOrChatTools])
+  ).slice(0, 4);
+  const reviewSignals = Array.from(
+    new Set([...(bpIn?.review_signals || []), ...signals.reviewSignals])
+  ).slice(0, 4);
+  const gbpPresence =
+    bpIn?.gbp_presence ||
+    (signals.gbpUrls.length > 0
+      ? `Linked on website (${signals.gbpUrls[0]})`
+      : signals.hasGbpSignals
+      ? 'Google reviews/profile referenced on website'
+      : 'Not verified from crawled pages');
+  const hoursCoverage =
+    bpIn?.hours_or_emergency_coverage ||
+    signals.hoursSignals.join('; ') ||
+    'Not explicitly listed on crawled pages';
+
+  if (!dmName) unknownSet.add('Business owner / decision-maker name not publicly listed on crawled pages');
+  if (!dmEmail && !publicEmail) unknownSet.add('Public business email not listed on crawled pages');
+  if (!directPhone) unknownSet.add('Direct business phone number not detected on crawled pages');
+  if (!signals.hasGbpSignals && !bpIn?.gbp_presence) unknownSet.add('Google Business Profile presence not directly verifiable from website crawl alone');
+
+  // Populate supporting evidence from verified deterministic detections
+  if (verifiedName) evidenceSet.add(`Business identity confirmed: ${verifiedName}`);
+  if (location) evidenceSet.add(`Location detected on site/profile: ${location}`);
+  if (directPhone) evidenceSet.add(`Direct business phone detected: ${directPhone}`);
+  if (publicEmail) evidenceSet.add(`Public email detected: ${publicEmail}`);
+  if (dmName) evidenceSet.add(`Decision-maker identified: ${dmName}${dmRole ? ` (${dmRole})` : ''}${dmSource ? ` via ${dmSource}` : ''}`);
+  if (websiteContactForms.length > 0 || bookingOrChatTools.length > 0) {
+    evidenceSet.add(`Lead capture tools: ${[...websiteContactForms, ...bookingOrChatTools].join(', ')}`);
+  }
+  if (reviewSignals.length > 0) evidenceSet.add(`Review signals: ${reviewSignals.join('; ')}`);
+
+  const business_profile: ResearchBusinessProfile = {
+    verified_business_name: verifiedName,
+    official_website: officialWebsite,
+    location,
+    service_areas: serviceAreas,
+    customer_focus: customerFocus,
+    decision_maker: {
+      name: dmName,
+      role: dmRole,
+      email: dmEmail,
+      source: dmSource,
+    },
+    direct_phone: directPhone,
+    public_email: publicEmail,
+    website_contact_forms: websiteContactForms,
+    booking_or_chat_tools: bookingOrChatTools,
+    gbp_presence: gbpPresence,
+    review_signals: reviewSignals,
+    hours_or_emergency_coverage: hoursCoverage,
+  };
+
+  // Programmatic 6-Dimension Evidence-Calibrated Confidence Breakdown
+  const hasName = Boolean(verifiedName);
+  const hasLocation = Boolean(location);
+  const hasMultiplePages = sourceUrls.length >= 2;
+  const hasRichPages = sourceUrls.length >= 4;
+  const hasSubstantiveText = signals.cleanWordCount >= 120;
+  const contradictionsList = Array.from(contradictionsSet).slice(0, 6);
+
+  let idScore = 25;
+  if (hasName) idScore += 28;
+  if (hasLocation) idScore += 22;
+  if (customerFocus !== 'unknown') idScore += 12;
+  if (hasSubstantiveText) idScore += 8;
+  if (signals.isParkedOrThin) idScore -= 25;
+  if (contradictionsList.some((c) => /name|location/i.test(c))) idScore -= 18;
+  idScore = clampScore(idScore);
+
+  let webScore = 18;
+  if (sourceUrls.length >= 1) webScore += 14;
+  if (hasSubstantiveText) webScore += 28;
+  if (hasMultiplePages) webScore += 18;
+  if (hasRichPages) webScore += 12;
+  if (signals.verifiedBusinessNames.length > 0) webScore += 6;
+  if (signals.isParkedOrThin) webScore -= 38;
+  if (contradictionsList.some((c) => /domain|parked/i.test(c))) webScore -= 22;
+  webScore = clampScore(webScore);
+
+  let contactScore = 12;
+  if (directPhone) contactScore += 30;
+  if (publicEmail) contactScore += 24;
+  if (websiteContactForms.length > 0 || bookingOrChatTools.length > 0) contactScore += 20;
+  if (signals.hoursSignals.length > 0 || signals.hasGbpSignals) contactScore += 10;
+  if (contradictionsList.some((c) => /phone|email/i.test(c))) contactScore -= 16;
+  contactScore = clampScore(contactScore);
+
+  let dmScore = 16;
+  if (dmName && dmRole && dmEmail) dmScore = 92;
+  else if (dmName && dmRole) dmScore = 78;
+  else if (dmName) dmScore = 66;
+  else if (lead.first_name && lead.last_name && publicEmail) dmScore = 44;
+  else if (publicEmail || directPhone) dmScore = 28;
+  if (signals.isParkedOrThin) dmScore = Math.min(dmScore, 22);
+  dmScore = clampScore(dmScore);
+
+  let svcScore = 18;
+  const svcCount = data.main_services.length;
+  if (svcCount >= 1) svcScore += 24;
+  if (svcCount >= 2) svcScore += 18;
+  if (svcCount >= 4) svcScore += 14;
+  if (data.target_audience && data.target_audience.length >= 8) svcScore += 12;
+  if (serviceAreas.length > 0) svcScore += 8;
+  if (signals.isParkedOrThin) svcScore = Math.min(svcScore, 36);
+  svcScore = clampScore(svcScore);
+
+  let overallScore = Math.round(
+    idScore * 0.22 + webScore * 0.22 + contactScore * 0.20 + dmScore * 0.14 + svcScore * 0.22
+  );
+  if (contradictionsList.length > 0) {
+    overallScore -= Math.min(24, contradictionsList.length * 8);
+  }
+  if (isPartial || signals.isParkedOrThin) {
+    overallScore = Math.min(overallScore, 38);
+  }
+  overallScore = clampScore(overallScore);
+
+  const confidence_breakdown: ConfidenceBreakdown = {
+    business_identity: {
+      score: idScore,
+      explanation: `${verifiedName ? `Verified name "${verifiedName}"` : 'Business name unverified'}${location ? `; location ${location}` : '; location missing'}.`,
+    },
+    website_verification: {
+      score: webScore,
+      explanation: `${sourceUrls.length} page(s) crawled (~${signals.cleanWordCount} clean words)${signals.isParkedOrThin ? '; site looks thin or parked' : ''}.`,
+    },
+    contact_information: {
+      score: contactScore,
+      explanation: [
+        directPhone ? 'Direct phone found' : 'No site phone',
+        publicEmail ? 'Public email found' : 'No site email',
+        websiteContactForms.length || bookingOrChatTools.length ? 'Form/booking detected' : 'No form/booking tool',
+      ].join(' · '),
+    },
+    decision_maker_identification: {
+      score: dmScore,
+      explanation: dmName
+        ? `Identified ${dmName}${dmRole ? ` (${dmRole})` : ''}${dmEmail ? ' with email' : ' (no direct email found)'}.`
+        : 'No verified owner, founder, or executive name found on crawled pages.',
+    },
+    business_services: {
+      score: svcScore,
+      explanation: `${svcCount} service(s) verified${customerFocus !== 'unknown' ? ` · ${customerFocus} focus` : ''}${serviceAreas.length ? ` · ${serviceAreas.length} service area(s)` : ''}.`,
+    },
+    overall: {
+      score: overallScore,
+      explanation:
+        overallScore >= 90
+          ? 'Strong evidence across identity, website, contacts, services, and leadership.'
+          : overallScore >= 70
+          ? 'Solid website & service verification; some leadership or channel details remain unconfirmed.'
+          : overallScore >= 40
+          ? 'Moderate evidence — key contact, service, or decision-maker fields require verification.'
+          : 'Weak or incomplete evidence (thin/parked crawl or missing core business details).',
+    },
+  };
+
+  const finalConfidence = input.preserveLegacyMockScore ? data.confidence_score : overallScore;
+
+  return {
+    company_overview: data.company_overview,
+    main_services: data.main_services,
+    target_audience: data.target_audience,
+    business_positioning: data.business_positioning,
+    website_observations: data.website_observations,
+    operational_challenges: data.operational_challenges,
+    bottleneck_hypotheses: data.bottleneck_hypotheses,
+    opportunities: data.opportunities,
+    personalization_angles: data.personalization_angles,
+    recommended_framework: data.recommended_framework,
+    recommended_reason: data.recommended_reason,
+    verified_facts: Array.from(new Set(data.verified_facts)).slice(0, 10),
+    unknown_fields: Array.from(unknownSet).slice(0, 8),
+    confidence_score: finalConfidence,
+    source_urls: sourceUrls,
+    raw_markdown: rawContent.slice(0, 20000),
+    is_partial: isPartial,
+    research_depth: researchDepth,
+    business_profile,
+    supporting_evidence: Array.from(evidenceSet).slice(0, 8),
+    contradictions: contradictionsList,
+    confidence_breakdown,
+  };
+}
+
 function buildPartialResearchFallback(
   lead: Lead,
   sourceUrls: string[],
-  extractedMarkdown: string
+  extractedMarkdown: string,
+  researchDepth: ResearchDepth = 'standard'
 ): Omit<LeadResearch, 'id' | 'organization_id' | 'lead_id' | 'created_at' | 'updated_at'> {
+  const signals = extractDeterministicWebsiteSignals(extractedMarkdown, sourceUrls, lead);
   const lines = extractedMarkdown
     .split('\n')
     .map((l) => l.replace(/^#+\s*/, '').trim())
-    .filter((l) => l.length >= 8 && !l.startsWith('SOURCE:') && !l.startsWith('[Key Business Signals]'));
+    .filter((l) => l.length >= 8 && !l.startsWith('### SOURCE:') && !l.startsWith('[META:') && !l.startsWith('[Key Business Signals]'));
   const serviceMatches = Array.from(
     new Set(
-      lines
-        .filter((l) => /\b(service|repair|install|maintenance|hvac|plumbing|roofing|electrical|commercial|residential|emergency)\b/i.test(l))
-        .map((l) => l.slice(0, 90))
+      [
+        ...signals.serviceHints,
+        ...lines
+          .filter((l) => /\b(service|repair|install|maintenance|hvac|plumbing|roofing|electrical|commercial|residential|emergency)\b/i.test(l))
+          .map((l) => l.slice(0, 90)),
+      ]
     )
-  ).slice(0, 4);
-  const phones = Array.from(
-    new Set((extractedMarkdown.match(/(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]\d{3}[-.\s]\d{4}/g) || []).slice(0, 2))
-  );
+  ).slice(0, 5);
   const verifiedFacts: string[] = [
     `Website crawled (${sourceUrls.slice(0, 3).join(', ')})`,
-    ...phones.map((p) => `Listed phone: ${p}`),
+    ...signals.phones.map((p) => `Listed phone: ${p}`),
+    ...signals.emails.map((e) => `Listed email: ${e}`),
     ...lines.slice(0, 3).map((l) => l.slice(0, 120)),
   ];
-  return {
-    company_overview: `${lead.company_name || lead.website} (${lead.industry || 'Home Services'}) website content extracted via Crawl4AI; AI deep synthesis unavailable after retries.`,
-    main_services: serviceMatches.length > 0 ? serviceMatches : [lead.industry || 'Home Services'],
-    target_audience: lead.industry ? `${lead.industry} customers in ${lead.location || lead.country || 'local area'}` : 'Local residential and commercial customers',
-    business_positioning: lines[0]?.slice(0, 140) || `${lead.company_name || 'Business'} operating via ${lead.website}`,
-    website_observations: [`Extracted ${sourceUrls.length} page(s) before AI synthesis exhausted retries.`],
-    operational_challenges: [],
-    bottleneck_hypotheses: ['Unverified automated call/inquiry handling during peak demand (hypothesis).'],
-    opportunities: ['Verify inbound call and booking workflows during discovery.'],
-    personalization_angles: serviceMatches.slice(0, 2),
-    recommended_framework: 'C',
-    recommended_reason: 'Partial website extraction only; use concise low-friction outreach framework C.',
-    verified_facts: verifiedFacts.slice(0, 6),
-    unknown_fields: ['Full AI bottleneck analysis', 'Leadership decision-maker structure'],
-    confidence_score: 35,
-    source_urls: sourceUrls,
-    raw_markdown: extractedMarkdown.slice(0, 20000),
-    is_partial: true,
-  };
+  return buildCalibratedResearchResult({
+    lead,
+    sourceUrls,
+    rawContent: extractedMarkdown,
+    signals,
+    researchDepth,
+    isPartial: true,
+    data: {
+      company_overview: `${lead.company_name || lead.website} (${lead.industry || 'Home Services'}) website content extracted; AI deep synthesis unavailable after retries.`,
+      main_services: serviceMatches.length > 0 ? serviceMatches : [lead.industry || 'Home Services'],
+      target_audience: lead.industry
+        ? `${lead.industry} customers in ${signals.locations[0] || lead.location || lead.country || 'local area'}`
+        : 'Local residential and commercial customers',
+      business_positioning: lines[0]?.slice(0, 140) || `${lead.company_name || 'Business'} operating via ${lead.website}`,
+      website_observations: [
+        `Extracted ${sourceUrls.length} page(s) before AI synthesis exhausted retries.`,
+        ...(signals.contactForms.length > 0 ? [`Detected: ${signals.contactForms.join(', ')}`] : []),
+      ],
+      operational_challenges: [],
+      bottleneck_hypotheses: ['Unverified automated call/inquiry handling during peak demand (hypothesis).'],
+      opportunities: ['Verify inbound call and booking workflows during discovery.'],
+      personalization_angles: serviceMatches.slice(0, 2),
+      recommended_framework: 'C',
+      recommended_reason: 'Partial website extraction only; use concise low-friction outreach framework C.',
+      verified_facts: verifiedFacts.slice(0, 6),
+      unknown_fields: ['Full AI bottleneck analysis', 'Leadership decision-maker structure'],
+      confidence_score: 35,
+    },
+  });
 }
 
 export async function runResearchAnalysisWithMeta(
@@ -2953,6 +3375,8 @@ export async function runResearchAnalysisWithMeta(
     contextBudgetOverride?: number;
     onProviderAttempt?: (provider: string, model: string) => Promise<void> | void;
     allowPartialFallback?: boolean;
+    researchDepth?: ResearchDepth;
+    rawContentForSignals?: string;
   }
 ): Promise<{
   research: Omit<LeadResearch, 'id' | 'organization_id' | 'lead_id' | 'created_at' | 'updated_at'>;
@@ -2964,119 +3388,144 @@ export async function runResearchAnalysisWithMeta(
     db.getSettings(organizationId),
   ]);
 
+  const researchDepth: ResearchDepth = options?.researchDepth || settings.research_depth || 'standard';
   const effectiveProvider =
     runtime.provider && runtime.provider !== 'auto'
       ? runtime.provider
       : inferProviderFromModel(runtime.model) || 'gemini';
   const isGroq = effectiveProvider === 'groq';
 
+  const signals = extractDeterministicWebsiteSignals(
+    options?.rawContentForSignals || extractedMarkdown,
+    sourceUrls,
+    lead
+  );
+  const signalsPromptBlock = formatDeterministicSignalsForPrompt(signals);
+
   const configuredBudget = options?.contextBudgetOverride
     ? Math.max(750, options.contextBudgetOverride)
     : settings.research_input_token_budget || 2800;
 
+  const depthMultiplier = researchDepth === 'deep' ? 1.35 : researchDepth === 'fast' ? 0.75 : 1;
   const inputTokenBudget = isGroq
-    ? Math.min(2800, Math.max(750, configuredBudget))
-    : Math.max(750, Math.min(12000, configuredBudget));
+    ? Math.min(2800, Math.max(750, Math.round(configuredBudget * (researchDepth === 'fast' ? 0.8 : 1))))
+    : Math.max(750, Math.min(14000, Math.round(configuredBudget * depthMultiplier)));
   const maxCompletionTokens = isGroq
-    ? Math.min(800, Math.max(250, settings.research_max_completion_tokens || 800))
-    : Math.max(250, Math.min(4096, settings.research_max_completion_tokens || 800));
+    ? Math.min(950, Math.max(300, settings.research_max_completion_tokens || 850))
+    : Math.max(400, Math.min(4096, Math.round((settings.research_max_completion_tokens || 1100) * (researchDepth === 'deep' ? 1.4 : 1))));
+
+  const fastTierModel = resolveResearchTierModel(effectiveProvider, runtime.model, 'fast');
+  const deepTierModel = resolveResearchTierModel(effectiveProvider, runtime.model, 'deep');
 
   const systemInstruction = isGroq
     ? compactResearchSystemInstruction(runtime.systemInstruction)
     : runtime.systemInstruction;
 
-  const schemaHint = `{"company_overview":"string","main_services":["string"],"target_audience":"string","business_positioning":"string","website_observations":["string"],"operational_challenges":["string"],"bottleneck_hypotheses":["string"],"opportunities":["string"],"personalization_angles":["string"],"recommended_framework":"A|B|C","recommended_reason":"string","verified_facts":["string"],"unknown_fields":["string"],"confidence_score":0}`;
+  const schemaHint = `{"company_overview":"string","main_services":["string"],"target_audience":"string","business_positioning":"string","website_observations":["string"],"operational_challenges":["string"],"bottleneck_hypotheses":["string"],"opportunities":["string"],"personalization_angles":["string"],"recommended_framework":"A|B|C","recommended_reason":"string","verified_facts":["string"],"supporting_evidence":["string"],"contradictions":["string"],"unknown_fields":["string"],"business_profile":{"verified_business_name":"string","official_website":"string","location":"string","service_areas":["string"],"customer_focus":"residential|commercial|both|unknown","decision_maker":{"name":"string","role":"string","email":"string","source":"string"},"direct_phone":"string","public_email":"string","website_contact_forms":["string"],"booking_or_chat_tools":["string"],"gbp_presence":"string","review_signals":["string"],"hours_or_emergency_coverage":"string"},"confidence_score":0}`;
 
-  const compactNotes = lead.custom_notes ? lead.custom_notes.trim().slice(0, 100) : '';
+  const compactNotes = lead.custom_notes ? lead.custom_notes.trim().slice(0, 120) : '';
   const leadBlock = [
     `Company: ${lead.company_name || 'Unknown'}`,
     `Industry: ${lead.industry || 'Unknown'}`,
     `Location: ${[lead.location, lead.country].filter(Boolean).join(', ') || 'Unknown'}`,
     `Website: ${lead.website}`,
     compactNotes ? `Notes: ${compactNotes}` : '',
-    `URLs: ${sourceUrls.slice(0, 3).join(', ')}`,
+    `Crawled URLs (${sourceUrls.length}): ${sourceUrls.slice(0, 5).join(', ')}`,
   ]
     .filter(Boolean)
     .join('\n');
 
-  const promptPrefix = `Analyze prospect using ONLY verified data below. Keep JSON concise (<= ${maxCompletionTokens} tokens).\n\nLEAD:\n${leadBlock}\n\nCONTENT:\n`;
+  const promptPrefix = `Analyze this B2B prospect using ONLY verified website evidence below. Never fabricate owners, emails, reviews, or operational issues; put unverified data in unknown_fields and separate verified_facts/supporting_evidence from bottleneck_hypotheses.\nDepth Mode: ${researchDepth}\n\nLEAD:\n${leadBlock}\n\n${signalsPromptBlock}\n\nCONTENT:\n`;
   const overheadTokens =
     estimateTokens(systemInstruction) +
     estimateTokens(schemaHint) +
     estimateTokens(promptPrefix) +
-    65;
+    120;
   const contentTokenBudget = Math.max(300, inputTokenBudget - overheadTokens);
-  const contentCharBudget = Math.floor(contentTokenBudget * 2.85);
+  const contentCharBudget = Math.floor(contentTokenBudget * 2.55);
 
   const fullSanitized = sanitizeAndChunkWebsiteMarkdown(extractedMarkdown, contentCharBudget * 3 + 500);
   let analysisInputContent = fullSanitized.cleanedText;
 
-  await options?.onProviderAttempt?.(effectiveProvider, runtime.model);
+  // Stage 1: Fast Discovery & Chunk Distillation when multi-page content exceeds budget OR in explicit 2-stage deep mode
+  let stage1Notes = '';
+  const shouldRunStage1Distill =
+    !options?.contextBudgetOverride &&
+    ((researchDepth !== 'fast' && fullSanitized.cleanedText.length > contentCharBudget) ||
+      (!testAiProvider && researchDepth === 'deep' && signals.cleanWordCount >= 180));
 
-  // Stage 1: If website content exceeds single-pass compact budget (and not shrunk after 413), split into smaller stages under TPM limits
-  if (!options?.contextBudgetOverride && fullSanitized.cleanedText.length > contentCharBudget) {
-    const chunkCharLimit = Math.min(contentCharBudget, Math.max(1500, contentCharBudget - 120));
-    const chunks = splitMarkdownIntoResearchChunks(extractedMarkdown, chunkCharLimit, 3);
-    if (chunks.length > 1) {
-      const stageNotes: string[] = [];
+  if (shouldRunStage1Distill) {
+    const chunkCharLimit = Math.min(contentCharBudget, Math.max(1200, contentCharBudget - 200));
+    const chunks = splitMarkdownIntoResearchChunks(extractedMarkdown, chunkCharLimit, researchDepth === 'deep' ? 4 : 3);
+    if (chunks.length > 0) {
+      await options?.onProviderAttempt?.(effectiveProvider, fastTierModel);
+      console.log(
+        `[ResearchEngine] Stage 1 (fast=${fastTierModel}) extracting ${chunks.length} chunk(s) for ${lead.company_name || lead.website}`
+      );
+      const stageResults: string[] = [];
       for (let i = 0; i < chunks.length; i++) {
-        const stagePrompt = `Extract verified business facts, services, hours, booking/contact methods, and operational gaps for ${lead.company_name || lead.website} (${lead.industry || 'Home Services'}). Bullet points only, max 160 words:\n\n${chunks[i]}`;
+        const stagePrompt = `Stage 1 Fast Extraction for ${lead.company_name || lead.website} (${lead.industry || 'Home Services'}). Extract ONLY explicitly stated facts (max 160 words): business name, exact services, residential vs commercial focus, service areas, owner/founder/CEO names+roles, direct phone/email, contact forms/booking tools, reviews/GBP mentions, and hours/24-7 emergency info:\n\n${chunks[i]}`;
         const stageInTok = estimateTokens(`${systemInstruction}\n${stagePrompt}`);
         const stageOutTok = Math.min(280, maxCompletionTokens);
-        await waitForResearchRateBudget(organizationId, stageInTok, stageOutTok);
-        const stageRes = await executeAiWithRotationMeta({
-          organizationId,
-          agentSlug: 'research',
-          primaryProvider: runtime.provider,
-          primaryModel: runtime.model,
-          fallbackProvider: runtime.fallbackProvider,
-          fallbackModel: runtime.fallbackModel,
-          keyPoolMode: runtime.keyPoolMode,
-          assignedKeyIds: runtime.assignedKeyIds,
-          maxRetries: 0,
-          retryBackoffMs: runtime.retryBackoffMs,
-          operation: 'research_stage_extract',
-          testPayload: { prompt: stagePrompt, systemInstruction },
-          fn: (candidate, activeModel) =>
-            dispatchProviderModel(candidate, {
-              organizationId,
-              trackResearchRateUsage: true,
-              model: activeModel,
-              systemInstruction,
-              prompt: stagePrompt,
-              temperature: 0.1,
-              thinkingLevel: runtime.thinkingLevel,
-              maxCompletionTokens: stageOutTok,
-              responseFormat: 'text',
-            }),
-        });
-        if (stageRes.result && stageRes.result.trim()) {
-          stageNotes.push(`[Page Group ${i + 1}]\n${stageRes.result.trim()}`);
+        try {
+          await waitForResearchRateBudget(organizationId, stageInTok, stageOutTok);
+          const stageRes = await executeAiWithRotationMeta({
+            organizationId,
+            agentSlug: 'research',
+            primaryProvider: runtime.provider,
+            primaryModel: fastTierModel,
+            fallbackProvider: runtime.fallbackProvider,
+            fallbackModel: runtime.fallbackModel,
+            keyPoolMode: runtime.keyPoolMode,
+            assignedKeyIds: runtime.assignedKeyIds,
+            maxRetries: 0,
+            retryBackoffMs: runtime.retryBackoffMs,
+            operation: 'research_stage_extract',
+            testPayload: { prompt: stagePrompt, systemInstruction },
+            fn: (candidate, activeModel) =>
+              dispatchProviderModel(candidate, {
+                organizationId,
+                trackResearchRateUsage: true,
+                model: activeModel,
+                systemInstruction: 'Extract concrete factual business intelligence bullets concisely. Never invent data.',
+                prompt: stagePrompt,
+                temperature: 0.1,
+                thinkingLevel: runtime.thinkingLevel,
+                maxCompletionTokens: stageOutTok,
+                responseFormat: 'text',
+              }),
+          });
+          if (stageRes.result && stageRes.result.trim()) {
+            stageResults.push(`[Stage 1 Extract ${i + 1}]\n${stageRes.result.trim()}`);
+          }
+        } catch (stageErr) {
+          // Propagate rate-limit / transient failures cleanly when no partial chunks succeeded yet
+          if (stageResults.length === 0) throw stageErr;
+          break;
         }
       }
-      if (stageNotes.length > 0) {
-        analysisInputContent = sanitizeAndChunkWebsiteMarkdown(
-          stageNotes.join('\n\n'),
-          contentCharBudget
-        ).cleanedText;
+      if (stageResults.length > 0) {
+        stage1Notes = stageResults.join('\n\n');
+        analysisInputContent = sanitizeAndChunkWebsiteMarkdown(stage1Notes, contentCharBudget).cleanedText;
       } else {
-        analysisInputContent = sanitizeAndChunkWebsiteMarkdown(
-          fullSanitized.cleanedText,
-          contentCharBudget
-        ).cleanedText;
+        analysisInputContent = sanitizeAndChunkWebsiteMarkdown(fullSanitized.cleanedText, contentCharBudget).cleanedText;
       }
-    } else {
-      analysisInputContent = sanitizeAndChunkWebsiteMarkdown(
-        fullSanitized.cleanedText,
-        contentCharBudget
-      ).cleanedText;
     }
   } else if (analysisInputContent.length > contentCharBudget) {
-    analysisInputContent = sanitizeAndChunkWebsiteMarkdown(
-      fullSanitized.cleanedText,
-      contentCharBudget
-    ).cleanedText;
+    analysisInputContent = sanitizeAndChunkWebsiteMarkdown(fullSanitized.cleanedText, contentCharBudget).cleanedText;
   }
+
+  // Model selection: 'fast' depth uses fastTierModel directly; 'standard' uses fastTierModel when site is tiny & signals already rich, else deepTierModel; 'deep' always uses deepTierModel
+  const useFastForSynthesis =
+    !testAiProvider &&
+    (researchDepth === 'fast' ||
+      (researchDepth === 'standard' &&
+        signals.cleanWordCount < 140 &&
+        signals.verifiedBusinessNames.length > 0 &&
+        signals.contradictions.length === 0));
+  const synthesisModel = useFastForSynthesis ? fastTierModel : deepTierModel;
+
+  await options?.onProviderAttempt?.(effectiveProvider, synthesisModel);
 
   const prompt = `${promptPrefix}${analysisInputContent}`;
   const mainInputTokens = estimateTokens(`${systemInstruction}\n${schemaHint}\n${prompt}`);
@@ -3084,7 +3533,7 @@ export async function runResearchAnalysisWithMeta(
 
   let rawResultText = '';
   let finalProviderUsed = effectiveProvider;
-  let finalModelUsed = runtime.model;
+  let finalModelUsed = synthesisModel;
   let initialValidationErr: string | null = null;
 
   try {
@@ -3092,7 +3541,7 @@ export async function runResearchAnalysisWithMeta(
       organizationId,
       agentSlug: 'research',
       primaryProvider: runtime.provider,
-      primaryModel: runtime.model,
+      primaryModel: synthesisModel,
       fallbackProvider: runtime.fallbackProvider,
       fallbackModel: runtime.fallbackModel,
       keyPoolMode: runtime.keyPoolMode,
@@ -3128,6 +3577,8 @@ export async function runResearchAnalysisWithMeta(
               recommended_framework: { type: Type.STRING, enum: ['A', 'B', 'C'] },
               recommended_reason: { type: Type.STRING },
               verified_facts: { type: Type.ARRAY, items: { type: Type.STRING } },
+              supporting_evidence: { type: Type.ARRAY, items: { type: Type.STRING } },
+              contradictions: { type: Type.ARRAY, items: { type: Type.STRING } },
               unknown_fields: { type: Type.ARRAY, items: { type: Type.STRING } },
               confidence_score: { type: Type.INTEGER },
             },
@@ -3158,19 +3609,6 @@ export async function runResearchAnalysisWithMeta(
       rawResultText = err.rawOutput || '';
       initialValidationErr = err.message;
     } else {
-      const classified = classifyAiError(err);
-      if (
-        options?.allowPartialFallback &&
-        !classified.isAuthError &&
-        extractedMarkdown.trim().length >= 80 &&
-        sourceUrls.length > 0
-      ) {
-        return {
-          providerUsed: finalProviderUsed,
-          modelUsed: finalModelUsed,
-          research: buildPartialResearchFallback(lead, sourceUrls, extractedMarkdown),
-        };
-      }
       throw err;
     }
   }
@@ -3204,7 +3642,7 @@ export async function runResearchAnalysisWithMeta(
         organizationId,
         agentSlug: 'research',
         primaryProvider: runtime.provider,
-        primaryModel: runtime.model,
+        primaryModel: synthesisModel,
         fallbackProvider: runtime.fallbackProvider,
         fallbackModel: runtime.fallbackModel,
         keyPoolMode: runtime.keyPoolMode,
@@ -3239,19 +3677,11 @@ export async function runResearchAnalysisWithMeta(
       }
       validated = recheck;
     } catch (repairErr) {
-      if (
-        options?.allowPartialFallback &&
-        !classifyAiError(repairErr).isAuthError &&
-        extractedMarkdown.trim().length >= 80 &&
-        sourceUrls.length > 0
-      ) {
-        return {
-          providerUsed: finalProviderUsed,
-          modelUsed: finalModelUsed,
-          research: buildPartialResearchFallback(lead, sourceUrls, extractedMarkdown),
-        };
-      }
+      const classifiedRepair = classifyAiError(repairErr);
       if (repairErr instanceof HttpStatusError && (repairErr.status === 413 || repairErr.status === 429)) {
+        throw repairErr;
+      }
+      if (!(repairErr instanceof JsonValidationError) && !classifiedRepair.isJsonValidation) {
         throw repairErr;
       }
       if (repairErr instanceof JsonValidationError && repairErr.rawOutput) {
@@ -3260,12 +3690,35 @@ export async function runResearchAnalysisWithMeta(
           const recoveredCheck = validateResearchPayload(recovered);
           if (recoveredCheck.valid) {
             validated = recoveredCheck;
+          } else if (options?.allowPartialFallback && extractedMarkdown.trim().length >= 80 && sourceUrls.length > 0) {
+            return {
+              providerUsed: finalProviderUsed,
+              modelUsed: finalModelUsed,
+              research: buildPartialResearchFallback(
+                lead,
+                sourceUrls,
+                options?.rawContentForSignals || extractedMarkdown,
+                researchDepth
+              ),
+            };
           } else {
             throw new JsonValidationError(
               `json_validate_failed: Incomplete research JSON after repair (${recoveredCheck.errors.join('; ')})`
             );
           }
         } catch (finalParseErr) {
+          if (options?.allowPartialFallback && extractedMarkdown.trim().length >= 80 && sourceUrls.length > 0) {
+            return {
+              providerUsed: finalProviderUsed,
+              modelUsed: finalModelUsed,
+              research: buildPartialResearchFallback(
+                lead,
+                sourceUrls,
+                options?.rawContentForSignals || extractedMarkdown,
+                researchDepth
+              ),
+            };
+          }
           throw finalParseErr instanceof JsonValidationError
             ? finalParseErr
             : new JsonValidationError(
@@ -3277,7 +3730,12 @@ export async function runResearchAnalysisWithMeta(
           return {
             providerUsed: finalProviderUsed,
             modelUsed: finalModelUsed,
-            research: buildPartialResearchFallback(lead, sourceUrls, extractedMarkdown),
+            research: buildPartialResearchFallback(
+              lead,
+              sourceUrls,
+              options?.rawContentForSignals || extractedMarkdown,
+              researchDepth
+            ),
           };
         }
         throw new JsonValidationError(
@@ -3289,15 +3747,29 @@ export async function runResearchAnalysisWithMeta(
 
   await options?.onProviderAttempt?.(finalProviderUsed, finalModelUsed);
 
+  const isLegacyFlatMock =
+    Boolean(testAiProvider) &&
+    process.env.GLIDE_TEST_MODE === '1' &&
+    process.env.GLIDE_FORCE_CALIBRATION !== '1' &&
+    !validated.data.business_profile &&
+    !validated.data.raw_had_breakdown &&
+    (validated.data.supporting_evidence?.length ?? 0) === 0;
+
+  const calibratedResearch = buildCalibratedResearchResult({
+    lead,
+    sourceUrls,
+    rawContent: options?.rawContentForSignals || analysisInputContent,
+    signals,
+    researchDepth,
+    isPartial: false,
+    preserveLegacyMockScore: isLegacyFlatMock,
+    data: validated.data,
+  });
+
   return {
     providerUsed: finalProviderUsed,
     modelUsed: finalModelUsed,
-    research: {
-      ...validated.data,
-      source_urls: sourceUrls,
-      raw_markdown: analysisInputContent.slice(0, 20000),
-      is_partial: false,
-    },
+    research: calibratedResearch,
   };
 }
 

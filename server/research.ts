@@ -3,7 +3,7 @@ import { decryptSecret, validateExternalHttpUrl } from './crypto.ts';
 import { db } from './db.ts';
 import { sendDiscordNotification } from './discord.ts';
 import { sanitizeAndChunkWebsiteMarkdown } from './research-sanitize.ts';
-import type { LeadResearch } from './types.ts';
+import type { LeadResearch, ResearchDepth } from './types.ts';
 import { broadcastToOrg } from './ws.ts';
 
 export interface Crawl4AIConfig {
@@ -79,11 +79,13 @@ export async function getCrawl4AIConfig(organizationId: string): Promise<Crawl4A
 export class CrawlError extends Error {
   isTransient: boolean;
   statusCode?: number;
-  constructor(message: string, options?: { isTransient?: boolean; statusCode?: number }) {
+  isUnreachable?: boolean;
+  constructor(message: string, options?: { isTransient?: boolean; statusCode?: number; isUnreachable?: boolean }) {
     super(message);
     this.name = 'CrawlError';
     this.isTransient = options?.isTransient ?? true;
     this.statusCode = options?.statusCode;
+    this.isUnreachable = options?.isUnreachable;
   }
 }
 
@@ -166,6 +168,7 @@ async function crawl4aiCrawlBatch(
   let lastErr: unknown;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
+      console.log(`[Crawl4AI] POST ${config.baseUrl}/crawl (${urls.length} URL${urls.length === 1 ? '' : 's'}): ${urls[0]}`);
       const res = await fetch(`${config.baseUrl}/crawl`, {
         method: 'POST',
         headers: buildCrawl4AIHeaders(config.apiToken),
@@ -179,10 +182,11 @@ async function crawl4aiCrawlBatch(
         const err = new CrawlError(`Crawl4AI crawl failed (${res.status}): ${text.slice(0, 220)}`, {
           isTransient,
           statusCode: res.status,
+          isUnreachable: false,
         });
         if (isTransient && attempt === 0) {
           lastErr = err;
-          await new Promise((r) => setTimeout(r, 500));
+          await new Promise((r) => setTimeout(r, 400));
           continue;
         }
         throw err;
@@ -192,6 +196,7 @@ async function crawl4aiCrawlBatch(
       if (payload.success === false && !Array.isArray(payload.results)) {
         throw new CrawlError(payload.detail || payload.error || 'Crawl4AI returned an unsuccessful response.', {
           isTransient: true,
+          isUnreachable: false,
         });
       }
 
@@ -222,16 +227,17 @@ async function crawl4aiCrawlBatch(
         throw err;
       }
       const msg = err instanceof Error ? err.message : String(err);
+      const isNetworkUnreachable = /ECONNREFUSED|ENOTFOUND|EHOSTUNREACH|EAI_AGAIN|fetch failed|connect ECONN/i.test(msg);
       const looksTransient =
         err instanceof CrawlError
           ? err.isTransient
           : /timeout|timed out|abort|ECONNRESET|ECONNREFUSED|ENOTFOUND|fetch failed|network|socket/i.test(msg);
-      if (looksTransient && attempt === 0) {
-        await new Promise((r) => setTimeout(r, 500));
+      if (looksTransient && attempt === 0 && !isNetworkUnreachable) {
+        await new Promise((r) => setTimeout(r, 400));
         continue;
       }
       if (err instanceof CrawlError) throw err;
-      throw new CrawlError(msg, { isTransient: looksTransient });
+      throw new CrawlError(msg, { isTransient: looksTransient, isUnreachable: isNetworkUnreachable });
     }
   }
   throw lastErr instanceof Error ? lastErr : new CrawlError('Crawl4AI batch crawl failed', { isTransient: true });
@@ -246,18 +252,241 @@ async function crawl4aiMap(config: Crawl4AIConfig, url: string): Promise<{
   if (!first) {
     return { rootPage: null, links: [url] };
   }
-  const uniqueLinks = Array.from(new Set([url, ...first.internalLinks])).slice(0, 24);
+  const uniqueLinks = Array.from(new Set([url, ...first.internalLinks])).slice(0, 30);
   return {
     rootPage: first.markdown ? { url: first.url, markdown: first.markdown } : null,
     links: uniqueLinks,
   };
 }
 
-function selectRelevantUrls(baseUrl: string, discovered: string[]): string[] {
+function decodeBasicEntities(s: string): string {
+  return s
+    .replace(/&amp;/g, '&')
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&apos;/g, "'")
+    .replace(/&nbsp;/g, ' ');
+}
+
+function extractHtmlStructuredMetaAndMarkdown(
+  pageUrl: string,
+  html: string
+): { markdown: string; internalLinks: string[] } {
+  const metaLines: string[] = [];
+  const internalLinks: string[] = [];
+  const baseParsed = new URL(pageUrl);
+
+  const titleMatch = /<title[^>]*>([\s\S]*?)<\/title>/i.exec(html);
+  if (titleMatch?.[1]) {
+    const t = decodeBasicEntities(titleMatch[1].replace(/\s+/g, ' ').trim());
+    if (t) metaLines.push(`[META:TITLE] ${t}`);
+  }
+
+  const descMatch =
+    /<meta[^>]+name=["']description["'][^>]+content=["']([^"']+)["']/i.exec(html) ||
+    /<meta[^>]+content=["']([^"']+)["'][^>]+name=["']description["']/i.exec(html);
+  if (descMatch?.[1]) {
+    metaLines.push(`[META:DESCRIPTION] ${decodeBasicEntities(descMatch[1].trim())}`);
+  }
+
+  // Extract JSON-LD structured business / founder / rating / address metadata
+  const ldRe = /<script[^>]+type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
+  let ldMatch: RegExpExecArray | null;
+  while ((ldMatch = ldRe.exec(html)) !== null) {
+    try {
+      const parsed = JSON.parse(ldMatch[1].trim()) as unknown;
+      const nodes = Array.isArray(parsed)
+        ? parsed
+        : parsed && typeof parsed === 'object' && Array.isArray((parsed as { '@graph'?: unknown[] })['@graph'])
+        ? (parsed as { '@graph': unknown[] })['@graph']
+        : [parsed];
+      for (const node of nodes) {
+        if (!node || typeof node !== 'object') continue;
+        const obj = node as Record<string, unknown>;
+        if (typeof obj.name === 'string' && obj.name.trim()) {
+          const t = String(obj['@type'] || '');
+          if (/person/i.test(t)) {
+            metaLines.push(`[META:DECISION_MAKER] ${obj.name.trim()} | ${String(obj.jobTitle || 'Leadership')}`);
+          } else {
+            metaLines.push(`[META:BUSINESS_NAME] ${obj.name.trim()}`);
+          }
+        }
+        if (typeof obj.telephone === 'string' && obj.telephone.trim()) {
+          metaLines.push(`tel:${obj.telephone.trim()}`);
+        }
+        if (typeof obj.email === 'string' && obj.email.trim()) {
+          metaLines.push(`mailto:${obj.email.trim()}`);
+        }
+        if (obj.founder && typeof obj.founder === 'object') {
+          const founder = obj.founder as Record<string, unknown>;
+          if (typeof founder.name === 'string' && founder.name.trim()) {
+            metaLines.push(`[META:DECISION_MAKER] ${founder.name.trim()} | Founder`);
+          }
+        }
+        if (obj.address && typeof obj.address === 'object') {
+          const addr = obj.address as Record<string, unknown>;
+          const locParts = [addr.streetAddress, addr.addressLocality, addr.addressRegion, addr.postalCode]
+            .filter((x) => typeof x === 'string' && x.trim())
+            .map((x) => String(x).trim());
+          if (locParts.length > 0) metaLines.push(`[META:LOCATION] ${locParts.join(', ')}`);
+        }
+        if (obj.areaServed) {
+          const areas = Array.isArray(obj.areaServed) ? obj.areaServed : [obj.areaServed];
+          const names = areas
+            .map((a) => (typeof a === 'string' ? a : typeof a === 'object' && a ? String((a as { name?: string }).name || '') : ''))
+            .filter(Boolean);
+          if (names.length > 0) metaLines.push(`[META:AREA_SERVED] ${names.join(', ')}`);
+        }
+        if (obj.aggregateRating && typeof obj.aggregateRating === 'object') {
+          const ar = obj.aggregateRating as Record<string, unknown>;
+          if (ar.ratingValue) {
+            metaLines.push(`${ar.ratingValue} stars (${ar.reviewCount || ar.ratingCount || ''} reviews)`);
+          }
+        }
+        if (typeof obj.openingHours === 'string') {
+          metaLines.push(`[META:OPENING_HOURS] ${obj.openingHours}`);
+        }
+      }
+    } catch {
+      // Ignore malformed JSON-LD
+    }
+  }
+
+  if (/<form[\s>]/i.test(html)) {
+    metaLines.push('[META:HAS_FORM] true');
+  }
+
+  // Extract links, mailto, tel, GBP maps URLs
+  const hrefRe = /href=["']([^"']+)["']/gi;
+  let hm: RegExpExecArray | null;
+  while ((hm = hrefRe.exec(html)) !== null) {
+    const href = hm[1].trim();
+    if (!href || href.startsWith('#') || /^javascript:/i.test(href)) continue;
+    if (/^(mailto:|tel:)/i.test(href)) {
+      metaLines.push(href);
+      continue;
+    }
+    if (/google\.com\/maps|maps\.app\.goo\.gl|g\.page\//i.test(href)) {
+      metaLines.push(href);
+    }
+    try {
+      const resolved = new URL(href, baseParsed);
+      resolved.hash = '';
+      if (resolved.hostname.toLowerCase() === baseParsed.hostname.toLowerCase()) {
+        validateExternalHttpUrl(resolved.toString());
+        internalLinks.push(resolved.toString());
+      }
+    } catch {
+      // Ignore non-external or invalid URLs
+    }
+  }
+
+  // Convert body HTML to clean Markdown preserving headings & paragraphs
+  const cleanHtml = html
+    .replace(/<script[\s\S]*?>[\s\S]*?<\/script>/gi, ' ')
+    .replace(/<style[\s\S]*?>[\s\S]*?<\/style>/gi, ' ')
+    .replace(/<noscript[\s\S]*?>[\s\S]*?<\/noscript>/gi, ' ')
+    .replace(/<svg[\s\S]*?>[\s\S]*?<\/svg>/gi, ' ')
+    .replace(/<h([1-3])[^>]*>([\s\S]*?)<\/h\1>/gi, (_m, lvl, txt) => `\n${'#'.repeat(Number(lvl))} ${txt.replace(/<[^>]+>/g, ' ').trim()}\n`)
+    .replace(/<li[^>]*>([\s\S]*?)<\/li>/gi, (_m, txt) => `\n- ${txt.replace(/<[^>]+>/g, ' ').trim()}`)
+    .replace(/<\/(?:p|div|section|article|header|footer|tr|br)>/gi, '\n')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/<[^>]+>/g, ' ');
+
+  const textBody = decodeBasicEntities(cleanHtml)
+    .replace(/[ \t]+/g, ' ')
+    .replace(/\n\s*\n\s*\n+/g, '\n\n')
+    .trim();
+
+  const metaHeader = metaLines.length > 0 ? `${Array.from(new Set(metaLines)).join('\n')}\n\n` : '';
+  return {
+    markdown: `${metaHeader}${textBody}`.trim(),
+    internalLinks: Array.from(new Set(internalLinks)).slice(0, 30),
+  };
+}
+
+async function directHttpFetchPage(url: string, timeoutMs = 12000): Promise<{ url: string; markdown: string; internalLinks: string[] } | null> {
+  validateExternalHttpUrl(url);
+  const res = await fetch(url, {
+    method: 'GET',
+    headers: {
+      'User-Agent': 'Mozilla/5.0 (compatible; GLIDE-Research/2.0)',
+      Accept: 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8',
+    },
+    redirect: 'follow',
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+  if (!res.ok) {
+    throw new CrawlError(`HTTP ${res.status} fetching ${url}`, {
+      isTransient: res.status >= 500 || res.status === 429 || res.status === 408,
+      statusCode: res.status,
+    });
+  }
+  const contentType = (res.headers.get('content-type') || '').toLowerCase();
+  if (contentType && !contentType.includes('text/') && !contentType.includes('html') && !contentType.includes('xml') && !contentType.includes('json')) {
+    return null;
+  }
+  const finalUrl = res.url || url;
+  const body = await res.text();
+  if (!body || !body.trim()) return null;
+  if (contentType.includes('text/plain') || contentType.includes('text/markdown')) {
+    return { url: finalUrl, markdown: body.trim(), internalLinks: [] };
+  }
+  const extracted = extractHtmlStructuredMetaAndMarkdown(finalUrl, body);
+  return { url: finalUrl, markdown: extracted.markdown, internalLinks: extracted.internalLinks };
+}
+
+async function directHttpCrawlWebsite(
+  targetUrl: string,
+  maxPages: number
+): Promise<Array<{ url: string; markdown: string }>> {
+  console.log(`[Crawler-Fallback] Direct HTTP parallel fetch starting for ${targetUrl} (maxPages=${maxPages})`);
+  const root = await directHttpFetchPage(targetUrl, 12000);
+  if (!root || !root.markdown) {
+    throw new CrawlError(`Could not extract readable content from ${targetUrl}.`, { isTransient: true });
+  }
+
+  const pagesToCrawl = selectRelevantUrls(targetUrl, root.internalLinks, maxPages);
+  const seen = new Set<string>([canonicalUrlKey(targetUrl), canonicalUrlKey(root.url)]);
+  const scrapedPages: Array<{ url: string; markdown: string }> = [{ url: root.url, markdown: root.markdown }];
+
+  const remaining = pagesToCrawl.filter((u) => !seen.has(canonicalUrlKey(u)));
+  if (remaining.length > 0) {
+    const results = await Promise.allSettled(remaining.map((u) => directHttpFetchPage(u, 10000)));
+    for (const r of results) {
+      if (r.status === 'fulfilled' && r.value && r.value.markdown && !seen.has(canonicalUrlKey(r.value.url))) {
+        seen.add(canonicalUrlKey(r.value.url));
+        scrapedPages.push({ url: r.value.url, markdown: r.value.markdown });
+      }
+    }
+  }
+  console.log(`[Crawler-Fallback] Extracted ${scrapedPages.length} page(s) via direct HTTP for ${targetUrl}`);
+  return scrapedPages;
+}
+
+function getMaxPagesForDepth(depth: ResearchDepth): number {
+  if (depth === 'fast') return 2;
+  if (depth === 'deep') return 6;
+  return 4;
+}
+
+function selectRelevantUrls(baseUrl: string, discovered: string[], maxPages = 4): string[] {
   const priorityKeywords = [
-    'service',
     'about',
+    'team',
+    'staff',
+    'leadership',
+    'owner',
+    'founder',
+    'service',
     'contact',
+    'review',
+    'testimonial',
+    'area',
+    'location',
+    'commercial',
+    'residential',
     'repair',
     'install',
     'hvac',
@@ -267,6 +496,9 @@ function selectRelevantUrls(baseUrl: string, discovered: string[]): string[] {
     'emergency',
     'book',
     'schedule',
+    'quote',
+    'estimate',
+    'faq',
   ];
 
   const seenKeys = new Set<string>();
@@ -274,7 +506,7 @@ function selectRelevantUrls(baseUrl: string, discovered: string[]): string[] {
   for (const raw of [baseUrl, ...discovered]) {
     try {
       const validated = validateExternalHttpUrl(raw).toString();
-      if (/\.(pdf|jpg|jpeg|png|gif|svg|webp|mp4|zip)$/i.test(validated)) continue;
+      if (/\.(pdf|jpg|jpeg|png|gif|svg|webp|mp4|zip|css|js)$/i.test(validated)) continue;
       const key = canonicalUrlKey(validated);
       if (seenKeys.has(key)) continue;
       seenKeys.add(key);
@@ -289,14 +521,17 @@ function selectRelevantUrls(baseUrl: string, discovered: string[]): string[] {
     const lower = u.toLowerCase();
     let score = canonicalUrlKey(u) === baseKey ? 100 : 0;
     for (const kw of priorityKeywords) {
-      if (lower.includes(kw)) score += 10;
+      if (lower.includes(kw)) score += 12;
+    }
+    if (/\/(?:privacy|terms|cookie|cart|checkout|wp-content|tag|category)\b/i.test(lower)) {
+      score -= 40;
     }
     return { url: u, score };
   });
 
   return scored
     .sort((a, b) => b.score - a.score)
-    .slice(0, 4)
+    .slice(0, Math.max(1, maxPages))
     .map((s) => s.url);
 }
 
@@ -354,6 +589,7 @@ export interface ResearchLeadOptions {
   cachedCrawl?: { sourceUrls: string[]; rawCombinedMarkdown: string } | null;
   contextBudgetOverride?: number;
   allowPartialFallback?: boolean;
+  researchDepth?: ResearchDepth;
   onCrawlSuccess?: (crawl: { sourceUrls: string[]; rawCombinedMarkdown: string }) => Promise<void> | void;
   onStage?: (
     stage: string,
@@ -397,6 +633,8 @@ export async function researchLeadWebsiteWithMeta(
       getCrawl4AIConfig(organizationId),
       db.getSettings(organizationId),
     ]);
+    const researchDepth: ResearchDepth = options?.researchDepth || settings.research_depth || 'standard';
+    const maxPages = getMaxPagesForDepth(researchDepth);
 
     let sourceUrls: string[] = [];
     let rawCombinedMarkdown = '';
@@ -405,66 +643,80 @@ export async function researchLeadWebsiteWithMeta(
     if (options?.cachedCrawl?.rawCombinedMarkdown && options.cachedCrawl.sourceUrls.length > 0) {
       sourceUrls = options.cachedCrawl.sourceUrls;
       rawCombinedMarkdown = options.cachedCrawl.rawCombinedMarkdown;
-      await options?.onStage?.('sanitizing', 40);
+      console.log(`[ResearchEngine] Reusing job cached crawl (${sourceUrls.length} page(s)) for ${targetUrl}`);
+      await options?.onStage?.('extracting', 38);
     } else {
       const dbCached = !options?.force ? await db.getCrawlCache(urlCacheKey).catch(() => null) : null;
       if (dbCached && dbCached.raw_markdown && dbCached.source_urls.length > 0) {
         sourceUrls = dbCached.source_urls;
         rawCombinedMarkdown = dbCached.raw_markdown;
+        console.log(`[ResearchEngine] Hit crawl_cache (${sourceUrls.length} page(s)) for ${targetUrl}`);
         await options?.onCrawlSuccess?.({ sourceUrls, rawCombinedMarkdown });
-        await options?.onStage?.('sanitizing', 40);
+        await options?.onStage?.('extracting', 38);
       } else {
-        if (!crawl4aiConfig.baseUrl) {
-          throw new Error(
-            'Crawl4AI private endpoint is not configured. Set CRAWL4AI_BASE_URL in environment variables or Settings.'
-          );
-        }
-
         await options?.onStage?.('crawling', 15);
-        // Step 1: Crawl root website to map internal links and extract root Markdown
-        const { rootPage, links: discoveredLinks } = await crawl4aiMap(crawl4aiConfig, targetUrl);
-
-        // Step 2: Score and select the most relevant business pages (home + up to 3 subpages)
-        const pagesToCrawl = selectRelevantUrls(targetUrl, discoveredLinks);
         const scrapedPages: Array<{ url: string; markdown: string }> = [];
-        const seenScraped = new Set<string>();
 
-        if (rootPage) {
-          scrapedPages.push(rootPage);
-          seenScraped.add(canonicalUrlKey(rootPage.url));
-          seenScraped.add(canonicalUrlKey(targetUrl));
-        }
-
-        // Step 3: Extract Markdown from remaining selected pages
-        const remainingUrls = pagesToCrawl.filter((u) => !seenScraped.has(canonicalUrlKey(u)));
-        if (remainingUrls.length > 0) {
+        if (crawl4aiConfig.baseUrl) {
           try {
-            const subPages = await crawl4aiCrawlBatch(crawl4aiConfig, remainingUrls);
-            for (const page of subPages) {
-              if (page.markdown && !seenScraped.has(canonicalUrlKey(page.url))) {
-                scrapedPages.push({ url: page.url, markdown: page.markdown });
-                seenScraped.add(canonicalUrlKey(page.url));
-              }
+            const { rootPage, links: discoveredLinks } = await crawl4aiMap(crawl4aiConfig, targetUrl);
+            const pagesToCrawl = selectRelevantUrls(targetUrl, discoveredLinks, maxPages);
+            const seenScraped = new Set<string>();
+
+            if (rootPage) {
+              scrapedPages.push(rootPage);
+              seenScraped.add(canonicalUrlKey(rootPage.url));
+              seenScraped.add(canonicalUrlKey(targetUrl));
             }
-          } catch {
-            for (const pageUrl of remainingUrls) {
+
+            const remainingUrls = pagesToCrawl.filter((u) => !seenScraped.has(canonicalUrlKey(u)));
+            if (remainingUrls.length > 0) {
               try {
-                const single = await crawl4aiCrawlBatch(crawl4aiConfig, [pageUrl]);
-                for (const page of single) {
+                const subPages = await crawl4aiCrawlBatch(crawl4aiConfig, remainingUrls);
+                for (const page of subPages) {
                   if (page.markdown && !seenScraped.has(canonicalUrlKey(page.url))) {
                     scrapedPages.push({ url: page.url, markdown: page.markdown });
                     seenScraped.add(canonicalUrlKey(page.url));
                   }
                 }
               } catch {
-                // Continue with other pages if a single subpage fails
+                // Parallel individual subpage fallback via Crawl4AI
+                const settled = await Promise.allSettled(
+                  remainingUrls.map((pageUrl) => crawl4aiCrawlBatch(crawl4aiConfig, [pageUrl]))
+                );
+                for (const item of settled) {
+                  if (item.status === 'fulfilled') {
+                    for (const page of item.value) {
+                      if (page.markdown && !seenScraped.has(canonicalUrlKey(page.url))) {
+                        scrapedPages.push({ url: page.url, markdown: page.markdown });
+                        seenScraped.add(canonicalUrlKey(page.url));
+                      }
+                    }
+                  }
+                }
               }
             }
+          } catch (crawlErr) {
+            // Fall back to direct HTTP crawler ONLY if Crawl4AI host is unreachable (e.g. local/unconfigured server),
+            // preserving explicit Crawl4AI HTTP error responses so misconfigured auth/rate-limits surface properly.
+            if (crawlErr instanceof CrawlError && crawlErr.isUnreachable) {
+              console.warn(
+                `[Crawl4AI] Endpoint unreachable (${crawlErr.message}); falling back to direct HTTP crawler for ${targetUrl}`
+              );
+              const fallbackPages = await directHttpCrawlWebsite(targetUrl, maxPages);
+              scrapedPages.push(...fallbackPages);
+            } else {
+              throw crawlErr;
+            }
           }
+        } else {
+          console.log(`[Crawl4AI] Endpoint not configured; using direct HTTP parallel crawler for ${targetUrl}`);
+          const directPages = await directHttpCrawlWebsite(targetUrl, maxPages);
+          scrapedPages.push(...directPages);
         }
 
         if (scrapedPages.length === 0) {
-          throw new CrawlError(`Crawl4AI could not extract readable content from ${targetUrl}.`, {
+          throw new CrawlError(`Could not extract readable content from ${targetUrl}.`, {
             isTransient: true,
           });
         }
@@ -479,18 +731,19 @@ export async function researchLeadWebsiteWithMeta(
             urlKey: urlCacheKey,
             canonicalUrl: targetUrl,
             sourceUrls,
-            rawMarkdown: rawCombinedMarkdown.slice(0, 45000),
+            rawMarkdown: rawCombinedMarkdown.slice(0, 60000),
           })
           .catch(() => {});
-        await options?.onCrawlSuccess?.({ sourceUrls, rawCombinedMarkdown: rawCombinedMarkdown.slice(0, 45000) });
-        await options?.onStage?.('sanitizing', 40);
+        await options?.onCrawlSuccess?.({ sourceUrls, rawCombinedMarkdown: rawCombinedMarkdown.slice(0, 60000) });
+        await options?.onStage?.('extracting', 38);
       }
     }
 
-    const inputTokenBudget = options?.contextBudgetOverride
+    const depthTokenMultiplier = researchDepth === 'deep' ? 1.35 : researchDepth === 'fast' ? 0.75 : 1;
+    const baseTokenBudget = options?.contextBudgetOverride
       ? Math.max(750, options.contextBudgetOverride)
-      : Math.max(800, Math.min(12000, settings.research_input_token_budget || 2800));
-    const maxSanitizedChars = Math.max(2400, Math.min(20000, Math.floor(inputTokenBudget * 6.5)));
+      : Math.max(800, Math.min(12000, Math.round((settings.research_input_token_budget || 2800) * depthTokenMultiplier)));
+    const maxSanitizedChars = Math.max(2400, Math.min(26000, Math.floor(baseTokenBudget * 6.5)));
     const { cleanedText: combinedMarkdown } = sanitizeAndChunkWebsiteMarkdown(rawCombinedMarkdown, maxSanitizedChars);
 
     await options?.onStage?.('analyzing', 65);
@@ -503,6 +756,8 @@ export async function researchLeadWebsiteWithMeta(
         contextBudgetOverride: options?.contextBudgetOverride,
         onProviderAttempt: options?.onProviderAttempt,
         allowPartialFallback: options?.allowPartialFallback,
+        researchDepth,
+        rawContentForSignals: rawCombinedMarkdown,
       }
     );
 
@@ -516,13 +771,17 @@ export async function researchLeadWebsiteWithMeta(
     });
     await options?.onStage?.('completed', 100, { providerAttempted: providerUsed, modelAttempted: modelUsed });
 
+    console.log(
+      `[ResearchEngine] Completed lead=${leadId} (${lead.company_name || lead.email}) depth=${researchDepth} pages=${saved.source_urls.length} confidence=${saved.confidence_score}% provider=${providerUsed}/${modelUsed}`
+    );
+
     const log = await db.logActivity({
       organization_id: organizationId,
       actor_id: null,
       entity_type: 'lead',
       entity_id: leadId,
       action: 'research_completed',
-      summary: `Researched ${lead.company_name || lead.email} (${saved.source_urls.length} pages, confidence ${saved.confidence_score}%, ${providerUsed}/${modelUsed}${saved.is_partial ? ', partial' : ''})`,
+      summary: `Researched ${lead.company_name || lead.email} (${saved.source_urls.length} pages, ${researchDepth}, confidence ${saved.confidence_score}%, ${providerUsed}/${modelUsed}${saved.is_partial ? ', partial' : ''})`,
       level: 'info',
     });
 

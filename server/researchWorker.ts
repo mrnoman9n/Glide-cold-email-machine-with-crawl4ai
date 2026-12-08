@@ -14,17 +14,41 @@ import type { ResearchDashboardStats, ResearchJob } from './types.ts';
 import { broadcastToOrg } from './ws.ts';
 
 const WORKER_INSTANCE_ID = `research-worker-${os.hostname()}-${process.pid}`;
-const ACTIVE_POLL_MS = 2_500;
+const ACTIVE_POLL_MS = 2_000;
 const STALE_SWEEP_MS = 30_000;
 const BACKFILL_SWEEP_MS = 60_000;
 
 let loopTimer: NodeJS.Timeout | null = null;
+let wakeTimer: NodeJS.Timeout | null = null;
+let wakeTargetAt = 0;
 let isRunningLoop = false;
 let wakeRequested = false;
 let started = false;
 let lastStaleSweepAt = 0;
 let lastBackfillAt = 0;
+let activeCyclePromise: Promise<number> | null = null;
 const activeJobsById = new Map<string, Promise<void>>();
+const activeJobOrgById = new Map<string, string>();
+const lastRateLogByOrg = new Map<string, number>();
+
+function scheduleWakeAfter(delayMs: number): void {
+  if (!started) return;
+  const clamped = Math.max(25, Math.min(ACTIVE_POLL_MS, Math.round(delayMs)));
+  const targetAt = Date.now() + clamped;
+  if (wakeTimer && wakeTargetAt <= targetAt + 20) {
+    return;
+  }
+  if (wakeTimer) {
+    clearTimeout(wakeTimer);
+    wakeTimer = null;
+  }
+  wakeTargetAt = targetAt;
+  wakeTimer = setTimeout(() => {
+    wakeTimer = null;
+    wakeTargetAt = 0;
+    pumpLoop().catch(() => {});
+  }, clamped);
+}
 
 export async function buildResearchDashboardData(organizationId: string): Promise<ResearchDashboardStats> {
   const [snapshot, rateStatus, agentCfg, settings, errorCounts, providerStatuses] = await Promise.all([
@@ -70,6 +94,9 @@ export async function buildResearchDashboardData(organizationId: string): Promis
     totalQueued,
     activeWorkers: Math.max(snapshot.processing, activeJobsById.size),
     completionPct,
+    completionRate: completionPct,
+    avgConfidenceScore: snapshot.avgConfidenceScore ?? 0,
+    researchDepth: settings.research_depth || 'standard',
     avgDurationMs: snapshot.avgDurationMs,
     estimatedRemainingMs,
     leadsPerMinute,
@@ -99,11 +126,21 @@ async function processSingleResearchJob(job: ResearchJob, reservationId?: string
   const startedAtMs = Date.now();
   let lastAttemptedProvider = job.provider_attempted || '';
   let lastAttemptedModel = job.model_attempted || '';
+  const settings = await db.getSettings(job.organization_id);
+  const researchDepth = settings.research_depth || 'standard';
+
+  console.log(
+    `[ResearchWorker] Research started job=${job.id} lead=${job.lead_id} attempt=${job.attempts + 1}/${job.max_attempts} priority=${job.priority} depth=${researchDepth}`
+  );
 
   const leaseHeartbeat = setInterval(() => {
     db.renewResearchJobLease(job.id, WORKER_INSTANCE_ID, 120_000).catch(() => {});
   }, 30_000);
 
+  broadcastToOrg(job.organization_id, 'lead:updated', {
+    leadId: job.lead_id,
+    research_status: 'researching',
+  });
   broadcastToOrg(job.organization_id, 'research:job_updated', {
     id: job.id,
     lead_id: job.lead_id,
@@ -141,6 +178,7 @@ async function processSingleResearchJob(job: ResearchJob, reservationId?: string
         managedByQueue: true,
         cachedCrawl,
         contextBudgetOverride: job.context_budget_override ?? undefined,
+        researchDepth,
         allowPartialFallback: isFinalAttempt,
         onCrawlSuccess: async (crawl) => {
           await db
@@ -152,6 +190,9 @@ async function processSingleResearchJob(job: ResearchJob, reservationId?: string
         onProviderAttempt: async (provider, model) => {
           lastAttemptedProvider = provider;
           lastAttemptedModel = model;
+          console.log(
+            `[ResearchWorker] AI provider selected job=${job.id} lead=${job.lead_id} provider=${provider} model=${model}`
+          );
           await db
             .updateResearchJobProgress(job.id, {
               providerAttempted: provider,
@@ -190,6 +231,14 @@ async function processSingleResearchJob(job: ResearchJob, reservationId?: string
       modelUsed,
       isPartial,
     });
+    console.log(
+      `[ResearchWorker] Completed job=${job.id} lead=${job.lead_id} durationMs=${durationMs} confidence=${research.confidence_score}% partial=${isPartial} provider=${providerUsed}/${modelUsed}`
+    );
+    broadcastToOrg(job.organization_id, 'lead:updated', {
+      leadId: job.lead_id,
+      research_status: 'completed',
+      research_error: '',
+    });
     broadcastToOrg(job.organization_id, 'research:job_updated', {
       id: job.id,
       lead_id: job.lead_id,
@@ -224,7 +273,8 @@ async function processSingleResearchJob(job: ResearchJob, reservationId?: string
         ? Math.max(150, explicitRetryMs || 250)
         : Math.max(explicitRetryMs, Math.min(8 * 60_000, 12_000 * Math.pow(2, Math.min(4, job.attempts))));
       const jitterMs = isTestMode ? Math.floor(Math.random() * 150) : Math.floor(Math.random() * 4000);
-      const nextRetryAt = new Date(Date.now() + baseBackoffMs + jitterMs).toISOString();
+      const totalRetryDelayMs = baseBackoffMs + jitterMs;
+      const nextRetryAt = new Date(Date.now() + totalRetryDelayMs).toISOString();
 
       // Shrink context budget progressively on 413 / TPM / request too large errors
       const isPayloadTooLarge =
@@ -248,6 +298,9 @@ async function processSingleResearchJob(job: ResearchJob, reservationId?: string
       });
 
       if (finalStatus === 'failed') {
+        console.warn(
+          `[ResearchWorker] Failed permanently job=${job.id} lead=${job.lead_id} attempts=${attempts}/${job.max_attempts} reason=${msg}`
+        );
         await db.updateLead(job.organization_id, job.lead_id, {
           research_status: 'failed',
           research_error: msg.slice(0, 500),
@@ -257,6 +310,20 @@ async function processSingleResearchJob(job: ResearchJob, reservationId?: string
           research_status: 'failed',
           research_error: msg.slice(0, 240),
         });
+      } else {
+        console.warn(
+          `[ResearchWorker] Retry scheduled job=${job.id} lead=${job.lead_id} attempt=${attempts}/${job.max_attempts} waitMs=${totalRetryDelayMs} reason=${msg}`
+        );
+        await db.updateLead(job.organization_id, job.lead_id, {
+          research_status: 'pending',
+          research_error: msg.slice(0, 500),
+        });
+        broadcastToOrg(job.organization_id, 'lead:updated', {
+          leadId: job.lead_id,
+          research_status: 'pending',
+          research_error: msg.slice(0, 240),
+        });
+        scheduleWakeAfter(totalRetryDelayMs + 50);
       }
 
       broadcastToOrg(job.organization_id, 'research:job_updated', {
@@ -271,6 +338,7 @@ async function processSingleResearchJob(job: ResearchJob, reservationId?: string
         model_attempted: lastAttemptedModel,
       });
     } else {
+      console.warn(`[ResearchWorker] Permanent failure job=${job.id} lead=${job.lead_id} reason=${msg}`);
       await db.failResearchJob(job.id, msg, {
         providerAttempted: lastAttemptedProvider,
         modelAttempted: lastAttemptedModel,
@@ -278,6 +346,11 @@ async function processSingleResearchJob(job: ResearchJob, reservationId?: string
       await db.updateLead(job.organization_id, job.lead_id, {
         research_status: 'failed',
         research_error: msg.slice(0, 500),
+      });
+      broadcastToOrg(job.organization_id, 'lead:updated', {
+        leadId: job.lead_id,
+        research_status: 'failed',
+        research_error: msg.slice(0, 240),
       });
       broadcastToOrg(job.organization_id, 'research:job_updated', {
         id: job.id,
@@ -294,7 +367,7 @@ async function processSingleResearchJob(job: ResearchJob, reservationId?: string
   }
 }
 
-export async function runResearchWorkerCycle(options?: {
+async function executeResearchWorkerCycle(options?: {
   organizationId?: string;
   skipBackfill?: boolean;
   waitForCompletion?: boolean;
@@ -302,7 +375,10 @@ export async function runResearchWorkerCycle(options?: {
   const now = Date.now();
   if (now - lastStaleSweepAt >= STALE_SWEEP_MS) {
     lastStaleSweepAt = now;
-    await db.recoverStaleResearchJobs(false).catch(() => 0);
+    const recovered = await db.recoverStaleResearchJobs(false).catch(() => 0);
+    if (recovered > 0) {
+      console.log(`[ResearchWorker] Recovered ${recovered} stale/expired research job(s)`);
+    }
   }
 
   const orgIds = options?.organizationId
@@ -314,6 +390,11 @@ export async function runResearchWorkerCycle(options?: {
     let morePending = false;
     for (const orgId of orgIds) {
       const bfRes = await db.runResearchBackfill(orgId, 200).catch(() => ({ enqueued: 0, eligibleFound: 0 }));
+      if (bfRes.enqueued > 0) {
+        console.log(
+          `[ResearchWorker] Backfill detected org=${orgId} eligible=${bfRes.eligibleFound} enqueued=${bfRes.enqueued}`
+        );
+      }
       if (bfRes.enqueued >= 200) morePending = true;
     }
     if (morePending) {
@@ -322,6 +403,7 @@ export async function runResearchWorkerCycle(options?: {
   }
 
   let dispatched = 0;
+  let soonestWakeMs: number | null = null;
 
   for (const orgId of orgIds) {
     const settings = await db.getSettings(orgId);
@@ -331,13 +413,34 @@ export async function runResearchWorkerCycle(options?: {
     const snapshot = await db.getResearchQueueSnapshot(orgId);
     if (snapshot.waiting + snapshot.retrying === 0) continue;
 
-    const currentOrgProcessing = snapshot.processing;
+    let activeLocalForOrg = 0;
+    for (const jobOrg of activeJobOrgById.values()) {
+      if (jobOrg === orgId) activeLocalForOrg++;
+    }
+    const currentOrgProcessing = Math.max(snapshot.processing, activeLocalForOrg);
     const freeSlots = Math.max(0, concurrency - currentOrgProcessing);
     if (freeSlots === 0) continue;
 
+    const researchDepth = settings.research_depth || 'standard';
+    const depthFactor = researchDepth === 'deep' ? 1.3 : researchDepth === 'fast' ? 0.75 : 1;
+    const estimatedInputTokens = Math.max(
+      700,
+      Math.round((settings.research_input_token_budget || 2800) * depthFactor)
+    );
+
     for (let slot = 0; slot < freeSlots; slot++) {
-      const budget = await reserveResearchTokenBudget(orgId, settings.research_input_token_budget || 2800);
+      const budget = await reserveResearchTokenBudget(orgId, estimatedInputTokens);
       if (!budget.allowed) {
+        const nowLog = Date.now();
+        if (nowLog - (lastRateLogByOrg.get(orgId) || 0) >= 10_000) {
+          lastRateLogByOrg.set(orgId, nowLog);
+          console.log(
+            `[ResearchWorker] Rate-budget pacing org=${orgId} waitMs=${budget.waitMs} reason=${budget.reason}`
+          );
+        }
+        if (budget.waitMs > 0) {
+          soonestWakeMs = soonestWakeMs === null ? budget.waitMs : Math.min(soonestWakeMs, budget.waitMs);
+        }
         if (budget.inCooldown) {
           await emitResearchStats(orgId);
         }
@@ -347,16 +450,32 @@ export async function runResearchWorkerCycle(options?: {
       const job = await db.claimNextResearchJob(WORKER_INSTANCE_ID, 120_000, orgId);
       if (!job) {
         releaseResearchTokenReservation(budget.reservationId);
+        // Check if retrying jobs exist with a soon next_retry_at so we wake promptly
+        const nextRetryJob = snapshot.recentJobs.find(
+          (rj) => rj.status === 'retrying' && rj.next_retry_at
+        );
+        if (nextRetryJob?.next_retry_at) {
+          const retryMs = new Date(nextRetryJob.next_retry_at).getTime() - Date.now();
+          if (retryMs > 0) {
+            soonestWakeMs = soonestWakeMs === null ? retryMs : Math.min(soonestWakeMs, retryMs);
+          }
+        }
         break;
       }
 
+      console.log(
+        `[ResearchWorker] Job picked up job=${job.id} lead=${job.lead_id} slot=${slot + 1}/${concurrency} priority=${job.priority} worker=${WORKER_INSTANCE_ID}`
+      );
+
       dispatched++;
+      activeJobOrgById.set(job.id, orgId);
       const promise = runWithResearchReservation(budget.reservationId, () =>
         processSingleResearchJob(job, budget.reservationId)
       ).finally(() => {
         activeJobsById.delete(job.id);
+        activeJobOrgById.delete(job.id);
         // Immediately schedule next pass so queued leads keep draining continuously
-        if (started) triggerResearchWorker();
+        if (started) scheduleWakeAfter(25);
       });
       activeJobsById.set(job.id, promise);
 
@@ -370,7 +489,37 @@ export async function runResearchWorkerCycle(options?: {
     await Promise.allSettled(Array.from(activeJobsById.values()));
   }
 
+  if (soonestWakeMs !== null && started) {
+    scheduleWakeAfter(soonestWakeMs + 40);
+  }
+
   return dispatched;
+}
+
+export async function runResearchWorkerCycle(options?: {
+  organizationId?: string;
+  skipBackfill?: boolean;
+  waitForCompletion?: boolean;
+}): Promise<number> {
+  if (activeCyclePromise) {
+    const prev = await activeCyclePromise.catch(() => 0);
+    if (options?.waitForCompletion && activeJobsById.size > 0) {
+      await Promise.allSettled(Array.from(activeJobsById.values()));
+    }
+    if (!options?.waitForCompletion) {
+      return prev;
+    }
+  }
+
+  const runPromise = executeResearchWorkerCycle(options);
+  activeCyclePromise = runPromise;
+  try {
+    return await runPromise;
+  } finally {
+    if (activeCyclePromise === runPromise) {
+      activeCyclePromise = null;
+    }
+  }
 }
 
 async function pumpLoop(): Promise<void> {
@@ -388,30 +537,37 @@ async function pumpLoop(): Promise<void> {
     isRunningLoop = false;
     if (wakeRequested && started) {
       wakeRequested = false;
-      setTimeout(() => {
-        pumpLoop().catch(() => {});
-      }, 150);
+      scheduleWakeAfter(40);
     }
   }
 }
 
 export async function startResearchWorker(): Promise<void> {
-  await db.recoverStaleResearchJobs(true).catch(() => 0);
+  const recovered = await db.recoverStaleResearchJobs(true).catch(() => 0);
+  if (recovered > 0) {
+    console.log(`[ResearchWorker] Startup recovery restored ${recovered} interrupted research job(s)`);
+  }
 
   // Initial safe backfill across organizations on server startup
   const orgIds = await db.listOrganizationIds();
+  let totalEnqueued = 0;
   for (const orgId of orgIds) {
-    await db.runResearchBackfill(orgId, 500).catch(() => ({ enqueued: 0, eligibleFound: 0 }));
+    const bf = await db.runResearchBackfill(orgId, 500).catch(() => ({ enqueued: 0, eligibleFound: 0 }));
+    totalEnqueued += bf.enqueued;
   }
   lastBackfillAt = Date.now();
   lastStaleSweepAt = Date.now();
 
-  if (started) return;
+  if (started) {
+    triggerResearchWorker();
+    return;
+  }
   started = true;
+  console.log(
+    `[ResearchWorker] Started worker=${WORKER_INSTANCE_ID} pollMs=${ACTIVE_POLL_MS} orgs=${orgIds.length} backfilled=${totalEnqueued}`
+  );
 
-  setTimeout(() => {
-    pumpLoop().catch(() => {});
-  }, 750);
+  scheduleWakeAfter(150);
 
   loopTimer = setInterval(() => {
     pumpLoop().catch(() => {});
@@ -424,18 +580,22 @@ export function stopResearchWorker(): void {
     clearInterval(loopTimer);
     loopTimer = null;
   }
+  if (wakeTimer) {
+    clearTimeout(wakeTimer);
+    wakeTimer = null;
+    wakeTargetAt = 0;
+  }
+  console.log(`[ResearchWorker] Stopped worker=${WORKER_INSTANCE_ID} activeTasks=${activeJobsById.size}`);
 }
 
 export function triggerResearchWorker(): void {
   if (!started) {
     setTimeout(() => {
       runResearchWorkerCycle({ skipBackfill: true }).catch(() => {});
-    }, 50);
+    }, 30);
     return;
   }
-  setTimeout(() => {
-    pumpLoop().catch(() => {});
-  }, 50);
+  scheduleWakeAfter(30);
 }
 
 export function getResearchWorkerRuntimeStatus(): {

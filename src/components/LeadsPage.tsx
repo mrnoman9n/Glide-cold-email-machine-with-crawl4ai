@@ -1172,6 +1172,16 @@ export function LeadsPage({ lastEvent }: LeadsPageProps) {
                               : ''}
                           </div>
                         )}
+                        {l.research_error && (l.research_status === 'failed' || l.research_job_status === 'retrying') && (
+                          <div
+                            title={l.research_error}
+                            className={`text-[10px] mt-0.5 truncate max-w-[200px] ${
+                              l.research_status === 'failed' ? 'text-rose-400/90' : 'text-amber-400/90'
+                            }`}
+                          >
+                            {l.research_error}
+                          </div>
+                        )}
                       </td>
                       <td className="py-3 px-3 capitalize text-slate-300">{l.outreach_status.replace(/_/g, ' ')}</td>
                       <td className="py-3 px-4 text-right whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
@@ -1682,12 +1692,151 @@ export function LeadsPage({ lastEvent }: LeadsPageProps) {
                     </div>
                   ) : (
                     <div className="space-y-5">
-                      <div className="flex items-center justify-between text-slate-400 pb-3 border-b border-slate-800/60">
-                        <span>Research Confidence Score</span>
-                        <span className="font-mono text-sm font-semibold text-emerald-400 tabular-nums">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-slate-400 pb-3 border-b border-slate-800/60">
+                        <div className="flex items-center gap-2">
+                          <span>Research Confidence Score</span>
+                          {leadDetail.research.research_depth && (
+                            <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300 font-mono text-[10px] uppercase">
+                              {leadDetail.research.research_depth}
+                            </span>
+                          )}
+                          {leadDetail.research.is_partial && (
+                            <span className="px-2 py-0.5 rounded bg-amber-950/60 border border-amber-500/30 text-amber-300 text-[10px]">
+                              Partial
+                            </span>
+                          )}
+                        </div>
+                        <span
+                          className={`font-mono text-sm font-semibold tabular-nums ${
+                            leadDetail.research.confidence_score >= 70
+                              ? 'text-emerald-400'
+                              : leadDetail.research.confidence_score >= 45
+                              ? 'text-amber-400'
+                              : 'text-rose-400'
+                          }`}
+                        >
                           {leadDetail.research.confidence_score} / 100
                         </span>
                       </div>
+
+                      {leadDetail.research.confidence_breakdown && (
+                        <div className="bg-[#060913] border border-slate-800/80 rounded-lg p-3.5 space-y-2.5">
+                          <h3 className="font-semibold text-slate-200">Evidence-Based Confidence Breakdown</h3>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                            {(
+                              [
+                                ['business_identity', 'Business Identity'],
+                                ['website_verification', 'Website Verification'],
+                                ['contact_information', 'Contact Information'],
+                                ['decision_maker_identification', 'Decision-Maker'],
+                                ['business_services', 'Services & Focus'],
+                                ['overall', 'Overall Score'],
+                              ] as const
+                            ).map(([key, label]) => {
+                              const dim = leadDetail.research?.confidence_breakdown?.[key];
+                              if (!dim) return null;
+                              const barColor =
+                                dim.score >= 70
+                                  ? 'bg-emerald-500'
+                                  : dim.score >= 45
+                                  ? 'bg-amber-500'
+                                  : 'bg-rose-500';
+                              return (
+                                <div key={key} className="space-y-1">
+                                  <div className="flex items-center justify-between text-[11px]">
+                                    <span className="text-slate-300 font-medium">{label}</span>
+                                    <span className="font-mono text-slate-200 tabular-nums">{dim.score}%</span>
+                                  </div>
+                                  <div className="w-full h-1.5 bg-slate-900 rounded-full overflow-hidden">
+                                    <div className={`h-full ${barColor}`} style={{ width: `${Math.min(100, Math.max(0, dim.score))}%` }} />
+                                  </div>
+                                  {dim.explanation && (
+                                    <div className="text-[10px] text-slate-400 leading-snug">{dim.explanation}</div>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        </div>
+                      )}
+
+                      {leadDetail.research.business_profile && (
+                        <div className="bg-[#060913] border border-slate-800/80 rounded-lg p-3.5 space-y-3">
+                          <h3 className="font-semibold text-slate-200">Verified Business Intelligence Profile</h3>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-[11px]">
+                            <div>
+                              <div className="text-slate-500">Verified Business Name</div>
+                              <div className="text-slate-200 mt-0.5">
+                                {leadDetail.research.business_profile.verified_business_name || 'Unverified'}
+                              </div>
+                            </div>
+                            <div>
+                              <div className="text-slate-500">Official Website</div>
+                              <div className="text-blue-400 font-mono mt-0.5 truncate">
+                                {leadDetail.research.business_profile.official_website || 'Unverified'}
+                              </div>
+                            </div>
+                            <div>
+                              <div className="text-slate-500">Location &amp; Service Areas</div>
+                              <div className="text-slate-200 mt-0.5">
+                                {leadDetail.research.business_profile.location || 'Unknown'}
+                                {leadDetail.research.business_profile.service_areas?.length > 0 &&
+                                  ` · Areas: ${leadDetail.research.business_profile.service_areas.join(', ')}`}
+                              </div>
+                            </div>
+                            <div>
+                              <div className="text-slate-500">Customer Focus</div>
+                              <div className="text-slate-200 capitalize mt-0.5">
+                                {leadDetail.research.business_profile.customer_focus || 'unknown'}
+                              </div>
+                            </div>
+                            <div>
+                              <div className="text-slate-500">Decision-Maker</div>
+                              <div className="text-slate-200 mt-0.5">
+                                {leadDetail.research.business_profile.decision_maker?.name
+                                  ? `${leadDetail.research.business_profile.decision_maker.name}${
+                                      leadDetail.research.business_profile.decision_maker.role
+                                        ? ` (${leadDetail.research.business_profile.decision_maker.role})`
+                                        : ''
+                                    }`
+                                  : 'Not publicly listed'}
+                                {leadDetail.research.business_profile.decision_maker?.email && (
+                                  <span className="block font-mono text-slate-400">
+                                    {leadDetail.research.business_profile.decision_maker.email}
+                                  </span>
+                                )}
+                              </div>
+                            </div>
+                            <div>
+                              <div className="text-slate-500">Direct Phone &amp; Public Email</div>
+                              <div className="text-slate-200 font-mono mt-0.5">
+                                {leadDetail.research.business_profile.direct_phone || 'No phone listed'}
+                                {leadDetail.research.business_profile.public_email &&
+                                  ` · ${leadDetail.research.business_profile.public_email}`}
+                              </div>
+                            </div>
+                            <div>
+                              <div className="text-slate-500">Contact Forms &amp; Booking/Chat Tools</div>
+                              <div className="text-slate-300 mt-0.5">
+                                {[
+                                  ...(leadDetail.research.business_profile.website_contact_forms || []),
+                                  ...(leadDetail.research.business_profile.booking_or_chat_tools || []),
+                                ].join(', ') || 'None detected'}
+                              </div>
+                            </div>
+                            <div>
+                              <div className="text-slate-500">GBP, Reviews &amp; Coverage</div>
+                              <div className="text-slate-300 mt-0.5">
+                                {leadDetail.research.business_profile.gbp_presence || 'GBP unverified'}
+                                {leadDetail.research.business_profile.review_signals?.length > 0 &&
+                                  ` · ${leadDetail.research.business_profile.review_signals.join('; ')}`}
+                                {leadDetail.research.business_profile.hours_or_emergency_coverage &&
+                                  ` · ${leadDetail.research.business_profile.hours_or_emergency_coverage}`}
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      )}
 
                       <div>
                         <h3 className="font-semibold text-slate-200 mb-1.5">Company Overview</h3>
@@ -1742,6 +1891,28 @@ export function LeadsPage({ lastEvent }: LeadsPageProps) {
                           ))}
                         </ul>
                       </div>
+
+                      {(leadDetail.research.supporting_evidence?.length || 0) > 0 && (
+                        <div className="pt-2 border-t border-slate-800/60">
+                          <h3 className="font-semibold text-emerald-300 mb-1.5">Supporting Evidence</h3>
+                          <ul className="space-y-1 text-slate-300 list-disc list-inside">
+                            {leadDetail.research.supporting_evidence!.map((ev, i) => (
+                              <li key={i}>{ev}</li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
+
+                      {(leadDetail.research.contradictions?.length || 0) > 0 && (
+                        <div className="pt-2 border-t border-slate-800/60">
+                          <h3 className="font-semibold text-rose-400 mb-1.5">Contradictions &amp; Verification Warnings</h3>
+                          <ul className="space-y-1 text-rose-200/90 list-disc list-inside">
+                            {leadDetail.research.contradictions!.map((c, i) => (
+                              <li key={i}>{c}</li>
+                            ))}
+                          </ul>
+                        </div>
+                      )}
 
                       <div className="pt-2 border-t border-slate-800/60">
                         <h3 className="font-semibold text-blue-400 mb-1.5">Personalization Angles & Opportunities</h3>

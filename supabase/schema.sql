@@ -85,6 +85,11 @@ CREATE TABLE IF NOT EXISTS lead_research (
   source_urls JSONB NOT NULL DEFAULT '[]'::jsonb,
   raw_markdown TEXT NOT NULL DEFAULT '',
   is_partial BOOLEAN NOT NULL DEFAULT FALSE,
+  research_depth TEXT NOT NULL DEFAULT 'standard',
+  business_profile JSONB,
+  supporting_evidence JSONB NOT NULL DEFAULT '[]'::jsonb,
+  contradictions JSONB NOT NULL DEFAULT '[]'::jsonb,
+  confidence_breakdown JSONB,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -419,6 +424,7 @@ CREATE TABLE IF NOT EXISTS application_settings (
   research_request_delay_ms INTEGER NOT NULL DEFAULT 4000,
   research_tpm_limit INTEGER NOT NULL DEFAULT 8000,
   research_otpm_limit INTEGER NOT NULL DEFAULT 2000,
+  research_depth TEXT NOT NULL DEFAULT 'standard',
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -464,6 +470,12 @@ CREATE TABLE IF NOT EXISTS crawl_cache (
 
 -- Non-destructive column upgrades for existing Supabase deployments
 ALTER TABLE lead_research ADD COLUMN IF NOT EXISTS is_partial BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE lead_research ADD COLUMN IF NOT EXISTS research_depth TEXT NOT NULL DEFAULT 'standard';
+ALTER TABLE lead_research ADD COLUMN IF NOT EXISTS business_profile JSONB;
+ALTER TABLE lead_research ADD COLUMN IF NOT EXISTS supporting_evidence JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE lead_research ADD COLUMN IF NOT EXISTS contradictions JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE lead_research ADD COLUMN IF NOT EXISTS confidence_breakdown JSONB;
+ALTER TABLE application_settings ADD COLUMN IF NOT EXISTS research_depth TEXT NOT NULL DEFAULT 'standard';
 ALTER TABLE research_jobs ADD COLUMN IF NOT EXISTS stage TEXT NOT NULL DEFAULT 'queued';
 ALTER TABLE research_jobs ADD COLUMN IF NOT EXISTS progress_pct INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE research_jobs ADD COLUMN IF NOT EXISTS last_attempt_at TIMESTAMPTZ;

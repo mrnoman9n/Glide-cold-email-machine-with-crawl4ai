@@ -129,7 +129,7 @@ export function ResearchDashboardPanel({ externalStats, onActionComplete }: Rese
             {statusLabel}
           </span>
           <span className="font-mono text-[11px] text-slate-400">
-            {stats.activeProvider} · {stats.activeModel} · {activeWorkers}/{stats.concurrency} active workers
+            {stats.activeProvider} · {stats.activeModel} · {stats.researchDepth || 'standard'} depth · {activeWorkers}/{stats.concurrency} active workers
           </span>
           {stats.cooldown.inCooldown && stats.cooldown.cooldownUntil && (
             <span className="inline-flex items-center gap-1 text-[11px] text-amber-300 font-mono">
@@ -216,11 +216,18 @@ export function ResearchDashboardPanel({ externalStats, onActionComplete }: Rese
           <div className="font-mono text-sm font-semibold text-amber-400 tabular-nums">{stats.retrying}</div>
         </div>
         <div className="bg-[#060913] border border-slate-800/70 rounded-md px-3 py-2">
-          <div className="text-[11px] text-slate-500">Completed</div>
+          <div className="text-[11px] text-slate-500">Completed / Avg Conf</div>
           <div className="font-mono text-sm font-semibold text-emerald-400 tabular-nums">
             {stats.completed}
             {totalActiveOrDone > 0 && (
-              <span className="text-[10px] text-slate-400 font-normal ml-1">({pctDone}%)</span>
+              <span className="text-[10px] text-slate-400 font-normal ml-1">
+                ({stats.completionRate ?? pctDone}%)
+              </span>
+            )}
+            {typeof stats.avgConfidenceScore === 'number' && stats.avgConfidenceScore > 0 && (
+              <span className="text-[10px] text-blue-300 font-normal ml-1.5">
+                · {stats.avgConfidenceScore}%
+              </span>
             )}
           </div>
         </div>

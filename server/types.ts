@@ -95,6 +95,42 @@ export interface SafeUser {
 }
 
 export type ResearchJobStatus = 'waiting' | 'processing' | 'completed' | 'retrying' | 'failed' | 'paused';
+export type ResearchDepth = 'fast' | 'standard' | 'deep';
+
+export interface ConfidenceDimension {
+  score: number;
+  explanation: string;
+}
+
+export interface ConfidenceBreakdown {
+  business_identity: ConfidenceDimension;
+  website_verification: ConfidenceDimension;
+  contact_information: ConfidenceDimension;
+  decision_maker_identification: ConfidenceDimension;
+  business_services: ConfidenceDimension;
+  overall: ConfidenceDimension;
+}
+
+export interface ResearchBusinessProfile {
+  verified_business_name: string;
+  official_website: string;
+  location: string;
+  service_areas: string[];
+  customer_focus: 'residential' | 'commercial' | 'both' | 'unknown';
+  decision_maker: {
+    name: string;
+    role: string;
+    email: string;
+    source: string;
+  };
+  direct_phone: string;
+  public_email: string;
+  website_contact_forms: string[];
+  booking_or_chat_tools: string[];
+  gbp_presence: string;
+  review_signals: string[];
+  hours_or_emergency_coverage: string;
+}
 
 export interface Lead {
   id: string;
@@ -179,6 +215,11 @@ export interface LeadResearch {
   source_urls: string[];
   raw_markdown: string;
   is_partial?: boolean;
+  research_depth?: ResearchDepth;
+  business_profile?: ResearchBusinessProfile | null;
+  supporting_evidence?: string[];
+  contradictions?: string[];
+  confidence_breakdown?: ConfidenceBreakdown | null;
   created_at: string;
   updated_at: string;
 }
@@ -591,6 +632,7 @@ export interface ApplicationSettings {
   research_request_delay_ms?: number;
   research_tpm_limit?: number;
   research_otpm_limit?: number;
+  research_depth?: ResearchDepth;
   updated_at: string;
 }
 
@@ -632,6 +674,9 @@ export interface ResearchDashboardStats {
   totalQueued: number;
   activeWorkers?: number;
   completionPct?: number;
+  completionRate?: number;
+  avgConfidenceScore?: number;
+  researchDepth?: ResearchDepth;
   avgDurationMs: number;
   estimatedRemainingMs: number;
   leadsPerMinute: number;

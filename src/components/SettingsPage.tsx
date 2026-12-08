@@ -14,7 +14,7 @@ import {
   Webhook,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
-import type { AIProvider, SafeGeminiApiKey } from '../types.ts';
+import type { AIProvider, ResearchDepth, SafeGeminiApiKey } from '../types.ts';
 
 const AI_PROVIDERS: Array<{
   id: AIProvider;
@@ -88,6 +88,7 @@ interface SettingsPayload {
     research_request_delay_ms?: number;
     research_tpm_limit?: number;
     research_otpm_limit?: number;
+    research_depth?: ResearchDepth;
     crawl4aiConfigured: boolean;
     crawl4aiBaseUrl: string;
     crawl4aiTokenConfigured: boolean;
@@ -152,6 +153,7 @@ export function SettingsPage() {
   const [researchRequestDelayMs, setResearchRequestDelayMs] = useState(4000);
   const [researchTpmLimit, setResearchTpmLimit] = useState(8000);
   const [researchOtpmLimit, setResearchOtpmLimit] = useState(2000);
+  const [researchDepth, setResearchDepth] = useState<ResearchDepth>('standard');
   const [savingResearchSettings, setSavingResearchSettings] = useState(false);
 
   const [schemaSql, setSchemaSql] = useState('');
@@ -187,6 +189,7 @@ export function SettingsPage() {
       setResearchRequestDelayMs(res.settings.research_request_delay_ms ?? 4000);
       setResearchTpmLimit(res.settings.research_tpm_limit ?? 8000);
       setResearchOtpmLimit(res.settings.research_otpm_limit ?? 2000);
+      setResearchDepth(res.settings.research_depth || 'standard');
       setLoaded(true);
     } catch (err) {
       setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Failed to load saved settings.' });
@@ -346,6 +349,7 @@ export function SettingsPage() {
           research_request_delay_ms: researchRequestDelayMs,
           research_tpm_limit: researchTpmLimit,
           research_otpm_limit: researchOtpmLimit,
+          research_depth: researchDepth,
         }),
       });
       await load();
@@ -1063,6 +1067,22 @@ export function SettingsPage() {
         </div>
 
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 pt-2 border-t border-slate-800/70">
+          <div>
+            <label className="block text-slate-400 mb-1">Research Depth Mode</label>
+            <select
+              value={researchDepth}
+              onChange={(e) => setResearchDepth(e.target.value as ResearchDepth)}
+              className="w-full bg-[#060913] border border-slate-800 rounded-lg px-3 py-2 text-white"
+            >
+              <option value="fast">Fast Discovery (2 pages · Quick Extraction)</option>
+              <option value="standard">Standard 2-Stage (4 pages · Balanced Default)</option>
+              <option value="deep">Deep Intelligence (6 pages · Full Contradiction Audit)</option>
+            </select>
+            <p className="text-[11px] text-slate-500 mt-1">
+              Controls multi-page crawl depth, chunk extraction passes, and speed vs. evidence depth.
+            </p>
+          </div>
+
           <div>
             <label className="block text-slate-400 mb-1">Worker Concurrency (1–5)</label>
             <input

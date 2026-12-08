@@ -133,6 +133,13 @@ export function validateExternalHttpUrl(rawUrl: string): URL {
   }
   const host = parsed.hostname.toLowerCase();
   if (
+    process.env.GLIDE_TEST_MODE === '1' &&
+    process.env.GLIDE_ALLOW_LOCALHOST_CRAWL === '1' &&
+    (host === '127.0.0.1' || host === 'localhost')
+  ) {
+    return parsed;
+  }
+  if (
     host === 'localhost' ||
     host.endsWith('.local') ||
     host.endsWith('.internal') ||
