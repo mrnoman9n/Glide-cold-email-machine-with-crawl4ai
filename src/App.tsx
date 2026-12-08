@@ -27,7 +27,7 @@ import { LeadsPage } from './components/LeadsPage.tsx';
 import { MailboxesPage } from './components/MailboxesPage.tsx';
 import { OverviewPage } from './components/OverviewPage.tsx';
 import { SettingsPage } from './components/SettingsPage.tsx';
-import { apiFetch, setAuthToken } from './lib/api.ts';
+import { ApiError, apiFetch, setAuthToken, setUnauthorizedHandler } from './lib/api.ts';
 import { useRealtimeSocket, type RealtimeEvent } from './lib/ws.ts';
 import type { OverviewResponse, PageKey, SafeUser } from './types.ts';
 
@@ -68,6 +68,7 @@ const NAV_ITEMS = NAV_SECTIONS.flatMap((s) => s.items);
 export default function App() {
   const [token, setToken] = useState<string | null>(null);
   const [user, setUser] = useState<SafeUser | null>(null);
+  const [authBooting, setAuthBooting] = useState(true);
   const [activePage, setActivePage] = useState<PageKey>('overview');
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
@@ -78,8 +79,49 @@ export default function App() {
   const [toast, setToast] = useState<string | null>(null);
   const [runningTick, setRunningTick] = useState(false);
 
+  const authenticated = Boolean(user);
+
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      setAuthToken(null);
+      setToken(null);
+      setUser(null);
+      setOverview(null);
+    });
+    return () => setUnauthorizedHandler(null);
+  }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const restoreSession = async () => {
+      for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+          const res = await apiFetch<{ user: SafeUser }>('/api/auth/me');
+          if (!cancelled && res.user) {
+            setUser(res.user);
+          }
+          break;
+        } catch (err) {
+          if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+            break;
+          }
+          if (attempt === 0) {
+            await new Promise((r) => setTimeout(r, 350));
+          }
+        }
+      }
+      if (!cancelled) {
+        setAuthBooting(false);
+      }
+    };
+    restoreSession();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
   const loadOverview = useCallback(async () => {
-    if (!token) return;
+    if (!authenticated) return;
     setOverviewLoading(true);
     try {
       const data = await apiFetch<OverviewResponse>('/api/analytics/overview');
@@ -89,13 +131,13 @@ export default function App() {
     } finally {
       setOverviewLoading(false);
     }
-  }, [token]);
+  }, [authenticated]);
 
   useEffect(() => {
-    if (token) {
+    if (authenticated) {
       loadOverview();
     }
-  }, [token, refreshSignal, loadOverview]);
+  }, [authenticated, refreshSignal, loadOverview]);
 
   const handleRealtimeEvent = useCallback(
     (evt: RealtimeEvent) => {
@@ -125,7 +167,7 @@ export default function App() {
     []
   );
 
-  const { status: wsStatus } = useRealtimeSocket(token, handleRealtimeEvent);
+  const { status: wsStatus } = useRealtimeSocket(token, handleRealtimeEvent, authenticated);
 
   const handleAuthenticated = (newToken: string, loggedUser: SafeUser) => {
     setAuthToken(newToken);
@@ -159,7 +201,15 @@ export default function App() {
     }
   };
 
-  if (!token || !user) {
+  if (authBooting) {
+    return (
+      <div className="min-h-screen bg-[#060913] text-slate-300 flex items-center justify-center text-xs font-mono">
+        Restoring workspace session...
+      </div>
+    );
+  }
+
+  if (!user) {
     return <AuthGate onAuthenticated={handleAuthenticated} />;
   }
 

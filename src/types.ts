@@ -42,6 +42,13 @@ export interface Lead {
   last_researched_at?: string | null;
   research_job_status?: ResearchJobStatus | null;
   research_priority?: number | null;
+  research_stage?: string | null;
+  research_progress_pct?: number | null;
+  research_attempts?: number | null;
+  research_max_attempts?: number | null;
+  research_last_attempt_at?: string | null;
+  research_provider_attempted?: string | null;
+  research_model_attempted?: string | null;
   research_status: 'pending' | 'researching' | 'completed' | 'failed' | 'skipped';
   outreach_status: 'new' | 'queued' | 'in_sequence' | 'replied' | 'interested' | 'bounced' | 'unsubscribed' | 'suppressed' | 'completed';
   created_at: string;
@@ -71,16 +78,21 @@ export interface ResearchJobSummary {
   research_version: number;
   priority: number;
   status: ResearchJobStatus;
+  stage?: string;
+  progress_pct?: number;
   attempts: number;
   max_attempts: number;
   created_at: string;
   started_at: string | null;
   completed_at: string | null;
+  last_attempt_at?: string | null;
   next_retry_at: string | null;
   last_error: string;
   duration_ms: number | null;
   provider_used: string;
   model_used: string;
+  provider_attempted?: string;
+  model_attempted?: string;
   lead_email?: string;
   company_name?: string;
   website?: string;
@@ -93,7 +105,10 @@ export interface ResearchDashboardStats {
   retrying: number;
   failed: number;
   paused: number;
+  partial?: number;
   totalQueued: number;
+  activeWorkers?: number;
+  completionPct?: number;
   avgDurationMs: number;
   estimatedRemainingMs: number;
   leadsPerMinute: number;
@@ -102,6 +117,16 @@ export interface ResearchDashboardStats {
   concurrency: number;
   activeProvider: string;
   activeModel: string;
+  apiErrorCountToday?: number;
+  rateLimitErrorCountToday?: number;
+  providerStatuses?: Array<{
+    provider: string;
+    model: string;
+    inCooldown: boolean;
+    cooldownUntil: string | null;
+    tpmUsed60s: number;
+    tpmLimit: number;
+  }>;
   cooldown: {
     inCooldown: boolean;
     cooldownUntil: string | null;
@@ -138,6 +163,7 @@ export interface LeadResearch {
   confidence_score: number;
   source_urls: string[];
   raw_markdown: string;
+  is_partial?: boolean;
   updated_at: string;
 }
 

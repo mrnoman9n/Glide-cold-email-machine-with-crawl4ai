@@ -265,6 +265,16 @@ export function LeadsPage({ lastEvent }: LeadsPageProps) {
               ...l,
               research_status: nextResearchStatus,
               research_job_status: jobStatus as Lead['research_job_status'],
+              ...(typeof payload.stage === 'string' ? { research_stage: payload.stage } : {}),
+              ...(typeof payload.progress_pct === 'number' ? { research_progress_pct: payload.progress_pct } : {}),
+              ...(typeof payload.attempts === 'number' ? { research_attempts: payload.attempts } : {}),
+              ...(typeof payload.provider_attempted === 'string'
+                ? { research_provider_attempted: payload.provider_attempted }
+                : {}),
+              ...(typeof payload.model_attempted === 'string'
+                ? { research_model_attempted: payload.model_attempted }
+                : {}),
+              research_last_attempt_at: new Date().toISOString(),
               research_error:
                 typeof payload.last_error === 'string'
                   ? payload.last_error
@@ -675,10 +685,10 @@ export function LeadsPage({ lastEvent }: LeadsPageProps) {
       await apiFetch(`/api/leads/${leadId}/research`, {
         method: 'POST',
       });
-      setBanner({ type: 'ok', text: 'Website research completed.' });
+      setBanner({ type: 'ok', text: 'Lead queued at top priority for background research.' });
       await loadLeads(true);
       if (activeLead?.id === leadId) {
-        await loadLeadDetail(leadId);
+        await loadLeadDetail(leadId, true);
       }
     } catch (err) {
       setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Research failed.' });
@@ -1120,13 +1130,19 @@ export function LeadsPage({ lastEvent }: LeadsPageProps) {
                             }`}
                           >
                             {l.research_status === 'completed'
-                              ? 'View Report'
+                              ? l.research_stage === 'completed_partial'
+                                ? 'Partial Report'
+                                : 'View Report'
                               : l.research_status === 'researching'
-                              ? 'Crawling...'
+                              ? `${
+                                  l.research_stage
+                                    ? `${l.research_stage.charAt(0).toUpperCase()}${l.research_stage.slice(1).replace(/_/g, ' ')}...`
+                                    : 'Crawling...'
+                                }${typeof l.research_progress_pct === 'number' && l.research_progress_pct > 0 ? ` ${l.research_progress_pct}%` : ''}`
                               : l.research_status === 'failed'
-                              ? 'Failed'
+                              ? `Failed${l.research_attempts ? ` (${l.research_attempts}/${l.research_max_attempts || 7})` : ''}`
                               : l.research_job_status === 'retrying'
-                              ? 'Retrying'
+                              ? `Retrying (${l.research_attempts || 0}/${l.research_max_attempts || 7})`
                               : l.research_job_status === 'paused'
                               ? 'Paused'
                               : l.website
@@ -1139,10 +1155,23 @@ export function LeadsPage({ lastEvent }: LeadsPageProps) {
                               disabled={runningResearchId === l.id}
                               className="text-xs font-medium text-blue-400 hover:text-blue-300 disabled:opacity-50 whitespace-nowrap"
                             >
-                              {runningResearchId === l.id ? 'Running...' : 'Run'}
+                              {runningResearchId === l.id ? 'Queueing...' : 'Run'}
                             </button>
                           )}
                         </div>
+                        {(l.research_provider_attempted || l.last_researched_at || l.research_last_attempt_at) && (
+                          <div className="text-[10px] font-mono text-slate-500 mt-0.5 truncate max-w-[190px]">
+                            {l.research_provider_attempted
+                              ? `${l.research_provider_attempted}${l.research_model_attempted ? `/${l.research_model_attempted}` : ''}`
+                              : ''}
+                            {l.research_provider_attempted && (l.last_researched_at || l.research_last_attempt_at) ? ' · ' : ''}
+                            {l.last_researched_at
+                              ? new Date(l.last_researched_at).toLocaleTimeString()
+                              : l.research_last_attempt_at
+                              ? new Date(l.research_last_attempt_at).toLocaleTimeString()
+                              : ''}
+                          </div>
+                        )}
                       </td>
                       <td className="py-3 px-3 capitalize text-slate-300">{l.outreach_status.replace(/_/g, ' ')}</td>
                       <td className="py-3 px-4 text-right whitespace-nowrap" onClick={(e) => e.stopPropagation()}>

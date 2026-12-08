@@ -8,14 +8,15 @@ export interface RealtimeEvent {
 
 export function useRealtimeSocket(
   token: string | null,
-  onEvent: (evt: RealtimeEvent) => void
+  onEvent: (evt: RealtimeEvent) => void,
+  enabled = Boolean(token)
 ): { status: 'connected' | 'connecting' | 'disconnected' } {
   const [status, setStatus] = useState<'connected' | 'connecting' | 'disconnected'>('disconnected');
   const handlerRef = useRef(onEvent);
   handlerRef.current = onEvent;
 
   useEffect(() => {
-    if (!token) {
+    if (!enabled && !token) {
       setStatus('disconnected');
       return;
     }
@@ -30,7 +31,9 @@ export function useRealtimeSocket(
       if (closedByUser) return;
       setStatus('connecting');
       const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-      const url = `${proto}//${window.location.host}/ws?token=${encodeURIComponent(token)}`;
+      const url = token
+        ? `${proto}//${window.location.host}/ws?token=${encodeURIComponent(token)}`
+        : `${proto}//${window.location.host}/ws`;
       ws = new WebSocket(url);
 
       ws.onopen = () => {
@@ -78,7 +81,7 @@ export function useRealtimeSocket(
       if (reconnectTimer) clearTimeout(reconnectTimer);
       ws?.close();
     };
-  }, [token]);
+  }, [token, enabled]);
 
   return { status };
 }

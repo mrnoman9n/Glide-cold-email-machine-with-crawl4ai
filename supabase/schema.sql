@@ -84,6 +84,7 @@ CREATE TABLE IF NOT EXISTS lead_research (
   confidence_score INTEGER NOT NULL DEFAULT 0 CHECK (confidence_score >= 0 AND confidence_score <= 100),
   source_urls JSONB NOT NULL DEFAULT '[]'::jsonb,
   raw_markdown TEXT NOT NULL DEFAULT '',
+  is_partial BOOLEAN NOT NULL DEFAULT FALSE,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -429,20 +430,47 @@ CREATE TABLE IF NOT EXISTS research_jobs (
   research_version INTEGER NOT NULL DEFAULT 1,
   priority INTEGER NOT NULL DEFAULT 50,
   status TEXT NOT NULL DEFAULT 'waiting' CHECK (status IN ('waiting', 'processing', 'completed', 'retrying', 'failed', 'paused')),
+  stage TEXT NOT NULL DEFAULT 'queued',
+  progress_pct INTEGER NOT NULL DEFAULT 0,
   attempts INTEGER NOT NULL DEFAULT 0,
-  max_attempts INTEGER NOT NULL DEFAULT 5,
+  max_attempts INTEGER NOT NULL DEFAULT 7,
   worker_id TEXT,
   lease_expires_at TIMESTAMPTZ,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   started_at TIMESTAMPTZ,
   completed_at TIMESTAMPTZ,
+  last_attempt_at TIMESTAMPTZ,
   next_retry_at TIMESTAMPTZ,
   last_error TEXT NOT NULL DEFAULT '',
   duration_ms INTEGER,
   provider_used TEXT NOT NULL DEFAULT '',
   model_used TEXT NOT NULL DEFAULT '',
+  provider_attempted TEXT NOT NULL DEFAULT '',
+  model_attempted TEXT NOT NULL DEFAULT '',
+  context_budget_override INTEGER,
+  cached_crawl_json TEXT NOT NULL DEFAULT '',
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- 23c. Website Crawl Cache (reduces repeated Crawl4AI load and preserves crawls across AI retries)
+CREATE TABLE IF NOT EXISTS crawl_cache (
+  url_key TEXT PRIMARY KEY,
+  canonical_url TEXT NOT NULL,
+  source_urls JSONB NOT NULL DEFAULT '[]'::jsonb,
+  raw_markdown TEXT NOT NULL DEFAULT '',
+  fetched_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  expires_at TIMESTAMPTZ NOT NULL
+);
+
+-- Non-destructive column upgrades for existing Supabase deployments
+ALTER TABLE lead_research ADD COLUMN IF NOT EXISTS is_partial BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE research_jobs ADD COLUMN IF NOT EXISTS stage TEXT NOT NULL DEFAULT 'queued';
+ALTER TABLE research_jobs ADD COLUMN IF NOT EXISTS progress_pct INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE research_jobs ADD COLUMN IF NOT EXISTS last_attempt_at TIMESTAMPTZ;
+ALTER TABLE research_jobs ADD COLUMN IF NOT EXISTS provider_attempted TEXT NOT NULL DEFAULT '';
+ALTER TABLE research_jobs ADD COLUMN IF NOT EXISTS model_attempted TEXT NOT NULL DEFAULT '';
+ALTER TABLE research_jobs ADD COLUMN IF NOT EXISTS context_budget_override INTEGER;
+ALTER TABLE research_jobs ADD COLUMN IF NOT EXISTS cached_crawl_json TEXT NOT NULL DEFAULT '';
 
 -- 24. Auto-Learning Insights (Self-improving feedback loop from campaign results & mistakes)
 CREATE TABLE IF NOT EXISTS learning_insights (
@@ -582,6 +610,7 @@ ALTER TABLE activity_logs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE notifications ENABLE ROW LEVEL SECURITY;
 ALTER TABLE application_settings ENABLE ROW LEVEL SECURITY;
 ALTER TABLE research_jobs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE crawl_cache ENABLE ROW LEVEL SECURITY;
 ALTER TABLE learning_insights ENABLE ROW LEVEL SECURITY;
 ALTER TABLE gemini_api_keys ENABLE ROW LEVEL SECURITY;
 ALTER TABLE gemini_rate_limits ENABLE ROW LEVEL SECURITY;

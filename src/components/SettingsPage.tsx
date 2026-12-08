@@ -163,28 +163,34 @@ export function SettingsPage() {
   const [teamPass, setTeamPass] = useState('');
   const [teamRole, setTeamRole] = useState<'member' | 'admin'>('member');
 
+  const [loaded, setLoaded] = useState(false);
   const [banner, setBanner] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   const load = async () => {
-    const [res, keysRes] = await Promise.all([
-      apiFetch<SettingsPayload>('/api/settings'),
-      apiFetch<GeminiKeysPayload>('/api/gemini-keys'),
-    ]);
-    setData(res);
-    setGeminiKeysData(keysRes);
-    setDefaultTz(res.settings.default_timezone);
-    setDefaultLimit(res.settings.default_daily_limit);
-    setWinStart(res.settings.sending_window_start);
-    setWinEnd(res.settings.sending_window_end);
-    setCrawl4aiBaseUrl(res.settings.crawl4aiBaseUrl || '');
-    setSupabaseUrl(res.settings.database.supabaseUrl || '');
-    setResearchAutoBackfill(res.settings.research_auto_backfill ?? true);
-    setResearchConcurrency(res.settings.research_concurrency ?? 1);
-    setResearchMaxCompletionTokens(res.settings.research_max_completion_tokens ?? 800);
-    setResearchInputTokenBudget(res.settings.research_input_token_budget ?? 2800);
-    setResearchRequestDelayMs(res.settings.research_request_delay_ms ?? 4000);
-    setResearchTpmLimit(res.settings.research_tpm_limit ?? 8000);
-    setResearchOtpmLimit(res.settings.research_otpm_limit ?? 2000);
+    try {
+      const [res, keysRes] = await Promise.all([
+        apiFetch<SettingsPayload>('/api/settings'),
+        apiFetch<GeminiKeysPayload>('/api/gemini-keys'),
+      ]);
+      setData(res);
+      setGeminiKeysData(keysRes);
+      setDefaultTz(res.settings.default_timezone);
+      setDefaultLimit(res.settings.default_daily_limit);
+      setWinStart(res.settings.sending_window_start);
+      setWinEnd(res.settings.sending_window_end);
+      setCrawl4aiBaseUrl(res.settings.crawl4aiBaseUrl || '');
+      setSupabaseUrl(res.settings.database.supabaseUrl || '');
+      setResearchAutoBackfill(res.settings.research_auto_backfill ?? true);
+      setResearchConcurrency(res.settings.research_concurrency ?? 1);
+      setResearchMaxCompletionTokens(res.settings.research_max_completion_tokens ?? 800);
+      setResearchInputTokenBudget(res.settings.research_input_token_budget ?? 2800);
+      setResearchRequestDelayMs(res.settings.research_request_delay_ms ?? 4000);
+      setResearchTpmLimit(res.settings.research_tpm_limit ?? 8000);
+      setResearchOtpmLimit(res.settings.research_otpm_limit ?? 2000);
+      setLoaded(true);
+    } catch (err) {
+      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Failed to load saved settings.' });
+    }
   };
 
   useEffect(() => {
@@ -1021,7 +1027,8 @@ export function SettingsPage() {
         <div className="flex justify-end">
           <button
             type="submit"
-            className="px-4 py-2 bg-blue-600 hover:bg-blue-500 text-white font-medium rounded-lg inline-flex items-center gap-2"
+            disabled={!loaded}
+            className="px-4 py-2 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-medium rounded-lg inline-flex items-center gap-2"
           >
             <Save className="w-3.5 h-3.5" />
             <span>Save Settings</span>
@@ -1171,7 +1178,7 @@ export function SettingsPage() {
           </div>
           <button
             type="submit"
-            disabled={savingResearchSettings}
+            disabled={!loaded || savingResearchSettings}
             className="px-4 py-2 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-medium rounded-lg inline-flex items-center gap-2"
           >
             <Save className="w-3.5 h-3.5" />

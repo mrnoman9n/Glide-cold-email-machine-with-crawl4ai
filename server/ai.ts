@@ -1,5 +1,6 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
-import { decryptSecret } from './crypto.ts';
+import { canDecryptSecret, decryptSecret } from './crypto.ts';
 import { db, getSupabaseClient } from './db.ts';
 import { estimateTokens, sanitizeAndChunkWebsiteMarkdown, splitMarkdownIntoResearchChunks } from './research-sanitize.ts';
 import type {
@@ -96,7 +97,7 @@ export function normalizeBaseUrl(provider: AIProvider, rawBaseUrl?: string): str
 export function inferProviderFromModel(model: string): AIProvider | null {
   const m = model.trim().toLowerCase();
   if (!m) return null;
-  if (m.startsWith('openai/gpt-oss')) return 'groq';
+  if (m.startsWith('openai/gpt-oss') || m.startsWith('qwen/') || m.startsWith('moonshotai/')) return 'groq';
   if (m.includes('/')) return 'openrouter';
   if (m.startsWith('gemini')) return 'gemini';
   if (m.startsWith('claude')) return 'anthropic';
@@ -104,7 +105,9 @@ export function inferProviderFromModel(model: string): AIProvider | null {
     return 'openai';
   }
   if (m.startsWith('deepseek')) return 'deepseek';
-  if (m.startsWith('llama-') || m.startsWith('mixtral-') || m.startsWith('gemma2-')) return 'groq';
+  if (m.startsWith('llama-') || m.startsWith('llama3') || m.startsWith('llama4') || m.startsWith('mixtral-') || m.startsWith('gemma2-')) {
+    return 'groq';
+  }
   return null;
 }
 
@@ -160,8 +163,13 @@ export function toSafeGeminiKey(
       last_error: rl.last_error,
     }));
 
+  const hasEncryptedPayload = Boolean(_enc);
+  const decryptOk = !hasEncryptedPayload || canDecryptSecret(_enc);
+
   const effectiveStatus = !k.is_enabled
     ? 'disabled'
+    : !decryptOk
+    ? 'error'
     : k.status === 'rate_limited' && activeCooldowns.length === 0
     ? 'active'
     : k.status;
@@ -172,7 +180,10 @@ export function toSafeGeminiKey(
     base_url: k.base_url || '',
     default_model: k.default_model || '',
     status: effectiveStatus,
-    has_key: Boolean(_enc),
+    last_error: !decryptOk
+      ? 'Stored API key could not be decrypted under the current ENCRYPTION_KEY. Re-enter the key or restore ENCRYPTION_KEY.'
+      : rest.last_error,
+    has_key: hasEncryptedPayload && decryptOk,
     project_scope: projectScope,
     active_cooldowns: activeCooldowns,
   };
@@ -246,7 +257,7 @@ function getEnvProviderKeys(): Array<{ id: string; provider: AIProvider; name: s
 export async function hasAvailableGeminiKey(organizationId: string): Promise<boolean> {
   if (getEnvProviderKeys().length > 0) return true;
   const keys = await db.listGeminiKeys(organizationId);
-  return keys.some((k) => k.is_enabled);
+  return keys.some((k) => k.is_enabled && canDecryptSecret(k.key_enc));
 }
 
 export const hasAvailableAiKey = hasAvailableGeminiKey;
@@ -353,29 +364,134 @@ interface OrgRateState {
   cooldownReason: string;
 }
 
-const orgRateStates = new Map<string, OrgRateState>();
+interface ActiveTokenReservation {
+  id: string;
+  organizationId: string;
+  scopeKey: string;
+  inputTokens: number;
+  outputTokens: number;
+  createdAt: number;
+}
 
-function getOrgRateState(organizationId: string): OrgRateState {
-  let state = orgRateStates.get(organizationId);
+const ORG_FALLBACK_SCOPE = '__org__';
+const orgRateStates = new Map<string, OrgRateState>();
+const activeTokenReservations = new Map<string, ActiveTokenReservation>();
+const currentResearchReservation = new AsyncLocalStorage<string>();
+let reservationSeq = 0;
+
+export function runWithResearchReservation<T>(
+  reservationId: string | undefined,
+  fn: () => Promise<T>
+): Promise<T> {
+  if (!reservationId) return fn();
+  return currentResearchReservation.run(reservationId, fn);
+}
+
+function makeRateStateKey(organizationId: string, scopeKey = ORG_FALLBACK_SCOPE): string {
+  return `${organizationId}:${scopeKey}`;
+}
+
+function makeProviderScopeKey(provider?: string | null, model?: string | null): string {
+  const p = (provider || '').trim().toLowerCase();
+  const m = (model || '').trim().toLowerCase();
+  if (!p && !m) return ORG_FALLBACK_SCOPE;
+  return `${p || 'auto'}:${m || 'default'}`;
+}
+
+function getRateStateForKey(organizationId: string, scopeKey = ORG_FALLBACK_SCOPE): OrgRateState {
+  const fullKey = makeRateStateKey(organizationId, scopeKey);
+  let state = orgRateStates.get(fullKey);
   if (!state) {
     state = { entries: [], lastRequestAt: 0, cooldownUntilMs: 0, cooldownReason: '' };
-    orgRateStates.set(organizationId, state);
+    orgRateStates.set(fullKey, state);
   }
-  const cutoff = Date.now() - 60_000;
+  const now = Date.now();
+  const cutoff = now - 60_000;
   state.entries = state.entries.filter((e) => e.ts > cutoff);
-  if (state.cooldownUntilMs > 0 && state.cooldownUntilMs <= Date.now()) {
+  if (state.cooldownUntilMs > 0 && state.cooldownUntilMs <= now) {
     state.cooldownUntilMs = 0;
     state.cooldownReason = '';
   }
   return state;
 }
 
+function pruneExpiredReservations(): void {
+  const cutoff = Date.now() - 120_000;
+  for (const [id, r] of activeTokenReservations.entries()) {
+    if (r.createdAt < cutoff) {
+      activeTokenReservations.delete(id);
+    }
+  }
+}
+
+function getActiveReservationTotals(
+  organizationId: string,
+  scopeKey: string
+): { reservedIn: number; reservedOut: number; latestOtherReservedAt: number } {
+  pruneExpiredReservations();
+  const selfReservationId = currentResearchReservation.getStore();
+  let reservedIn = 0;
+  let reservedOut = 0;
+  let latestOtherReservedAt = 0;
+  for (const r of activeTokenReservations.values()) {
+    if (r.organizationId !== organizationId) continue;
+    if (selfReservationId && r.id === selfReservationId) continue;
+    if (scopeKey === ORG_FALLBACK_SCOPE || r.scopeKey === scopeKey || r.scopeKey === ORG_FALLBACK_SCOPE) {
+      reservedIn += r.inputTokens;
+      reservedOut += r.outputTokens;
+      if (r.createdAt > latestOtherReservedAt) {
+        latestOtherReservedAt = r.createdAt;
+      }
+    }
+  }
+  return { reservedIn, reservedOut, latestOtherReservedAt };
+}
+
+function getCombinedRateWindow(organizationId: string, scopeKey: string) {
+  const scoped = getRateStateForKey(organizationId, scopeKey);
+  const orgFallback = scopeKey === ORG_FALLBACK_SCOPE ? scoped : getRateStateForKey(organizationId, ORG_FALLBACK_SCOPE);
+  const now = Date.now();
+  const { reservedIn, reservedOut, latestOtherReservedAt } = getActiveReservationTotals(organizationId, scopeKey);
+
+  const combinedEntries =
+    scopeKey === ORG_FALLBACK_SCOPE
+      ? scoped.entries
+      : [...scoped.entries, ...orgFallback.entries].sort((a, b) => a.ts - b.ts);
+
+  const usedInWindow = combinedEntries.reduce((acc, e) => acc + e.inputTokens + e.outputTokens, 0);
+  const outUsedInWindow = combinedEntries.reduce((acc, e) => acc + e.outputTokens, 0);
+  const tpmUsed60s = usedInWindow + reservedIn + reservedOut;
+  const otpmUsed60s = outUsedInWindow + reservedOut;
+  const lastRequestAt = Math.max(scoped.lastRequestAt, orgFallback.lastRequestAt, latestOtherReservedAt);
+  const cooldownUntilMs = Math.max(scoped.cooldownUntilMs, orgFallback.cooldownUntilMs);
+  const cooldownReason =
+    scoped.cooldownUntilMs >= orgFallback.cooldownUntilMs
+      ? scoped.cooldownReason || orgFallback.cooldownReason
+      : orgFallback.cooldownReason;
+
+  return {
+    entries: combinedEntries,
+    tpmUsed60s,
+    otpmUsed60s,
+    lastRequestAt,
+    cooldownUntilMs: cooldownUntilMs > now ? cooldownUntilMs : 0,
+    cooldownReason,
+  };
+}
+
 export function recordOrganizationTokenUsage(
   organizationId: string,
   inputTokens: number,
-  outputTokens: number
+  outputTokens: number,
+  provider?: string,
+  model?: string
 ): void {
-  const state = getOrgRateState(organizationId);
+  const selfReservationId = currentResearchReservation.getStore();
+  if (selfReservationId) {
+    activeTokenReservations.delete(selfReservationId);
+  }
+  const scopeKey = makeProviderScopeKey(provider, model);
+  const state = getRateStateForKey(organizationId, scopeKey);
   const now = Date.now();
   state.lastRequestAt = now;
   state.entries.push({
@@ -388,9 +504,12 @@ export function recordOrganizationTokenUsage(
 export function setOrganizationRateCooldown(
   organizationId: string,
   cooldownMs: number,
-  reason: string
+  reason: string,
+  provider?: string,
+  model?: string
 ): void {
-  const state = getOrgRateState(organizationId);
+  const scopeKey = makeProviderScopeKey(provider, model);
+  const state = getRateStateForKey(organizationId, scopeKey);
   const until = Date.now() + Math.max(200, cooldownMs);
   if (until > state.cooldownUntilMs) {
     state.cooldownUntilMs = until;
@@ -414,10 +533,17 @@ export async function checkResearchRateBudget(
   cooldownUntil: string | null;
 }> {
   const settings = await db.getSettings(organizationId);
-  const state = getOrgRateState(organizationId);
+  const runtime = await getAgentRuntime(organizationId, 'research').catch(() => null);
   const now = Date.now();
 
-  const runtime = await getAgentRuntime(organizationId, 'research').catch(() => null);
+  const resolvedProvider = runtime
+    ? runtime.provider && runtime.provider !== 'auto'
+      ? runtime.provider
+      : inferProviderFromModel(runtime.model) || 'gemini'
+    : 'groq';
+  const scopeKey = runtime ? makeProviderScopeKey(resolvedProvider, runtime.model) : ORG_FALLBACK_SCOPE;
+  const state = getCombinedRateWindow(organizationId, scopeKey);
+
   const modelLower = (runtime?.model || '').toLowerCase();
   const isGptOss = modelLower.includes('gpt-oss');
 
@@ -435,11 +561,11 @@ export async function checkResearchRateBudget(
     ? Math.min(800, configuredOut)
     : configuredOut;
 
-  const tpmUsed60s = state.entries.reduce((acc, e) => acc + e.inputTokens + e.outputTokens, 0);
-  const otpmUsed60s = state.entries.reduce((acc, e) => acc + e.outputTokens, 0);
+  const { tpmUsed60s, otpmUsed60s } = state;
 
   let activePoolAvailable = true;
   let dbEarliestRecoveryMs = 0;
+  let hasAlternateAvailable = false;
 
   if (runtime) {
     const resolved = await resolveCandidates(organizationId, {
@@ -448,13 +574,40 @@ export async function checkResearchRateBudget(
       keyPoolMode: runtime.keyPoolMode,
       assignedKeyIds: runtime.assignedKeyIds,
     });
-    if (resolved.allConfiguredCount > 0 && resolved.eligible.length === 0) {
-      activePoolAvailable = false;
-      const futureCooldowns = resolved.rateLimits
-        .filter((rl) => rl.model === runtime.model && rl.cooldown_until)
-        .map((rl) => new Date(rl.cooldown_until!).getTime() - now)
-        .filter((ms) => ms > 0);
-      dbEarliestRecoveryMs = futureCooldowns.length > 0 ? Math.min(...futureCooldowns) : 15_000;
+    const primaryInMemoryCooldown = state.cooldownUntilMs > now;
+    if ((resolved.allConfiguredCount > 0 && resolved.eligible.length === 0) || primaryInMemoryCooldown) {
+      // Check if an explicit fallback or another enabled provider key can take over before declaring cooldown
+      const fbModel = (runtime.fallbackModel || '').trim();
+      if (fbModel && fbModel !== 'none') {
+        const fbResolved = await resolveCandidates(organizationId, {
+          provider: runtime.fallbackProvider,
+          model: fbModel,
+          keyPoolMode: runtime.keyPoolMode,
+          assignedKeyIds: runtime.assignedKeyIds,
+        });
+        const fbProvider =
+          runtime.fallbackProvider && runtime.fallbackProvider !== 'auto'
+            ? runtime.fallbackProvider
+            : inferProviderFromModel(fbModel) || 'gemini';
+        const fbState = getRateStateForKey(organizationId, makeProviderScopeKey(fbProvider, fbModel));
+        hasAlternateAvailable = fbResolved.eligible.length > 0 && fbState.cooldownUntilMs <= now;
+      }
+      if (!hasAlternateAvailable) {
+        const altTargets = await discoverAlternateProviderTargets(organizationId, {
+          excludeProviders: resolved.resolvedProvider ? [resolved.resolvedProvider] : [],
+          keyPoolMode: runtime.keyPoolMode,
+          assignedKeyIds: runtime.assignedKeyIds,
+        });
+        hasAlternateAvailable = altTargets.length > 0;
+      }
+      if (resolved.allConfiguredCount > 0 && resolved.eligible.length === 0 && !hasAlternateAvailable) {
+        activePoolAvailable = false;
+        const futureCooldowns = resolved.rateLimits
+          .filter((rl) => rl.model === runtime.model && rl.cooldown_until)
+          .map((rl) => new Date(rl.cooldown_until!).getTime() - now)
+          .filter((ms) => ms > 0);
+        dbEarliestRecoveryMs = futureCooldowns.length > 0 ? Math.min(...futureCooldowns) : 15_000;
+      }
     }
   }
 
@@ -473,7 +626,7 @@ export async function checkResearchRateBudget(
     };
   }
 
-  if (state.cooldownUntilMs > now) {
+  if (state.cooldownUntilMs > now && !hasAlternateAvailable) {
     const waitMs = state.cooldownUntilMs - now;
     return {
       allowed: false,
@@ -488,10 +641,10 @@ export async function checkResearchRateBudget(
     };
   }
 
-  // Rolling 60s TPM / OTPM budget check
-  if (state.entries.length > 0 && tpmUsed60s + estimatedInputTokens + reservedOutputTokens > tpmLimit) {
+  // Rolling 60s TPM / OTPM budget check (includes active in-flight worker reservations!)
+  if ((state.entries.length > 0 || tpmUsed60s > 0) && tpmUsed60s + estimatedInputTokens + reservedOutputTokens > tpmLimit) {
     const oldest = state.entries[0];
-    const waitMs = Math.max(500, oldest.ts + 60_500 - now);
+    const waitMs = oldest ? Math.max(500, oldest.ts + 60_500 - now) : 5_000;
     return {
       allowed: false,
       waitMs,
@@ -505,9 +658,9 @@ export async function checkResearchRateBudget(
     };
   }
 
-  if (state.entries.length > 0 && otpmUsed60s + reservedOutputTokens > otpmLimit) {
+  if ((state.entries.length > 0 || otpmUsed60s > 0) && otpmUsed60s + reservedOutputTokens > otpmLimit) {
     const oldest = state.entries[0];
-    const waitMs = Math.max(500, oldest.ts + 60_500 - now);
+    const waitMs = oldest ? Math.max(500, oldest.ts + 60_500 - now) : 5_000;
     return {
       allowed: false,
       waitMs,
@@ -552,6 +705,64 @@ export async function checkResearchRateBudget(
   };
 }
 
+export async function reserveResearchTokenBudget(
+  organizationId: string,
+  estimatedInputTokens = 2800,
+  estimatedOutputTokens?: number
+): Promise<{
+  allowed: boolean;
+  reservationId?: string;
+  waitMs: number;
+  reason: string;
+  inCooldown: boolean;
+}> {
+  const budget = await checkResearchRateBudget(organizationId, estimatedInputTokens, estimatedOutputTokens);
+  if (!budget.allowed) {
+    return {
+      allowed: false,
+      waitMs: budget.waitMs,
+      reason: budget.reason,
+      inCooldown: budget.inCooldown,
+    };
+  }
+  const runtime = await getAgentRuntime(organizationId, 'research').catch(() => null);
+  const resolvedProvider = runtime
+    ? runtime.provider && runtime.provider !== 'auto'
+      ? runtime.provider
+      : inferProviderFromModel(runtime.model) || 'gemini'
+    : 'groq';
+  const scopeKey = runtime ? makeProviderScopeKey(resolvedProvider, runtime.model) : ORG_FALLBACK_SCOPE;
+  const settings = await db.getSettings(organizationId);
+  const configuredOut = Math.max(250, settings.research_max_completion_tokens || 800);
+  const isGptOss = (runtime?.model || '').toLowerCase().includes('gpt-oss');
+  const defaultOut = isGptOss ? Math.min(800, configuredOut) : configuredOut;
+  const estOut = estimatedOutputTokens ?? Math.min(defaultOut, budget.otpmLimit);
+  const reservationId = `res_${Date.now()}_${++reservationSeq}`;
+
+  // Synchronous reservation prevents concurrent slots in the same tick from bursting
+  activeTokenReservations.set(reservationId, {
+    id: reservationId,
+    organizationId,
+    scopeKey,
+    inputTokens: Math.max(0, Math.round(estimatedInputTokens)),
+    outputTokens: Math.max(50, Math.min(2000, Math.round(estOut))),
+    createdAt: Date.now(),
+  });
+
+  return {
+    allowed: true,
+    reservationId,
+    waitMs: 0,
+    reason: 'Reserved',
+    inCooldown: false,
+  };
+}
+
+export function releaseResearchTokenReservation(reservationId?: string): void {
+  if (!reservationId) return;
+  activeTokenReservations.delete(reservationId);
+}
+
 export async function waitForResearchRateBudget(
   organizationId: string,
   estimatedInputTokens: number,
@@ -576,6 +787,82 @@ export async function waitForResearchRateBudget(
     }
     await new Promise((r) => setTimeout(r, Math.max(50, Math.min(budget.waitMs, remainingInline))));
   }
+}
+
+export async function getProviderRateStatuses(organizationId: string): Promise<
+  Array<{
+    provider: string;
+    model: string;
+    inCooldown: boolean;
+    cooldownUntil: string | null;
+    tpmUsed60s: number;
+    tpmLimit: number;
+  }>
+> {
+  const [settings, dbKeys, rateLimits, runtime] = await Promise.all([
+    db.getSettings(organizationId),
+    db.listGeminiKeys(organizationId),
+    db.listRateLimits(organizationId),
+    getAgentRuntime(organizationId, 'research').catch(() => null),
+  ]);
+  const defaultTpmLimit = Math.max(1000, settings.research_tpm_limit || 8000);
+  const now = Date.now();
+  const seen = new Set<string>();
+  const statuses: Array<{
+    provider: string;
+    model: string;
+    inCooldown: boolean;
+    cooldownUntil: string | null;
+    tpmUsed60s: number;
+    tpmLimit: number;
+  }> = [];
+
+  const addEntry = (provider: AIProvider, model: string) => {
+    const key = `${provider}:${model}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    const scopeKey = makeProviderScopeKey(provider, model);
+    const windowState = getCombinedRateWindow(organizationId, scopeKey);
+    const dbCooldowns = rateLimits
+      .filter(
+        (rl) =>
+          rl.project_scope.startsWith(provider === 'gemini' ? 'gcp:' : `${provider}:`) &&
+          rl.model === model &&
+          rl.cooldown_until &&
+          new Date(rl.cooldown_until).getTime() > now
+      )
+      .map((rl) => new Date(rl.cooldown_until!).getTime());
+    const earliestDbUntil = dbCooldowns.length > 0 ? Math.min(...dbCooldowns) : 0;
+    const untilMs = Math.max(windowState.cooldownUntilMs, earliestDbUntil);
+    const isGptOss = model.toLowerCase().includes('gpt-oss');
+    statuses.push({
+      provider,
+      model,
+      inCooldown: untilMs > now,
+      cooldownUntil: untilMs > now ? new Date(untilMs).toISOString() : null,
+      tpmUsed60s: windowState.tpmUsed60s,
+      tpmLimit: isGptOss ? Math.min(8000, defaultTpmLimit) : defaultTpmLimit,
+    });
+  };
+
+  if (runtime) {
+    const p =
+      runtime.provider && runtime.provider !== 'auto'
+        ? normalizeProvider(runtime.provider)
+        : inferProviderFromModel(runtime.model) || 'gemini';
+    addEntry(p, runtime.model);
+  }
+  for (const k of dbKeys) {
+    if (!k.is_enabled) continue;
+    const p = k.provider || 'gemini';
+    const m = k.default_model || k.supported_models?.[0] || SUGGESTED_MODELS_BY_PROVIDER[p]?.[0] || 'default';
+    addEntry(p, m);
+  }
+  for (const envEntry of getEnvProviderKeys()) {
+    const m = SUGGESTED_MODELS_BY_PROVIDER[envEntry.provider]?.[0] || 'default';
+    addEntry(envEntry.provider, m);
+  }
+  return statuses;
 }
 
 export async function getResearchRateLimitStatus(organizationId: string): Promise<{
@@ -603,11 +890,10 @@ export async function getResearchRateLimitStatus(organizationId: string): Promis
     activeKeysAvailable = resolved.eligible.length;
     totalConfiguredKeys = resolved.allConfiguredCount;
   }
-  const state = getOrgRateState(organizationId);
   return {
     inCooldown: budget.inCooldown,
     cooldownUntil: budget.cooldownUntil,
-    cooldownReason: budget.inCooldown ? budget.reason : state.cooldownReason || '',
+    cooldownReason: budget.inCooldown ? budget.reason : '',
     tpmUsed60s: budget.tpmUsed60s,
     tpmLimit: budget.tpmLimit,
     otpmUsed60s: budget.otpmUsed60s,
@@ -1161,8 +1447,11 @@ async function invokeGeminiModel(
     prompt: string;
     temperature?: number;
     thinkingLevel?: string;
+    maxCompletionTokens?: number;
     responseFormat: 'json' | 'text';
     geminiSchema?: unknown;
+    organizationId?: string;
+    trackResearchRateUsage?: boolean;
   }
 ): Promise<string> {
   const ai = createGenAiClient(candidate.apiKey);
@@ -1172,6 +1461,9 @@ async function invokeGeminiModel(
   };
   if (params.temperature !== undefined) {
     config.temperature = params.temperature;
+  }
+  if (params.maxCompletionTokens) {
+    config.maxOutputTokens = Math.max(250, Math.min(4096, params.maxCompletionTokens));
   }
   const mappedThinking = mapThinkingLevel(params.thinkingLevel, params.model);
   if (mappedThinking) {
@@ -1189,7 +1481,15 @@ async function invokeGeminiModel(
     contents: params.prompt,
     config: config as Parameters<GoogleGenAI['models']['generateContent']>[0]['config'],
   });
-  return res.text || '';
+  const text = res.text || '';
+  if (params.organizationId && params.trackResearchRateUsage) {
+    const usageMeta = (res as { usageMetadata?: { promptTokenCount?: number; candidatesTokenCount?: number } })
+      .usageMetadata;
+    const inTok = usageMeta?.promptTokenCount ?? estimateTokens(`${params.systemInstruction}\n${params.prompt}`);
+    const outTok = usageMeta?.candidatesTokenCount ?? estimateTokens(text);
+    recordOrganizationTokenUsage(params.organizationId, inTok, outTok, candidate.provider, params.model);
+  }
+  return text;
 }
 
 async function invokeOpenAICompatibleModel(
@@ -1270,7 +1570,9 @@ async function invokeOpenAICompatibleModel(
           recordOrganizationTokenUsage(
             params.organizationId,
             estimateTokens(`${systemText}\n${currentPrompt}`),
-            0
+            0,
+            candidate.provider,
+            params.model
           );
         }
         throw new HttpStatusError(
@@ -1297,7 +1599,9 @@ async function invokeOpenAICompatibleModel(
           recordOrganizationTokenUsage(
             params.organizationId,
             estimateTokens(`${systemText}\n${currentPrompt}`),
-            failedGen ? estimateTokens(failedGen) : 250
+            failedGen ? estimateTokens(failedGen) : 250,
+            candidate.provider,
+            params.model
           );
         }
         throw new JsonValidationError(
@@ -1324,7 +1628,7 @@ async function invokeOpenAICompatibleModel(
     if (params.organizationId && params.trackResearchRateUsage) {
       const inTok = json.usage?.prompt_tokens ?? estimateTokens(`${systemText}\n${currentPrompt}`);
       const outTok = json.usage?.completion_tokens ?? 350;
-      recordOrganizationTokenUsage(params.organizationId, inTok, outTok);
+      recordOrganizationTokenUsage(params.organizationId, inTok, outTok, candidate.provider, params.model);
     }
 
     const choice = json.choices?.[0];
@@ -1424,7 +1728,9 @@ async function invokeAnthropicModel(
     recordOrganizationTokenUsage(
       params.organizationId,
       json.usage?.input_tokens ?? estimateTokens(`${systemText}\n${params.prompt}`),
-      json.usage?.output_tokens ?? 450
+      json.usage?.output_tokens ?? 450,
+      candidate.provider,
+      params.model
     );
   }
   return (json.content || [])
@@ -1551,22 +1857,38 @@ async function runSingleAttemptWithModel<T>(input: {
         const nextErrCount = (prev?.consecutive_errors || 0) + 1;
 
         if (classified.status === 'rate_limited') {
-          const baseMs = 30_000 * Math.pow(2, Math.min(3, nextErrCount - 1));
-          const jitterMs = Math.floor(Math.random() * 4000);
-          const cooldownMs = Math.min(
-            10 * 60_000,
-            Math.max(classified.retryAfterMs || 0, baseMs) + jitterMs
+          const is413Payload = classified.httpStatus === 413;
+          const isTestMode = process.env.GLIDE_TEST_MODE === '1';
+          const baseMs = is413Payload
+            ? isTestMode
+              ? 200
+              : 1_500
+            : isTestMode
+            ? 500
+            : 30_000 * Math.pow(2, Math.min(3, nextErrCount - 1));
+          const jitterMs = isTestMode ? Math.floor(Math.random() * 150) : Math.floor(Math.random() * 4000);
+          const cooldownMs = is413Payload
+            ? Math.min(10_000, Math.max(classified.retryAfterMs || 0, baseMs) + jitterMs)
+            : Math.min(10 * 60_000, Math.max(classified.retryAfterMs || 0, baseMs) + jitterMs);
+
+          if (!is413Payload) {
+            await db.upsertRateLimit({
+              organization_id: input.organizationId,
+              project_scope: candidate.projectScope,
+              model: input.model,
+              cooldown_until: new Date(Date.now() + cooldownMs).toISOString(),
+              consecutive_errors: nextErrCount,
+              last_status_code: classified.httpStatus || 429,
+              last_error: classified.message,
+            });
+          }
+          setOrganizationRateCooldown(
+            input.organizationId,
+            cooldownMs,
+            classified.message,
+            candidate.provider,
+            input.model
           );
-          await db.upsertRateLimit({
-            organization_id: input.organizationId,
-            project_scope: candidate.projectScope,
-            model: input.model,
-            cooldown_until: new Date(Date.now() + cooldownMs).toISOString(),
-            consecutive_errors: nextErrCount,
-            last_status_code: classified.httpStatus || 429,
-            last_error: classified.message,
-          });
-          setOrganizationRateCooldown(input.organizationId, cooldownMs, classified.message);
           if (lastError instanceof HttpStatusError) {
             lastError.retryAfterMs = cooldownMs;
             lastError.isRateLimit = true;
@@ -1604,6 +1926,81 @@ async function runSingleAttemptWithModel<T>(input: {
   }
 
   throw lastError instanceof Error ? lastError : new Error(String(lastError || 'AI API request failed.'));
+}
+
+async function discoverAlternateProviderTargets(
+  organizationId: string,
+  options: {
+    excludeProviders?: string[];
+    keyPoolMode?: AgentKeyPoolMode;
+    assignedKeyIds?: string[];
+  }
+): Promise<Array<{ provider: AIProvider; model: string }>> {
+  const [dbKeys, rateLimits] = await Promise.all([
+    db.listGeminiKeys(organizationId),
+    db.listRateLimits(organizationId),
+  ]);
+  const poolMode = options.keyPoolMode || 'all_eligible';
+  const assignedSet = new Set(options.assignedKeyIds || []);
+  const excluded = new Set((options.excludeProviders || []).map((p) => p.toLowerCase()));
+  const nowMs = Date.now();
+
+  const targets: Array<{ provider: AIProvider; model: string }> = [];
+  const seenProvider = new Set<string>();
+
+  const consider = (
+    provider: AIProvider,
+    projectScope: string,
+    defaultModel: string,
+    supportedModels: string[]
+  ) => {
+    if (excluded.has(provider) || seenProvider.has(provider)) return;
+    const model =
+      (defaultModel || '').trim() ||
+      (supportedModels || [])[0]?.trim() ||
+      SUGGESTED_MODELS_BY_PROVIDER[provider]?.[0] ||
+      '';
+    if (!model) return;
+    const cooling = rateLimits.some(
+      (rl) =>
+        rl.project_scope === projectScope &&
+        rl.model === model &&
+        rl.cooldown_until &&
+        new Date(rl.cooldown_until).getTime() > nowMs
+    );
+    if (cooling) return;
+    const scopedState = getRateStateForKey(organizationId, makeProviderScopeKey(provider, model));
+    if (scopedState.cooldownUntilMs > nowMs) return;
+    seenProvider.add(provider);
+    targets.push({ provider, model });
+  };
+
+  for (const k of dbKeys) {
+    if (!k.is_enabled) continue;
+    if (poolMode === 'specific_keys' && assignedSet.size > 0 && !assignedSet.has(k.id)) continue;
+    if (!decryptSecret(k.key_enc)) continue;
+    const provider = k.provider || 'gemini';
+    const baseUrl = normalizeBaseUrl(provider, k.base_url);
+    const scope = resolveProjectScope({
+      id: k.id,
+      provider,
+      base_url: baseUrl,
+      google_cloud_project: k.google_cloud_project,
+    });
+    consider(provider, scope, k.default_model || '', k.supported_models || []);
+  }
+
+  for (const envEntry of getEnvProviderKeys()) {
+    const scope = resolveProjectScope({
+      id: envEntry.id,
+      provider: envEntry.provider,
+      google_cloud_project: 'env-default',
+      isEnv: true,
+    });
+    consider(envEntry.provider, scope, '', []);
+  }
+
+  return targets;
 }
 
 async function executeAiWithRotation<T>(input: {
@@ -1678,6 +2075,15 @@ async function executeAiWithRotationMeta<T>(input: {
   const maxRetries = Math.min(5, Math.max(0, input.maxRetries ?? 2));
   const retryBackoffMs = Math.min(10000, Math.max(250, input.retryBackoffMs ?? 1200));
 
+  const triedProviders = new Set<string>();
+  const resolvedPrimaryProvider =
+    input.primaryProvider && input.primaryProvider !== 'auto'
+      ? normalizeProvider(input.primaryProvider)
+      : inferProviderFromModel(input.primaryModel);
+  if (resolvedPrimaryProvider) triedProviders.add(resolvedPrimaryProvider);
+
+  let lastFailure: unknown;
+
   try {
     return await runSingleAttemptWithModel({
       organizationId: input.organizationId,
@@ -1692,33 +2098,74 @@ async function executeAiWithRotationMeta<T>(input: {
       fn: (candidate, m) => input.fn(candidate, m, false),
     });
   } catch (primaryErr) {
+    lastFailure = primaryErr;
     const fbModel = (input.fallbackModel || '').trim();
     const fbProvider = input.fallbackProvider || 'auto';
     const classified = classifyAiError(primaryErr);
     const sameTarget =
-      fbModel === input.primaryModel && (fbProvider === (input.primaryProvider || 'auto'));
-    const canFallback =
-      Boolean(fbModel && fbModel !== 'none') &&
-      !sameTarget &&
-      (classified.isTransient ||
-        /cooldown|no eligible enabled/i.test(classified.message));
+      fbModel === input.primaryModel && fbProvider === (input.primaryProvider || 'auto');
+    const isFailoverEligible =
+      classified.isTransient ||
+      classified.isAuthError ||
+      /cooldown|no eligible enabled/i.test(classified.message);
 
-    if (!canFallback) {
-      throw primaryErr;
+    if (Boolean(fbModel && fbModel !== 'none') && !sameTarget && isFailoverEligible) {
+      const resolvedFb =
+        fbProvider !== 'auto' ? normalizeProvider(fbProvider) : inferProviderFromModel(fbModel);
+      if (resolvedFb) triedProviders.add(resolvedFb);
+      try {
+        return await runSingleAttemptWithModel({
+          organizationId: input.organizationId,
+          agentSlug: input.agentSlug,
+          provider: fbProvider,
+          model: fbModel,
+          operation: `${input.operation}:fallback`,
+          keyPoolMode: input.keyPoolMode,
+          assignedKeyIds: input.assignedKeyIds,
+          maxRetries: Math.min(2, maxRetries),
+          retryBackoffMs,
+          fn: (candidate, m) => input.fn(candidate, m, true),
+        });
+      } catch (fbErr) {
+        lastFailure = fbErr;
+      }
     }
 
-    return await runSingleAttemptWithModel({
-      organizationId: input.organizationId,
-      agentSlug: input.agentSlug,
-      provider: fbProvider,
-      model: fbModel,
-      operation: `${input.operation}:fallback`,
-      keyPoolMode: input.keyPoolMode,
-      assignedKeyIds: input.assignedKeyIds,
-      maxRetries: Math.min(2, maxRetries),
-      retryBackoffMs,
-      fn: (candidate, m) => input.fn(candidate, m, true),
-    });
+    // Automatic cross-provider failover: try any other enabled configured provider in workspace
+    const lastClassified = classifyAiError(lastFailure);
+    const allowCrossProvider =
+      lastClassified.isTransient ||
+      lastClassified.isAuthError ||
+      /cooldown|no eligible enabled/i.test(lastClassified.message);
+
+    if (allowCrossProvider) {
+      const alternateTargets = await discoverAlternateProviderTargets(input.organizationId, {
+        excludeProviders: Array.from(triedProviders),
+        keyPoolMode: input.keyPoolMode,
+        assignedKeyIds: input.assignedKeyIds,
+      });
+      for (const alt of alternateTargets) {
+        triedProviders.add(alt.provider);
+        try {
+          return await runSingleAttemptWithModel({
+            organizationId: input.organizationId,
+            agentSlug: input.agentSlug,
+            provider: alt.provider,
+            model: alt.model,
+            operation: `${input.operation}:autofailover:${alt.provider}`,
+            keyPoolMode: input.keyPoolMode,
+            assignedKeyIds: input.assignedKeyIds,
+            maxRetries: 1,
+            retryBackoffMs,
+            fn: (candidate, m) => input.fn(candidate, m, true),
+          });
+        } catch (altErr) {
+          lastFailure = altErr;
+        }
+      }
+    }
+
+    throw lastFailure instanceof Error ? lastFailure : new Error(String(lastFailure || 'AI request failed.'));
   }
 }
 
@@ -2452,11 +2899,61 @@ function compactResearchSystemInstruction(raw: string): string {
   return `B2B Prospect Research Analyst for GLIDE Media (24/7 call answering, missed-call text-back, website chat, automated booking). Never invent facts; separate verified facts from bottleneck hypotheses; put unverified items in unknown_fields. Recommend framework A (bottleneck audit), B (high-volume emergency 24/7 speed-to-lead), or C (thin site/short question).`;
 }
 
+function buildPartialResearchFallback(
+  lead: Lead,
+  sourceUrls: string[],
+  extractedMarkdown: string
+): Omit<LeadResearch, 'id' | 'organization_id' | 'lead_id' | 'created_at' | 'updated_at'> {
+  const lines = extractedMarkdown
+    .split('\n')
+    .map((l) => l.replace(/^#+\s*/, '').trim())
+    .filter((l) => l.length >= 8 && !l.startsWith('SOURCE:') && !l.startsWith('[Key Business Signals]'));
+  const serviceMatches = Array.from(
+    new Set(
+      lines
+        .filter((l) => /\b(service|repair|install|maintenance|hvac|plumbing|roofing|electrical|commercial|residential|emergency)\b/i.test(l))
+        .map((l) => l.slice(0, 90))
+    )
+  ).slice(0, 4);
+  const phones = Array.from(
+    new Set((extractedMarkdown.match(/(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]\d{3}[-.\s]\d{4}/g) || []).slice(0, 2))
+  );
+  const verifiedFacts: string[] = [
+    `Website crawled (${sourceUrls.slice(0, 3).join(', ')})`,
+    ...phones.map((p) => `Listed phone: ${p}`),
+    ...lines.slice(0, 3).map((l) => l.slice(0, 120)),
+  ];
+  return {
+    company_overview: `${lead.company_name || lead.website} (${lead.industry || 'Home Services'}) website content extracted via Crawl4AI; AI deep synthesis unavailable after retries.`,
+    main_services: serviceMatches.length > 0 ? serviceMatches : [lead.industry || 'Home Services'],
+    target_audience: lead.industry ? `${lead.industry} customers in ${lead.location || lead.country || 'local area'}` : 'Local residential and commercial customers',
+    business_positioning: lines[0]?.slice(0, 140) || `${lead.company_name || 'Business'} operating via ${lead.website}`,
+    website_observations: [`Extracted ${sourceUrls.length} page(s) before AI synthesis exhausted retries.`],
+    operational_challenges: [],
+    bottleneck_hypotheses: ['Unverified automated call/inquiry handling during peak demand (hypothesis).'],
+    opportunities: ['Verify inbound call and booking workflows during discovery.'],
+    personalization_angles: serviceMatches.slice(0, 2),
+    recommended_framework: 'C',
+    recommended_reason: 'Partial website extraction only; use concise low-friction outreach framework C.',
+    verified_facts: verifiedFacts.slice(0, 6),
+    unknown_fields: ['Full AI bottleneck analysis', 'Leadership decision-maker structure'],
+    confidence_score: 35,
+    source_urls: sourceUrls,
+    raw_markdown: extractedMarkdown.slice(0, 20000),
+    is_partial: true,
+  };
+}
+
 export async function runResearchAnalysisWithMeta(
   organizationId: string,
   lead: Lead,
   sourceUrls: string[],
-  extractedMarkdown: string
+  extractedMarkdown: string,
+  options?: {
+    contextBudgetOverride?: number;
+    onProviderAttempt?: (provider: string, model: string) => Promise<void> | void;
+    allowPartialFallback?: boolean;
+  }
 ): Promise<{
   research: Omit<LeadResearch, 'id' | 'organization_id' | 'lead_id' | 'created_at' | 'updated_at'>;
   providerUsed: string;
@@ -2473,9 +2970,13 @@ export async function runResearchAnalysisWithMeta(
       : inferProviderFromModel(runtime.model) || 'gemini';
   const isGroq = effectiveProvider === 'groq';
 
+  const configuredBudget = options?.contextBudgetOverride
+    ? Math.max(750, options.contextBudgetOverride)
+    : settings.research_input_token_budget || 2800;
+
   const inputTokenBudget = isGroq
-    ? Math.min(2800, Math.max(800, settings.research_input_token_budget || 2800))
-    : Math.max(800, Math.min(12000, settings.research_input_token_budget || 2800));
+    ? Math.min(2800, Math.max(750, configuredBudget))
+    : Math.max(750, Math.min(12000, configuredBudget));
   const maxCompletionTokens = isGroq
     ? Math.min(800, Math.max(250, settings.research_max_completion_tokens || 800))
     : Math.max(250, Math.min(4096, settings.research_max_completion_tokens || 800));
@@ -2504,15 +3005,17 @@ export async function runResearchAnalysisWithMeta(
     estimateTokens(schemaHint) +
     estimateTokens(promptPrefix) +
     65;
-  const contentTokenBudget = Math.max(400, inputTokenBudget - overheadTokens);
-  const contentCharBudget = Math.floor(contentTokenBudget * 3.35);
+  const contentTokenBudget = Math.max(300, inputTokenBudget - overheadTokens);
+  const contentCharBudget = Math.floor(contentTokenBudget * 2.85);
 
   const fullSanitized = sanitizeAndChunkWebsiteMarkdown(extractedMarkdown, contentCharBudget * 3 + 500);
   let analysisInputContent = fullSanitized.cleanedText;
 
-  // Stage 1: If website content exceeds single-pass compact budget, split into smaller stages under TPM limits
-  if (fullSanitized.cleanedText.length > contentCharBudget) {
-    const chunkCharLimit = Math.min(contentCharBudget, Math.max(1800, contentCharBudget - 150));
+  await options?.onProviderAttempt?.(effectiveProvider, runtime.model);
+
+  // Stage 1: If website content exceeds single-pass compact budget (and not shrunk after 413), split into smaller stages under TPM limits
+  if (!options?.contextBudgetOverride && fullSanitized.cleanedText.length > contentCharBudget) {
+    const chunkCharLimit = Math.min(contentCharBudget, Math.max(1500, contentCharBudget - 120));
     const chunks = splitMarkdownIntoResearchChunks(extractedMarkdown, chunkCharLimit, 3);
     if (chunks.length > 1) {
       const stageNotes: string[] = [];
@@ -2568,6 +3071,11 @@ export async function runResearchAnalysisWithMeta(
         contentCharBudget
       ).cleanedText;
     }
+  } else if (analysisInputContent.length > contentCharBudget) {
+    analysisInputContent = sanitizeAndChunkWebsiteMarkdown(
+      fullSanitized.cleanedText,
+      contentCharBudget
+    ).cleanedText;
   }
 
   const prompt = `${promptPrefix}${analysisInputContent}`;
@@ -2650,6 +3158,19 @@ export async function runResearchAnalysisWithMeta(
       rawResultText = err.rawOutput || '';
       initialValidationErr = err.message;
     } else {
+      const classified = classifyAiError(err);
+      if (
+        options?.allowPartialFallback &&
+        !classified.isAuthError &&
+        extractedMarkdown.trim().length >= 80 &&
+        sourceUrls.length > 0
+      ) {
+        return {
+          providerUsed: finalProviderUsed,
+          modelUsed: finalModelUsed,
+          research: buildPartialResearchFallback(lead, sourceUrls, extractedMarkdown),
+        };
+      }
       throw err;
     }
   }
@@ -2718,6 +3239,18 @@ export async function runResearchAnalysisWithMeta(
       }
       validated = recheck;
     } catch (repairErr) {
+      if (
+        options?.allowPartialFallback &&
+        !classifyAiError(repairErr).isAuthError &&
+        extractedMarkdown.trim().length >= 80 &&
+        sourceUrls.length > 0
+      ) {
+        return {
+          providerUsed: finalProviderUsed,
+          modelUsed: finalModelUsed,
+          research: buildPartialResearchFallback(lead, sourceUrls, extractedMarkdown),
+        };
+      }
       if (repairErr instanceof HttpStatusError && (repairErr.status === 413 || repairErr.status === 429)) {
         throw repairErr;
       }
@@ -2740,12 +3273,21 @@ export async function runResearchAnalysisWithMeta(
               );
         }
       } else {
+        if (options?.allowPartialFallback && extractedMarkdown.trim().length >= 80 && sourceUrls.length > 0) {
+          return {
+            providerUsed: finalProviderUsed,
+            modelUsed: finalModelUsed,
+            research: buildPartialResearchFallback(lead, sourceUrls, extractedMarkdown),
+          };
+        }
         throw new JsonValidationError(
           `json_validate_failed: ${repairErr instanceof Error ? repairErr.message : String(repairErr)}`
         );
       }
     }
   }
+
+  await options?.onProviderAttempt?.(finalProviderUsed, finalModelUsed);
 
   return {
     providerUsed: finalProviderUsed,
@@ -2754,6 +3296,7 @@ export async function runResearchAnalysisWithMeta(
       ...validated.data,
       source_urls: sourceUrls,
       raw_markdown: analysisInputContent.slice(0, 20000),
+      is_partial: false,
     },
   };
 }

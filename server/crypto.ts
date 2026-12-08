@@ -55,6 +55,30 @@ export function decryptSecret(ciphertext: string): string {
   }
 }
 
+export function canDecryptSecret(ciphertext: string): boolean {
+  if (!ciphertext) return false;
+  return decryptSecret(ciphertext).length > 0;
+}
+
+export function parseSessionCookie(cookieHeader: string | undefined, cookieName = 'glide_session'): string {
+  if (!cookieHeader) return '';
+  const parts = cookieHeader.split(';');
+  for (const part of parts) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx === -1) continue;
+    const name = part.slice(0, eqIdx).trim();
+    if (name === cookieName) {
+      const val = part.slice(eqIdx + 1).trim();
+      try {
+        return decodeURIComponent(val);
+      } catch {
+        return val;
+      }
+    }
+  }
+  return '';
+}
+
 export function hashPassword(password: string): string {
   const salt = crypto.randomBytes(16).toString('hex');
   const derived = crypto.scryptSync(password, salt, 64).toString('hex');

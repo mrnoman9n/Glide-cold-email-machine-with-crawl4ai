@@ -116,6 +116,13 @@ export interface Lead {
   last_researched_at?: string | null;
   research_job_status?: ResearchJobStatus | null;
   research_priority?: number | null;
+  research_stage?: string | null;
+  research_progress_pct?: number | null;
+  research_attempts?: number | null;
+  research_max_attempts?: number | null;
+  research_last_attempt_at?: string | null;
+  research_provider_attempted?: string | null;
+  research_model_attempted?: string | null;
   research_status: ResearchStatus;
   outreach_status: OutreachStatus;
   created_at: string;
@@ -129,6 +136,8 @@ export interface ResearchJob {
   research_version: number;
   priority: number;
   status: ResearchJobStatus;
+  stage?: string;
+  progress_pct?: number;
   attempts: number;
   max_attempts: number;
   worker_id: string | null;
@@ -136,11 +145,16 @@ export interface ResearchJob {
   created_at: string;
   started_at: string | null;
   completed_at: string | null;
+  last_attempt_at?: string | null;
   next_retry_at: string | null;
   last_error: string;
   duration_ms: number | null;
   provider_used: string;
   model_used: string;
+  provider_attempted?: string;
+  model_attempted?: string;
+  context_budget_override?: number | null;
+  cached_crawl_json?: string;
   updated_at: string;
 }
 
@@ -164,8 +178,18 @@ export interface LeadResearch {
   confidence_score: number;
   source_urls: string[];
   raw_markdown: string;
+  is_partial?: boolean;
   created_at: string;
   updated_at: string;
+}
+
+export interface CrawlCacheEntry {
+  url_key: string;
+  canonical_url: string;
+  source_urls: string[];
+  raw_markdown: string;
+  fetched_at: string;
+  expires_at: string;
 }
 
 export interface Mailbox {
@@ -604,7 +628,10 @@ export interface ResearchDashboardStats {
   retrying: number;
   failed: number;
   paused: number;
+  partial?: number;
   totalQueued: number;
+  activeWorkers?: number;
+  completionPct?: number;
   avgDurationMs: number;
   estimatedRemainingMs: number;
   leadsPerMinute: number;
@@ -613,6 +640,16 @@ export interface ResearchDashboardStats {
   concurrency: number;
   activeProvider: string;
   activeModel: string;
+  apiErrorCountToday?: number;
+  rateLimitErrorCountToday?: number;
+  providerStatuses?: Array<{
+    provider: string;
+    model: string;
+    inCooldown: boolean;
+    cooldownUntil: string | null;
+    tpmUsed60s: number;
+    tpmLimit: number;
+  }>;
   cooldown: {
     inCooldown: boolean;
     cooldownUntil: string | null;

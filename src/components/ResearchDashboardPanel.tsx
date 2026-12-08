@@ -90,7 +90,13 @@ export function ResearchDashboardPanel({ externalStats, onActionComplete }: Rese
   }
 
   const totalActiveOrDone = stats.totalQueued + stats.completed + stats.failed;
-  const pctDone = totalActiveOrDone > 0 ? Math.round((stats.completed / totalActiveOrDone) * 100) : 0;
+  const pctDone =
+    stats.completionPct !== undefined
+      ? stats.completionPct
+      : totalActiveOrDone > 0
+      ? Math.round((stats.completed / totalActiveOrDone) * 100)
+      : 0;
+  const activeWorkers = stats.activeWorkers ?? stats.processing;
 
   const statusLabel = stats.isPaused
     ? 'Paused'
@@ -123,7 +129,7 @@ export function ResearchDashboardPanel({ externalStats, onActionComplete }: Rese
             {statusLabel}
           </span>
           <span className="font-mono text-[11px] text-slate-400">
-            {stats.activeProvider} · {stats.activeModel} · {stats.concurrency}x concurrency
+            {stats.activeProvider} · {stats.activeModel} · {activeWorkers}/{stats.concurrency} active workers
           </span>
           {stats.cooldown.inCooldown && stats.cooldown.cooldownUntil && (
             <span className="inline-flex items-center gap-1 text-[11px] text-amber-300 font-mono">
@@ -211,11 +217,21 @@ export function ResearchDashboardPanel({ externalStats, onActionComplete }: Rese
         </div>
         <div className="bg-[#060913] border border-slate-800/70 rounded-md px-3 py-2">
           <div className="text-[11px] text-slate-500">Completed</div>
-          <div className="font-mono text-sm font-semibold text-emerald-400 tabular-nums">{stats.completed}</div>
+          <div className="font-mono text-sm font-semibold text-emerald-400 tabular-nums">
+            {stats.completed}
+            {totalActiveOrDone > 0 && (
+              <span className="text-[10px] text-slate-400 font-normal ml-1">({pctDone}%)</span>
+            )}
+          </div>
         </div>
         <div className="bg-[#060913] border border-slate-800/70 rounded-md px-3 py-2">
-          <div className="text-[11px] text-slate-500">Failed</div>
-          <div className="font-mono text-sm font-semibold text-rose-400 tabular-nums">{stats.failed}</div>
+          <div className="text-[11px] text-slate-500">Failed{(stats.partial || 0) > 0 ? ' / Partial' : ''}</div>
+          <div className="font-mono text-sm font-semibold tabular-nums">
+            <span className="text-rose-400">{stats.failed}</span>
+            {(stats.partial || 0) > 0 && (
+              <span className="text-amber-300 text-xs font-normal ml-1">/ {stats.partial}</span>
+            )}
+          </div>
         </div>
         <div className="bg-[#060913] border border-slate-800/70 rounded-md px-3 py-2">
           <div className="text-[11px] text-slate-500">Speed / Avg</div>
@@ -230,9 +246,14 @@ export function ResearchDashboardPanel({ externalStats, onActionComplete }: Rese
           </div>
         </div>
         <div className="bg-[#060913] border border-slate-800/70 rounded-md px-3 py-2">
-          <div className="text-[11px] text-slate-500">60s Token Budget</div>
+          <div className="text-[11px] text-slate-500">60s Budget / Errors</div>
           <div className="font-mono text-[11px] text-slate-300 tabular-nums">
-            {stats.cooldown.tpmUsed60s}/{stats.cooldown.tpmLimit} TPM
+            {stats.cooldown.tpmUsed60s}/{stats.cooldown.tpmLimit}
+            {(stats.apiErrorCountToday || 0) > 0 && (
+              <span className="text-amber-400 ml-1">
+                · {stats.apiErrorCountToday} err ({stats.rateLimitErrorCountToday || 0} 429)
+              </span>
+            )}
           </div>
         </div>
       </div>
@@ -264,16 +285,37 @@ export function ResearchDashboardPanel({ externalStats, onActionComplete }: Rese
 
       {/* Expanded Queue Jobs View */}
       {expanded && (
-        <div className="pt-2 border-t border-slate-800/70 space-y-2">
-          <div className="flex items-center justify-between text-[11px] text-slate-400">
+        <div className="pt-2 border-t border-slate-800/70 space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-400">
             <span>
-              Recent & Active Queue Jobs (OTPM: {stats.cooldown.otpmUsed60s}/{stats.cooldown.otpmLimit} · Keys ready:{' '}
-              {stats.cooldown.activeKeysAvailable}/{stats.cooldown.totalConfiguredKeys})
+              OTPM: {stats.cooldown.otpmUsed60s}/{stats.cooldown.otpmLimit} · Keys ready:{' '}
+              {stats.cooldown.activeKeysAvailable}/{stats.cooldown.totalConfiguredKeys}
+              {(stats.apiErrorCountToday || 0) > 0 &&
+                ` · Today errors: ${stats.apiErrorCountToday} (${stats.rateLimitErrorCountToday || 0} rate-limits)`}
             </span>
             <button onClick={loadStats} className="text-blue-400 hover:text-blue-300">
               Refresh
             </button>
           </div>
+          {stats.providerStatuses && stats.providerStatuses.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2">
+              {stats.providerStatuses.map((ps) => (
+                <div
+                  key={`${ps.provider}:${ps.model}`}
+                  className={`px-2 py-1 rounded border font-mono text-[10px] ${
+                    ps.inCooldown
+                      ? 'bg-amber-950/40 border-amber-500/40 text-amber-300'
+                      : 'bg-[#060913] border-slate-800 text-slate-300'
+                  }`}
+                >
+                  {ps.provider}/{ps.model}: {ps.tpmUsed60s}/{ps.tpmLimit} TPM
+                  {ps.inCooldown && ps.cooldownUntil
+                    ? ` (cooldown until ${new Date(ps.cooldownUntil).toLocaleTimeString()})`
+                    : ''}
+                </div>
+              ))}
+            </div>
+          )}
           {stats.recentJobs.length === 0 ? (
             <div className="py-4 text-center text-slate-500">No research jobs queued yet.</div>
           ) : (
@@ -282,8 +324,8 @@ export function ResearchDashboardPanel({ externalStats, onActionComplete }: Rese
                 <thead className="border-b border-slate-800/80 text-slate-400 sticky top-0 bg-[#060913]">
                   <tr>
                     <th className="py-2 px-3 font-medium">Lead</th>
-                    <th className="py-2 px-2 font-medium">Status</th>
-                    <th className="py-2 px-2 font-medium">Priority</th>
+                    <th className="py-2 px-2 font-medium">Status & Stage</th>
+                    <th className="py-2 px-2 font-medium">Provider / Model</th>
                     <th className="py-2 px-2 font-medium">Attempts</th>
                     <th className="py-2 px-2 font-medium">Duration</th>
                     <th className="py-2 px-3 font-medium">Error / Next Retry</th>
@@ -294,11 +336,11 @@ export function ResearchDashboardPanel({ externalStats, onActionComplete }: Rese
                   {stats.recentJobs.map((j) => (
                     <tr key={j.id}>
                       <td className="py-2 px-3">
-                        <div className="text-slate-200 truncate max-w-[200px]">
+                        <div className="text-slate-200 truncate max-w-[180px]">
                           {j.company_name || j.lead_email || j.lead_id}
                         </div>
                         {j.website && (
-                          <div className="text-slate-500 font-mono truncate max-w-[200px]">{j.website}</div>
+                          <div className="text-slate-500 font-mono truncate max-w-[180px]">{j.website}</div>
                         )}
                       </td>
                       <td className="py-2 px-2 capitalize font-medium">
@@ -317,15 +359,31 @@ export function ResearchDashboardPanel({ externalStats, onActionComplete }: Rese
                         >
                           {j.status}
                         </span>
+                        {(j.stage || j.progress_pct !== undefined) && (
+                          <div className="text-[10px] font-mono text-slate-500">
+                            {(j.stage || '').replace(/_/g, ' ')}
+                            {typeof j.progress_pct === 'number' ? ` · ${j.progress_pct}%` : ''}
+                          </div>
+                        )}
                       </td>
-                      <td className="py-2 px-2 font-mono text-slate-300">{j.priority}</td>
+                      <td className="py-2 px-2 font-mono text-slate-400">
+                        <div className="truncate max-w-[150px]">
+                          {j.provider_used || j.provider_attempted || '—'}
+                          {(j.model_used || j.model_attempted) ? ` · ${j.model_used || j.model_attempted}` : ''}
+                        </div>
+                        {j.last_attempt_at && (
+                          <div className="text-[10px] text-slate-500">
+                            {new Date(j.last_attempt_at).toLocaleTimeString()}
+                          </div>
+                        )}
+                      </td>
                       <td className="py-2 px-2 font-mono text-slate-400">
                         {j.attempts}/{j.max_attempts}
                       </td>
                       <td className="py-2 px-2 font-mono text-slate-400">
                         {j.duration_ms ? formatDurationMs(j.duration_ms) : '—'}
                       </td>
-                      <td className="py-2 px-3 text-slate-400 max-w-[260px] truncate" title={j.last_error}>
+                      <td className="py-2 px-3 text-slate-400 max-w-[240px] truncate" title={j.last_error}>
                         {j.last_error
                           ? j.last_error
                           : j.next_retry_at

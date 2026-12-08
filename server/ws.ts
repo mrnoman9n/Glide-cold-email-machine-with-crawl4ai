@@ -1,7 +1,7 @@
 import type { IncomingMessage } from 'node:http';
 import type { Server as HttpServer } from 'node:http';
 import { WebSocketServer, WebSocket } from 'ws';
-import { hashToken } from './crypto.ts';
+import { hashToken, parseSessionCookie } from './crypto.ts';
 import { db } from './db.ts';
 
 interface ClientMeta {
@@ -33,7 +33,9 @@ export function attachWebSocketServer(httpServer: HttpServer): void {
 
     try {
       const urlObj = new URL(request.url || '/ws', 'http://localhost');
-      const token = urlObj.searchParams.get('token');
+      const queryToken = urlObj.searchParams.get('token');
+      const cookieToken = parseSessionCookie(request.headers.cookie, 'glide_session');
+      const token = queryToken || cookieToken;
       if (token) {
         const user = await db.findSessionUser(hashToken(token));
         if (user) {
@@ -43,7 +45,7 @@ export function attachWebSocketServer(httpServer: HttpServer): void {
         }
       }
     } catch {
-      // Wait for auth frame if query token absent
+      // Wait for auth frame if query/cookie token absent
     }
 
     ws.on('message', async (raw) => {

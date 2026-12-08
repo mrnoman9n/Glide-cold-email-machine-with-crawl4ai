@@ -1,7 +1,10 @@
 export function estimateTokens(text: string): number {
   if (!text) return 0;
-  return Math.ceil(text.length / 3.5);
+  return Math.ceil(text.length / 2.9);
 }
+
+const HIGH_SIGNAL_LINE_RE =
+  /(?:\b(?:service|services|repair|install|installation|maintenance|emergency|24\/7|book|booking|schedule|appointment|quote|estimate|about|founder|owner|president|ceo|team|hours|monday|sunday|licensed|insured|commercial|residential|pricing|call)\b|(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]\d{3}[-.\s]\d{4}|[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,})/i;
 
 export function sanitizeAndChunkWebsiteMarkdown(
   rawMarkdown: string,
@@ -50,9 +53,31 @@ export function sanitizeAndChunkWebsiteMarkdown(
 
   const safeLimit = Math.max(1500, maxChars);
   if (cleaned.length > safeLimit) {
-    const head = cleaned.slice(0, Math.floor(safeLimit * 0.72));
-    const tail = cleaned.slice(cleaned.length - Math.floor(safeLimit * 0.25));
-    cleaned = `${head}\n\n[...truncated middle content to fit token budget...]\n\n${tail}`;
+    const headLen = Math.floor(safeLimit * 0.58);
+    const tailLen = Math.floor(safeLimit * 0.2);
+    const head = cleaned.slice(0, headLen);
+    const tail = cleaned.slice(cleaned.length - tailLen);
+    const middle = cleaned.slice(headLen, cleaned.length - tailLen);
+
+    // Extract high-signal contact/services/booking lines from middle so truncation doesn't drop key facts
+    const signalLines = middle
+      .split('\n')
+      .map((l) => l.trim())
+      .filter((l) => l.length >= 12 && l.length <= 220 && HIGH_SIGNAL_LINE_RE.test(l));
+    const midBudget = Math.max(0, safeLimit - head.length - tail.length - 80);
+    let signalBlock = '';
+    for (const sl of signalLines) {
+      const candidate = signalBlock ? `${signalBlock}\n${sl}` : sl;
+      if (candidate.length > midBudget) break;
+      signalBlock = candidate;
+    }
+
+    cleaned = signalBlock
+      ? `${head}\n\n[Key Business Signals]\n${signalBlock}\n\n${tail}`
+      : `${head}\n\n[...truncated middle content to fit token budget...]\n\n${tail}`;
+    if (cleaned.length > safeLimit) {
+      cleaned = cleaned.slice(0, safeLimit);
+    }
   }
 
   return {

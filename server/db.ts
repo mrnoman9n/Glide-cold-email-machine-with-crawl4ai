@@ -18,6 +18,7 @@ import type {
   CampaignLead,
   CampaignMetrics,
   Conversation,
+  CrawlCacheEntry,
   EmailEvent,
   EmailHistoryItem,
   EmailSequenceStep,
@@ -445,7 +446,7 @@ CREATE TABLE IF NOT EXISTS application_settings (
   research_max_completion_tokens INTEGER NOT NULL DEFAULT 800,
   research_input_token_budget INTEGER NOT NULL DEFAULT 2800,
   research_request_delay_ms INTEGER NOT NULL DEFAULT 4000,
-  research_tpm_limit INTEGER NOT NULL DEFAULT 6000,
+  research_tpm_limit INTEGER NOT NULL DEFAULT 8000,
   research_otpm_limit INTEGER NOT NULL DEFAULT 2000,
   updated_at TEXT NOT NULL
 );
@@ -457,19 +458,35 @@ CREATE TABLE IF NOT EXISTS research_jobs (
   research_version INTEGER NOT NULL DEFAULT 1,
   priority INTEGER NOT NULL DEFAULT 50,
   status TEXT NOT NULL DEFAULT 'waiting',
+  stage TEXT NOT NULL DEFAULT 'queued',
+  progress_pct INTEGER NOT NULL DEFAULT 0,
   attempts INTEGER NOT NULL DEFAULT 0,
-  max_attempts INTEGER NOT NULL DEFAULT 5,
+  max_attempts INTEGER NOT NULL DEFAULT 7,
   worker_id TEXT,
   lease_expires_at TEXT,
   created_at TEXT NOT NULL,
   started_at TEXT,
   completed_at TEXT,
+  last_attempt_at TEXT,
   next_retry_at TEXT,
   last_error TEXT NOT NULL DEFAULT '',
   duration_ms INTEGER,
   provider_used TEXT NOT NULL DEFAULT '',
   model_used TEXT NOT NULL DEFAULT '',
+  provider_attempted TEXT NOT NULL DEFAULT '',
+  model_attempted TEXT NOT NULL DEFAULT '',
+  context_budget_override INTEGER,
+  cached_crawl_json TEXT NOT NULL DEFAULT '',
   updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS crawl_cache (
+  url_key TEXT PRIMARY KEY,
+  canonical_url TEXT NOT NULL,
+  source_urls TEXT NOT NULL DEFAULT '[]',
+  raw_markdown TEXT NOT NULL DEFAULT '',
+  fetched_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS runtime_integration_config (
@@ -607,6 +624,14 @@ ensureColumn('application_settings', 'research_input_token_budget', 'research_in
 ensureColumn('application_settings', 'research_request_delay_ms', 'research_request_delay_ms INTEGER NOT NULL DEFAULT 4000');
 ensureColumn('application_settings', 'research_tpm_limit', 'research_tpm_limit INTEGER NOT NULL DEFAULT 8000');
 ensureColumn('application_settings', 'research_otpm_limit', 'research_otpm_limit INTEGER NOT NULL DEFAULT 2000');
+ensureColumn('lead_research', 'is_partial', 'is_partial INTEGER NOT NULL DEFAULT 0');
+ensureColumn('research_jobs', 'stage', "stage TEXT NOT NULL DEFAULT 'queued'");
+ensureColumn('research_jobs', 'progress_pct', 'progress_pct INTEGER NOT NULL DEFAULT 0');
+ensureColumn('research_jobs', 'last_attempt_at', 'last_attempt_at TEXT');
+ensureColumn('research_jobs', 'provider_attempted', "provider_attempted TEXT NOT NULL DEFAULT ''");
+ensureColumn('research_jobs', 'model_attempted', "model_attempted TEXT NOT NULL DEFAULT ''");
+ensureColumn('research_jobs', 'context_budget_override', 'context_budget_override INTEGER');
+ensureColumn('research_jobs', 'cached_crawl_json', "cached_crawl_json TEXT NOT NULL DEFAULT ''");
 
 sqlite.exec(`
 CREATE INDEX IF NOT EXISTS idx_leads_org_created ON leads (organization_id, created_at DESC);
@@ -615,68 +640,54 @@ CREATE INDEX IF NOT EXISTS idx_research_jobs_claim ON research_jobs (organizatio
 CREATE UNIQUE INDEX IF NOT EXISTS idx_research_jobs_active_dedupe ON research_jobs (organization_id, lead_id, research_version) WHERE status IN ('waiting', 'processing', 'retrying', 'paused');
 `);
 
-function syncUpgradedDefaultsForSqlite(): void {
+// Non-destructive startup backfill: ONLY inserts missing rows for brand-new/incomplete workspaces;
+// NEVER overwrites user-customized agents, prompts, knowledge base entries, or application settings.
+function ensureMissingOrganizationDefaultsForSqlite(): void {
   const orgs = sqlite.prepare('SELECT id FROM organizations').all() as Array<{ id: string }>;
   const now = new Date().toISOString();
   for (const org of orgs) {
     for (const tmpl of DEFAULT_AGENTS) {
-      const agent = sqlite
+      const existingAgent = sqlite
         .prepare('SELECT id FROM ai_agents WHERE organization_id = ? AND slug = ?')
         .get(org.id, tmpl.slug) as { id: string } | undefined;
-      if (!agent) continue;
-      const cfg = sqlite
-        .prepare('SELECT id, active_version, system_instructions, thinking_level FROM agent_configurations WHERE agent_id = ?')
-        .get(agent.id) as { id: string; active_version: number; system_instructions: string; thinking_level: string } | undefined;
-      if (
-        cfg &&
-        cfg.active_version === 1 &&
-        (cfg.system_instructions !== tmpl.system_instructions || cfg.thinking_level !== tmpl.thinking_level)
-      ) {
-        sqlite.prepare('UPDATE ai_agents SET name = ?, description = ? WHERE id = ?').run(tmpl.name, tmpl.description, agent.id);
+      if (!existingAgent) {
+        const agentId = newId();
+        const configId = newId();
+        const versionId = newId();
         sqlite
-          .prepare('UPDATE agent_configurations SET system_instructions = ?, thinking_level = ?, updated_at = ? WHERE id = ?')
-          .run(tmpl.system_instructions, tmpl.thinking_level, now, cfg.id);
+          .prepare('INSERT OR IGNORE INTO ai_agents (id, organization_id, slug, name, description, is_enabled, created_at) VALUES (?, ?, ?, ?, ?, 1, ?)')
+          .run(agentId, org.id, tmpl.slug, tmpl.name, tmpl.description, now);
         sqlite
-          .prepare('UPDATE prompt_versions SET system_instructions = ? WHERE agent_id = ? AND version_number = 1')
-          .run(tmpl.system_instructions, agent.id);
+          .prepare(
+            `INSERT OR IGNORE INTO agent_configurations
+             (id, organization_id, agent_id, model, fallback_model, key_pool_mode, assigned_key_ids, max_retries, retry_backoff_ms, last_model_check_status, last_model_checked_at, system_instructions, temperature, thinking_level, active_version, updated_at)
+             VALUES (?, ?, ?, ?, 'gemini-3.1-flash-lite', 'all_eligible', '[]', 2, 1200, 'unverified', NULL, ?, ?, ?, 1, ?)`
+          )
+          .run(configId, org.id, agentId, tmpl.model, tmpl.system_instructions, tmpl.temperature, tmpl.thinking_level, now);
+        sqlite
+          .prepare(
+            'INSERT OR IGNORE INTO prompt_versions (id, organization_id, agent_id, version_number, model, system_instructions, temperature, change_note, created_by, created_at) VALUES (?, ?, ?, 1, ?, ?, ?, ?, ?, ?)'
+          )
+          .run(versionId, org.id, agentId, tmpl.model, tmpl.system_instructions, tmpl.temperature, 'Initial GLIDE AI production prompt', 'system', now);
       }
     }
 
-    for (const kb of DEFAULT_KNOWLEDGE_ENTRIES) {
-      const exists = sqlite
-        .prepare('SELECT id, content FROM knowledge_base WHERE organization_id = ? AND title = ?')
-        .get(org.id, kb.title) as { id: string; content: string } | undefined;
-      if (!exists) {
+    const kbCountRow = sqlite
+      .prepare('SELECT COUNT(*) AS cnt FROM knowledge_base WHERE organization_id = ?')
+      .get(org.id) as { cnt: number } | undefined;
+    if (Number(kbCountRow?.cnt || 0) === 0) {
+      for (const kb of DEFAULT_KNOWLEDGE_ENTRIES) {
         sqlite
           .prepare(
             'INSERT INTO knowledge_base (id, organization_id, title, category, content, status, chunk_count, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?)'
           )
           .run(newId(), org.id, kb.title, kb.category, kb.content, 'pending', now, now);
-      } else if (exists.content !== kb.content) {
-        sqlite
-          .prepare('UPDATE knowledge_base SET content = ?, status = ?, updated_at = ? WHERE id = ?')
-          .run(kb.content, 'pending', now, exists.id);
       }
     }
-    // Safely upgrade untouched legacy default research pacing settings to Groq 8000 TPM safe defaults
-    sqlite
-      .prepare(
-        `UPDATE application_settings
-         SET research_max_completion_tokens = 800,
-             research_input_token_budget = 2800,
-             research_request_delay_ms = 4000,
-             research_tpm_limit = CASE WHEN research_tpm_limit = 6000 THEN 8000 ELSE research_tpm_limit END,
-             research_otpm_limit = 2000
-         WHERE organization_id = ?
-           AND research_max_completion_tokens = 900
-           AND research_input_token_budget = 3200
-           AND research_request_delay_ms = 2000`
-      )
-      .run(org.id);
   }
 }
 
-syncUpgradedDefaultsForSqlite();
+ensureMissingOrganizationDefaultsForSqlite();
 
 function nowIso(): string {
   return new Date().toISOString();
@@ -865,6 +876,13 @@ function mapLeadRow(r: Record<string, unknown>): Lead {
     last_researched_at: r.last_researched_at ? String(r.last_researched_at) : null,
     research_job_status: (r.research_job_status as ResearchJobStatus | null) ?? null,
     research_priority: r.research_priority !== undefined && r.research_priority !== null ? Number(r.research_priority) : null,
+    research_stage: r.research_stage ? String(r.research_stage) : null,
+    research_progress_pct: r.research_progress_pct !== undefined && r.research_progress_pct !== null ? Number(r.research_progress_pct) : null,
+    research_attempts: r.research_attempts !== undefined && r.research_attempts !== null ? Number(r.research_attempts) : null,
+    research_max_attempts: r.research_max_attempts !== undefined && r.research_max_attempts !== null ? Number(r.research_max_attempts) : null,
+    research_last_attempt_at: r.research_last_attempt_at ? String(r.research_last_attempt_at) : null,
+    research_provider_attempted: r.research_provider_attempted ? String(r.research_provider_attempted) : null,
+    research_model_attempted: r.research_model_attempted ? String(r.research_model_attempted) : null,
     research_status: (r.research_status as Lead['research_status']) || 'pending',
     outreach_status: (r.outreach_status as Lead['outreach_status']) || 'new',
     created_at: String(r.created_at),
@@ -903,18 +921,28 @@ function mapResearchJobRow(r: Record<string, unknown>): ResearchJob {
     research_version: Number(r.research_version ?? 1),
     priority: Number(r.priority ?? 50),
     status: (r.status as ResearchJobStatus) || 'waiting',
+    stage: String(r.stage || 'queued'),
+    progress_pct: Number(r.progress_pct ?? 0),
     attempts: Number(r.attempts ?? 0),
-    max_attempts: Number(r.max_attempts ?? 5),
+    max_attempts: Number(r.max_attempts ?? 7),
     worker_id: r.worker_id ? String(r.worker_id) : null,
     lease_expires_at: r.lease_expires_at ? String(r.lease_expires_at) : null,
     created_at: String(r.created_at),
     started_at: r.started_at ? String(r.started_at) : null,
     completed_at: r.completed_at ? String(r.completed_at) : null,
+    last_attempt_at: r.last_attempt_at ? String(r.last_attempt_at) : null,
     next_retry_at: r.next_retry_at ? String(r.next_retry_at) : null,
     last_error: String(r.last_error || ''),
     duration_ms: r.duration_ms !== undefined && r.duration_ms !== null ? Number(r.duration_ms) : null,
     provider_used: String(r.provider_used || ''),
     model_used: String(r.model_used || ''),
+    provider_attempted: String(r.provider_attempted || ''),
+    model_attempted: String(r.model_attempted || ''),
+    context_budget_override:
+      r.context_budget_override !== undefined && r.context_budget_override !== null
+        ? Number(r.context_budget_override)
+        : null,
+    cached_crawl_json: String(r.cached_crawl_json || ''),
     updated_at: String(r.updated_at),
   };
 }
@@ -947,6 +975,7 @@ function mapResearchRow(r: Record<string, unknown>): LeadResearch {
     confidence_score: Number(r.confidence_score || 0),
     source_urls: parseJson<string[]>(r.source_urls, []),
     raw_markdown: String(r.raw_markdown || ''),
+    is_partial: Boolean(r.is_partial),
     created_at: String(r.created_at),
     updated_at: String(r.updated_at),
   };
@@ -1783,6 +1812,13 @@ export const db = {
     delete cleanPatch.created_at;
     delete cleanPatch.research_job_status;
     delete cleanPatch.research_priority;
+    delete cleanPatch.research_stage;
+    delete cleanPatch.research_progress_pct;
+    delete cleanPatch.research_attempts;
+    delete cleanPatch.research_max_attempts;
+    delete cleanPatch.research_last_attempt_at;
+    delete cleanPatch.research_provider_attempted;
+    delete cleanPatch.research_model_attempted;
     if (typeof cleanPatch.email === 'string') {
       cleanPatch.email = cleanPatch.email.trim().toLowerCase();
     }
@@ -1892,12 +1928,27 @@ export const db = {
       let leads = pageRows.map(mapLeadRow);
       if (leads.length > 0) {
         const pageIds = leads.map((l) => l.id);
-        const jobMap = new Map<string, { status: ResearchJobStatus; priority: number }>();
+        const jobMap = new Map<
+          string,
+          {
+            status: ResearchJobStatus;
+            priority: number;
+            stage: string | null;
+            progress_pct: number | null;
+            attempts: number | null;
+            max_attempts: number | null;
+            last_attempt_at: string | null;
+            provider_attempted: string | null;
+            model_attempted: string | null;
+          }
+        >();
         for (let i = 0; i < pageIds.length; i += 100) {
           const chunk = pageIds.slice(i, i + 100);
           const { data: jobRows } = await client
             .from('research_jobs')
-            .select('lead_id, status, priority, created_at')
+            .select(
+              'lead_id, status, priority, stage, progress_pct, attempts, max_attempts, last_attempt_at, provider_attempted, model_attempted, provider_used, model_used, created_at'
+            )
             .eq('organization_id', organizationId)
             .in('lead_id', chunk)
             .order('created_at', { ascending: false });
@@ -1907,13 +1958,33 @@ export const db = {
               jobMap.set(lid, {
                 status: jr.status as ResearchJobStatus,
                 priority: Number(jr.priority ?? 50),
+                stage: jr.stage ? String(jr.stage) : null,
+                progress_pct: jr.progress_pct !== undefined && jr.progress_pct !== null ? Number(jr.progress_pct) : null,
+                attempts: jr.attempts !== undefined && jr.attempts !== null ? Number(jr.attempts) : null,
+                max_attempts: jr.max_attempts !== undefined && jr.max_attempts !== null ? Number(jr.max_attempts) : null,
+                last_attempt_at: jr.last_attempt_at ? String(jr.last_attempt_at) : null,
+                provider_attempted: String(jr.provider_used || jr.provider_attempted || '') || null,
+                model_attempted: String(jr.model_used || jr.model_attempted || '') || null,
               });
             }
           }
         }
         leads = leads.map((l) => {
           const j = jobMap.get(l.id);
-          return j ? { ...l, research_job_status: j.status, research_priority: j.priority } : l;
+          return j
+            ? {
+                ...l,
+                research_job_status: j.status,
+                research_priority: j.priority,
+                research_stage: j.stage,
+                research_progress_pct: j.progress_pct,
+                research_attempts: j.attempts,
+                research_max_attempts: j.max_attempts,
+                research_last_attempt_at: j.last_attempt_at,
+                research_provider_attempted: j.provider_attempted,
+                research_model_attempted: j.model_attempted,
+              }
+            : l;
         });
       }
 
@@ -2014,7 +2085,14 @@ export const db = {
       .prepare(
         `SELECT l.*,
           (SELECT rj.status FROM research_jobs rj WHERE rj.lead_id = l.id ORDER BY rj.created_at DESC LIMIT 1) AS research_job_status,
-          (SELECT rj.priority FROM research_jobs rj WHERE rj.lead_id = l.id ORDER BY rj.created_at DESC LIMIT 1) AS research_priority
+          (SELECT rj.priority FROM research_jobs rj WHERE rj.lead_id = l.id ORDER BY rj.created_at DESC LIMIT 1) AS research_priority,
+          (SELECT rj.stage FROM research_jobs rj WHERE rj.lead_id = l.id ORDER BY rj.created_at DESC LIMIT 1) AS research_stage,
+          (SELECT rj.progress_pct FROM research_jobs rj WHERE rj.lead_id = l.id ORDER BY rj.created_at DESC LIMIT 1) AS research_progress_pct,
+          (SELECT rj.attempts FROM research_jobs rj WHERE rj.lead_id = l.id ORDER BY rj.created_at DESC LIMIT 1) AS research_attempts,
+          (SELECT rj.max_attempts FROM research_jobs rj WHERE rj.lead_id = l.id ORDER BY rj.created_at DESC LIMIT 1) AS research_max_attempts,
+          (SELECT rj.last_attempt_at FROM research_jobs rj WHERE rj.lead_id = l.id ORDER BY rj.created_at DESC LIMIT 1) AS research_last_attempt_at,
+          (SELECT COALESCE(NULLIF(rj.provider_used, ''), rj.provider_attempted) FROM research_jobs rj WHERE rj.lead_id = l.id ORDER BY rj.created_at DESC LIMIT 1) AS research_provider_attempted,
+          (SELECT COALESCE(NULLIF(rj.model_used, ''), rj.model_attempted) FROM research_jobs rj WHERE rj.lead_id = l.id ORDER BY rj.created_at DESC LIMIT 1) AS research_model_attempted
          FROM leads l
          WHERE ${whereSql}
          ORDER BY l.${sortBy} ${sortDir}
@@ -2295,6 +2373,7 @@ export const db = {
       organization_id: organizationId,
       lead_id: leadId,
       ...report,
+      is_partial: Boolean(report.is_partial),
       created_at: createdAt,
       updated_at: now,
     };
@@ -2311,8 +2390,8 @@ export const db = {
           id, organization_id, lead_id, company_overview, main_services, target_audience, business_positioning,
           website_observations, operational_challenges, bottleneck_hypotheses, opportunities, personalization_angles,
           recommended_framework, recommended_reason, verified_facts,
-          unknown_fields, confidence_score, source_urls, raw_markdown, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          unknown_fields, confidence_score, source_urls, raw_markdown, is_partial, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(lead_id) DO UPDATE SET
           company_overview = excluded.company_overview,
           main_services = excluded.main_services,
@@ -2330,6 +2409,7 @@ export const db = {
           confidence_score = excluded.confidence_score,
           source_urls = excluded.source_urls,
           raw_markdown = excluded.raw_markdown,
+          is_partial = excluded.is_partial,
           updated_at = excluded.updated_at`
       )
       .run(
@@ -2352,6 +2432,7 @@ export const db = {
         full.confidence_score,
         JSON.stringify(full.source_urls),
         full.raw_markdown,
+        full.is_partial ? 1 : 0,
         full.created_at,
         full.updated_at
       );
@@ -4141,9 +4222,13 @@ export const db = {
     const nextEnabled = input.is_enabled ?? target.is_enabled;
 
     const promptChanged =
+      nextProvider !== (target.config.provider || 'auto') ||
       nextModel !== target.config.model ||
+      nextFallbackProvider !== (target.config.fallback_provider || 'auto') ||
+      nextFallbackModel !== target.config.fallback_model ||
       nextInstructions !== target.config.system_instructions ||
-      nextTemp !== target.config.temperature;
+      nextTemp !== target.config.temperature ||
+      nextThinking !== target.config.thinking_level;
 
     if (supabaseClient && activeDriver === 'supabase') {
       await supabaseClient.from('ai_agents').update({ is_enabled: nextEnabled }).eq('id', agentId);
@@ -4383,7 +4468,7 @@ export const db = {
     }
     const version = Math.max(1, Number(input.researchVersion ?? lead.research_version ?? 1));
     const priority = Number(input.priority ?? 50);
-    const maxAttempts = Math.max(1, Number(input.maxAttempts ?? 5));
+    const maxAttempts = Math.max(1, Number(input.maxAttempts ?? 7));
 
     if (!input.force && lead.research_status === 'completed') {
       const existingReport = await this.getLeadResearch(organizationId, lead.id);
@@ -4426,6 +4511,8 @@ export const db = {
         research_version: version,
         priority,
         status: initialStatus,
+        stage: initialStatus === 'paused' ? 'paused' : 'queued',
+        progress_pct: 0,
         attempts: 0,
         max_attempts: maxAttempts,
         worker_id: null,
@@ -4433,11 +4520,16 @@ export const db = {
         created_at: now,
         started_at: null,
         completed_at: null,
+        last_attempt_at: null,
         next_retry_at: null,
         last_error: '',
         duration_ms: null,
         provider_used: '',
         model_used: '',
+        provider_attempted: '',
+        model_attempted: '',
+        context_budget_override: null,
+        cached_crawl_json: '',
         updated_at: now,
       };
       const { error } = await supabaseClient.from('research_jobs').insert(job);
@@ -4475,6 +4567,8 @@ export const db = {
       research_version: version,
       priority,
       status: initialStatus,
+      stage: initialStatus === 'paused' ? 'paused' : 'queued',
+      progress_pct: 0,
       attempts: 0,
       max_attempts: maxAttempts,
       worker_id: null,
@@ -4482,11 +4576,16 @@ export const db = {
       created_at: now,
       started_at: null,
       completed_at: null,
+      last_attempt_at: null,
       next_retry_at: null,
       last_error: '',
       duration_ms: null,
       provider_used: '',
       model_used: '',
+      provider_attempted: '',
+      model_attempted: '',
+      context_budget_override: null,
+      cached_crawl_json: '',
       updated_at: now,
     };
 
@@ -4494,10 +4593,10 @@ export const db = {
       sqlite
         .prepare(
           `INSERT INTO research_jobs (
-            id, organization_id, lead_id, research_version, priority, status, attempts, max_attempts,
-            worker_id, lease_expires_at, created_at, started_at, completed_at, next_retry_at,
-            last_error, duration_ms, provider_used, model_used, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, 0, ?, NULL, NULL, ?, NULL, NULL, NULL, '', NULL, '', '', ?)`
+            id, organization_id, lead_id, research_version, priority, status, stage, progress_pct, attempts, max_attempts,
+            worker_id, lease_expires_at, created_at, started_at, completed_at, last_attempt_at, next_retry_at,
+            last_error, duration_ms, provider_used, model_used, provider_attempted, model_attempted, context_budget_override, cached_crawl_json, updated_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, 0, 0, ?, NULL, NULL, ?, NULL, NULL, NULL, NULL, '', NULL, '', '', '', '', NULL, '', ?)`
         )
         .run(
           job.id,
@@ -4506,6 +4605,7 @@ export const db = {
           job.research_version,
           job.priority,
           job.status,
+          job.stage || 'queued',
           job.max_attempts,
           job.created_at,
           job.updated_at
@@ -4568,9 +4668,12 @@ export const db = {
           .from('research_jobs')
           .update({
             status: 'processing',
+            stage: 'crawling',
+            progress_pct: 10,
             worker_id: workerId,
             lease_expires_at: leaseUntil,
             started_at: cand.started_at || now,
+            last_attempt_at: now,
             updated_at: now,
           })
           .eq('id', cand.id)
@@ -4606,13 +4709,16 @@ export const db = {
         .prepare(
           `UPDATE research_jobs
            SET status = 'processing',
+               stage = 'crawling',
+               progress_pct = 10,
                worker_id = ?,
                lease_expires_at = ?,
                started_at = COALESCE(started_at, ?),
+               last_attempt_at = ?,
                updated_at = ?
            WHERE id = ? AND status IN ('waiting', 'retrying')`
         )
-        .run(workerId, leaseUntil, now, now, cand.id);
+        .run(workerId, leaseUntil, now, now, now, cand.id);
       if (info.changes > 0) {
         const updated = sqlite.prepare('SELECT * FROM research_jobs WHERE id = ?').get(cand.id) as Record<string, unknown>;
         return mapResearchJobRow(updated);
@@ -4643,16 +4749,48 @@ export const db = {
     return info.changes > 0;
   },
 
-  async completeResearchJob(
+  async updateResearchJobProgress(
     jobId: string,
-    meta: { durationMs?: number; providerUsed?: string; modelUsed?: string } = {}
+    patch: {
+      stage?: string;
+      progressPct?: number;
+      providerAttempted?: string;
+      modelAttempted?: string;
+      cachedCrawlJson?: string;
+      contextBudgetOverride?: number | null;
+    }
   ): Promise<void> {
     const now = nowIso();
+    const updates: Record<string, unknown> = { updated_at: now };
+    if (patch.stage !== undefined) updates.stage = patch.stage;
+    if (patch.progressPct !== undefined) updates.progress_pct = Math.max(0, Math.min(100, Math.round(patch.progressPct)));
+    if (patch.providerAttempted !== undefined) updates.provider_attempted = patch.providerAttempted;
+    if (patch.modelAttempted !== undefined) updates.model_attempted = patch.modelAttempted;
+    if (patch.cachedCrawlJson !== undefined) updates.cached_crawl_json = patch.cachedCrawlJson;
+    if (patch.contextBudgetOverride !== undefined) updates.context_budget_override = patch.contextBudgetOverride;
+
+    if (supabaseClient && activeDriver === 'supabase') {
+      await supabaseClient.from('research_jobs').update(updates).eq('id', jobId);
+      return;
+    }
+    const keys = Object.keys(updates);
+    const setSql = keys.map((k) => `${k} = ?`).join(', ');
+    sqlite.prepare(`UPDATE research_jobs SET ${setSql} WHERE id = ?`).run(...keys.map((k) => updates[k]), jobId);
+  },
+
+  async completeResearchJob(
+    jobId: string,
+    meta: { durationMs?: number; providerUsed?: string; modelUsed?: string; isPartial?: boolean } = {}
+  ): Promise<void> {
+    const now = nowIso();
+    const finalStage = meta.isPartial ? 'completed_partial' : 'completed';
     if (supabaseClient && activeDriver === 'supabase') {
       await supabaseClient
         .from('research_jobs')
         .update({
           status: 'completed',
+          stage: finalStage,
+          progress_pct: 100,
           worker_id: null,
           lease_expires_at: null,
           completed_at: now,
@@ -4660,6 +4798,9 @@ export const db = {
           duration_ms: meta.durationMs ?? null,
           provider_used: meta.providerUsed ?? '',
           model_used: meta.modelUsed ?? '',
+          provider_attempted: meta.providerUsed ?? '',
+          model_attempted: meta.modelUsed ?? '',
+          cached_crawl_json: '',
           updated_at: now,
         })
         .eq('id', jobId);
@@ -4668,11 +4809,26 @@ export const db = {
     sqlite
       .prepare(
         `UPDATE research_jobs
-         SET status = 'completed', worker_id = NULL, lease_expires_at = NULL, completed_at = ?,
-             last_error = '', duration_ms = ?, provider_used = ?, model_used = ?, updated_at = ?
+         SET status = 'completed', stage = ?, progress_pct = 100, worker_id = NULL, lease_expires_at = NULL, completed_at = ?,
+             last_error = '', duration_ms = ?, provider_used = ?, model_used = ?,
+             provider_attempted = CASE WHEN ? <> '' THEN ? ELSE provider_attempted END,
+             model_attempted = CASE WHEN ? <> '' THEN ? ELSE model_attempted END,
+             cached_crawl_json = '', updated_at = ?
          WHERE id = ?`
       )
-      .run(now, meta.durationMs ?? null, meta.providerUsed ?? '', meta.modelUsed ?? '', now, jobId);
+      .run(
+        finalStage,
+        now,
+        meta.durationMs ?? null,
+        meta.providerUsed ?? '',
+        meta.modelUsed ?? '',
+        meta.providerUsed ?? '',
+        meta.providerUsed ?? '',
+        meta.modelUsed ?? '',
+        meta.modelUsed ?? '',
+        now,
+        jobId
+      );
   },
 
   async rescheduleResearchJob(
@@ -4683,6 +4839,11 @@ export const db = {
       incrementAttempt?: boolean;
       providerUsed?: string;
       modelUsed?: string;
+      providerAttempted?: string;
+      modelAttempted?: string;
+      stage?: string;
+      progressPct?: number;
+      contextBudgetOverride?: number | null;
     }
   ): Promise<{ finalStatus: ResearchJobStatus; attempts: number }> {
     const now = nowIso();
@@ -4699,13 +4860,20 @@ export const db = {
         .from('research_jobs')
         .update({
           status: finalStatus,
+          stage: exhausted ? 'failed' : input.stage || 'retry_scheduled',
+          progress_pct: exhausted ? 0 : input.progressPct ?? job.progress_pct ?? 20,
           attempts: nextAttempts,
           worker_id: null,
           lease_expires_at: null,
+          last_attempt_at: now,
           next_retry_at: exhausted ? null : input.nextRetryAt,
           last_error: input.error.slice(0, 600),
           provider_used: input.providerUsed ?? job.provider_used,
           model_used: input.modelUsed ?? job.model_used,
+          provider_attempted: input.providerAttempted ?? input.providerUsed ?? job.provider_attempted ?? '',
+          model_attempted: input.modelAttempted ?? input.modelUsed ?? job.model_attempted ?? '',
+          context_budget_override:
+            input.contextBudgetOverride !== undefined ? input.contextBudgetOverride : job.context_budget_override ?? null,
           updated_at: now,
         })
         .eq('id', jobId);
@@ -4721,33 +4889,45 @@ export const db = {
     sqlite
       .prepare(
         `UPDATE research_jobs
-         SET status = ?, attempts = ?, worker_id = NULL, lease_expires_at = NULL,
-             next_retry_at = ?, last_error = ?, provider_used = ?, model_used = ?, updated_at = ?
+         SET status = ?, stage = ?, progress_pct = ?, attempts = ?, worker_id = NULL, lease_expires_at = NULL,
+             last_attempt_at = ?, next_retry_at = ?, last_error = ?, provider_used = ?, model_used = ?,
+             provider_attempted = ?, model_attempted = ?, context_budget_override = ?, updated_at = ?
          WHERE id = ?`
       )
       .run(
         finalStatus,
+        exhausted ? 'failed' : input.stage || 'retry_scheduled',
+        exhausted ? 0 : input.progressPct ?? job.progress_pct ?? 20,
         nextAttempts,
+        now,
         exhausted ? null : input.nextRetryAt,
         input.error.slice(0, 600),
         input.providerUsed ?? job.provider_used,
         input.modelUsed ?? job.model_used,
+        input.providerAttempted ?? input.providerUsed ?? job.provider_attempted ?? '',
+        input.modelAttempted ?? input.modelUsed ?? job.model_attempted ?? '',
+        input.contextBudgetOverride !== undefined ? input.contextBudgetOverride : job.context_budget_override ?? null,
         now,
         jobId
       );
     return { finalStatus, attempts: nextAttempts };
   },
 
-  async failResearchJob(jobId: string, error: string): Promise<void> {
+  async failResearchJob(jobId: string, error: string, meta: { providerAttempted?: string; modelAttempted?: string } = {}): Promise<void> {
     const now = nowIso();
     if (supabaseClient && activeDriver === 'supabase') {
       await supabaseClient
         .from('research_jobs')
         .update({
           status: 'failed',
+          stage: 'failed',
+          progress_pct: 0,
           worker_id: null,
           lease_expires_at: null,
+          last_attempt_at: now,
           last_error: error.slice(0, 600),
+          ...(meta.providerAttempted ? { provider_attempted: meta.providerAttempted } : {}),
+          ...(meta.modelAttempted ? { model_attempted: meta.modelAttempted } : {}),
           updated_at: now,
         })
         .eq('id', jobId);
@@ -4756,10 +4936,127 @@ export const db = {
     sqlite
       .prepare(
         `UPDATE research_jobs
-         SET status = 'failed', worker_id = NULL, lease_expires_at = NULL, last_error = ?, updated_at = ?
+         SET status = 'failed', stage = 'failed', progress_pct = 0, worker_id = NULL, lease_expires_at = NULL, last_attempt_at = ?,
+             last_error = ?,
+             provider_attempted = CASE WHEN ? <> '' THEN ? ELSE provider_attempted END,
+             model_attempted = CASE WHEN ? <> '' THEN ? ELSE model_attempted END,
+             updated_at = ?
          WHERE id = ?`
       )
-      .run(error.slice(0, 600), now, jobId);
+      .run(
+        now,
+        error.slice(0, 600),
+        meta.providerAttempted ?? '',
+        meta.providerAttempted ?? '',
+        meta.modelAttempted ?? '',
+        meta.modelAttempted ?? '',
+        now,
+        jobId
+      );
+  },
+
+  async getCrawlCache(urlKey: string): Promise<CrawlCacheEntry | null> {
+    const now = nowIso();
+    if (supabaseClient && activeDriver === 'supabase') {
+      const { data } = await supabaseClient
+        .from('crawl_cache')
+        .select('*')
+        .eq('url_key', urlKey)
+        .gt('expires_at', now)
+        .maybeSingle();
+      if (!data) return null;
+      return {
+        url_key: String(data.url_key),
+        canonical_url: String(data.canonical_url || ''),
+        source_urls: parseJson<string[]>(data.source_urls, []),
+        raw_markdown: String(data.raw_markdown || ''),
+        fetched_at: String(data.fetched_at),
+        expires_at: String(data.expires_at),
+      };
+    }
+    const row = sqlite
+      .prepare('SELECT * FROM crawl_cache WHERE url_key = ? AND expires_at > ?')
+      .get(urlKey, now) as Record<string, unknown> | undefined;
+    if (!row) return null;
+    return {
+      url_key: String(row.url_key),
+      canonical_url: String(row.canonical_url || ''),
+      source_urls: parseJson<string[]>(row.source_urls, []),
+      raw_markdown: String(row.raw_markdown || ''),
+      fetched_at: String(row.fetched_at),
+      expires_at: String(row.expires_at),
+    };
+  },
+
+  async setCrawlCache(input: {
+    urlKey: string;
+    canonicalUrl: string;
+    sourceUrls: string[];
+    rawMarkdown: string;
+    ttlMs?: number;
+  }): Promise<void> {
+    const fetchedAt = nowIso();
+    const ttlMs = Math.max(60_000, input.ttlMs ?? 6 * 60 * 60 * 1000);
+    const expiresAt = new Date(Date.now() + ttlMs).toISOString();
+    if (supabaseClient && activeDriver === 'supabase') {
+      await supabaseClient.from('crawl_cache').upsert({
+        url_key: input.urlKey,
+        canonical_url: input.canonicalUrl,
+        source_urls: input.sourceUrls,
+        raw_markdown: input.rawMarkdown,
+        fetched_at: fetchedAt,
+        expires_at: expiresAt,
+      });
+      return;
+    }
+    sqlite
+      .prepare(
+        `INSERT INTO crawl_cache (url_key, canonical_url, source_urls, raw_markdown, fetched_at, expires_at)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT(url_key) DO UPDATE SET
+           canonical_url = excluded.canonical_url,
+           source_urls = excluded.source_urls,
+           raw_markdown = excluded.raw_markdown,
+           fetched_at = excluded.fetched_at,
+           expires_at = excluded.expires_at`
+      )
+      .run(
+        input.urlKey,
+        input.canonicalUrl,
+        JSON.stringify(input.sourceUrls),
+        input.rawMarkdown,
+        fetchedAt,
+        expiresAt
+      );
+  },
+
+  async getRecentApiErrorCounts(organizationId: string): Promise<{ apiErrorsToday: number; rateLimitsToday: number }> {
+    const todayPrefix = nowIso().slice(0, 10);
+    if (supabaseClient && activeDriver === 'supabase') {
+      const { data } = await supabaseClient
+        .from('gemini_usage_logs')
+        .select('status')
+        .eq('organization_id', organizationId)
+        .gte('created_at', `${todayPrefix}T00:00:00.000Z`);
+      const rows = (data || []) as Array<{ status?: string }>;
+      return {
+        apiErrorsToday: rows.filter((r) => r.status !== 'success').length,
+        rateLimitsToday: rows.filter((r) => r.status === 'rate_limited').length,
+      };
+    }
+    const row = sqlite
+      .prepare(
+        `SELECT
+          SUM(CASE WHEN status <> 'success' THEN 1 ELSE 0 END) AS err_cnt,
+          SUM(CASE WHEN status = 'rate_limited' THEN 1 ELSE 0 END) AS rl_cnt
+         FROM gemini_usage_logs
+         WHERE organization_id = ? AND created_at >= ?`
+      )
+      .get(organizationId, `${todayPrefix}T00:00:00`) as { err_cnt?: number; rl_cnt?: number } | undefined;
+    return {
+      apiErrorsToday: Number(row?.err_cnt || 0),
+      rateLimitsToday: Number(row?.rl_cnt || 0),
+    };
   },
 
   async recoverStaleResearchJobs(forceAllProcessing = false): Promise<number> {
@@ -5089,6 +5386,7 @@ export const db = {
     retrying: number;
     failed: number;
     paused: number;
+    partial: number;
     avgDurationMs: number;
     completedLast5Min: number;
     recentJobs: Array<ResearchJob & { lead_email?: string; company_name?: string; website?: string }>;
@@ -5107,7 +5405,7 @@ export const db = {
         return Number(count ?? 0);
       };
 
-      const [waiting, processing, completed, retrying, failed, paused, recent5mRes, durRes, activeJobsRes, recentFallbackRes] =
+      const [waiting, processing, completed, retrying, failed, paused, partialRes, recent5mRes, durRes, activeJobsRes, recentFallbackRes] =
         await Promise.all([
           countJobStatus('waiting'),
           countJobStatus('processing'),
@@ -5115,6 +5413,11 @@ export const db = {
           countJobStatus('retrying'),
           countJobStatus('failed'),
           countJobStatus('paused'),
+          client
+            .from('lead_research')
+            .select('id', { count: 'exact', head: true })
+            .eq('organization_id', organizationId)
+            .eq('is_partial', true),
           client
             .from('research_jobs')
             .select('id', { count: 'exact', head: true })
@@ -5178,6 +5481,7 @@ export const db = {
         retrying,
         failed,
         paused,
+        partial: Number(partialRes.count ?? 0),
         avgDurationMs,
         completedLast5Min,
         recentJobs: combinedJobs.map((j) => {
@@ -5208,6 +5512,10 @@ export const db = {
       )
       .get(fiveMinAgo, organizationId) as Record<string, number | null>;
 
+    const partialRow = sqlite
+      .prepare('SELECT COUNT(*) AS cnt FROM lead_research WHERE organization_id = ? AND COALESCE(is_partial, 0) = 1')
+      .get(organizationId) as { cnt?: number } | undefined;
+
     const recentRows = sqlite
       .prepare(
         `SELECT rj.*, l.email AS lead_email, l.company_name AS company_name, l.website AS website
@@ -5229,6 +5537,7 @@ export const db = {
       retrying: Number(countsRow?.retrying_cnt || 0),
       failed: Number(countsRow?.failed_cnt || 0),
       paused: Number(countsRow?.paused_cnt || 0),
+      partial: Number(partialRow?.cnt || 0),
       avgDurationMs: Math.round(Number(countsRow?.avg_dur || 0)),
       completedLast5Min: Number(countsRow?.completed_5m || 0),
       recentJobs: recentRows.map((r) => ({

@@ -76,9 +76,21 @@ export async function getCrawl4AIConfig(organizationId: string): Promise<Crawl4A
   return { baseUrl, apiToken };
 }
 
+export class CrawlError extends Error {
+  isTransient: boolean;
+  statusCode?: number;
+  constructor(message: string, options?: { isTransient?: boolean; statusCode?: number }) {
+    super(message);
+    this.name = 'CrawlError';
+    this.isTransient = options?.isTransient ?? true;
+    this.statusCode = options?.statusCode;
+  }
+}
+
 function buildCrawl4AIHeaders(apiToken: string): Record<string, string> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
+    Connection: 'keep-alive',
   };
   if (apiToken.trim()) {
     headers.Authorization = `Bearer ${apiToken.trim()}`;
@@ -149,46 +161,80 @@ function extractInternalLinks(baseUrl: string, item: Crawl4AIResultItem, markdow
 async function crawl4aiCrawlBatch(
   config: Crawl4AIConfig,
   urls: string[],
-  timeoutMs = 60000
+  timeoutMs = 28000
 ): Promise<Array<{ url: string; markdown: string; internalLinks: string[] }>> {
-  const res = await fetch(`${config.baseUrl}/crawl`, {
-    method: 'POST',
-    headers: buildCrawl4AIHeaders(config.apiToken),
-    body: JSON.stringify({ urls }),
-    signal: AbortSignal.timeout(timeoutMs),
-  });
+  let lastErr: unknown;
+  for (let attempt = 0; attempt < 2; attempt++) {
+    try {
+      const res = await fetch(`${config.baseUrl}/crawl`, {
+        method: 'POST',
+        headers: buildCrawl4AIHeaders(config.apiToken),
+        body: JSON.stringify({ urls }),
+        signal: AbortSignal.timeout(timeoutMs),
+      });
 
-  if (!res.ok) {
-    const text = await res.text();
-    throw new Error(`Crawl4AI crawl failed (${res.status}): ${text.slice(0, 220)}`);
+      if (!res.ok) {
+        const text = await res.text();
+        const isTransient = res.status >= 500 || res.status === 429 || res.status === 408;
+        const err = new CrawlError(`Crawl4AI crawl failed (${res.status}): ${text.slice(0, 220)}`, {
+          isTransient,
+          statusCode: res.status,
+        });
+        if (isTransient && attempt === 0) {
+          lastErr = err;
+          await new Promise((r) => setTimeout(r, 500));
+          continue;
+        }
+        throw err;
+      }
+
+      const payload = (await res.json()) as Crawl4AIResponsePayload;
+      if (payload.success === false && !Array.isArray(payload.results)) {
+        throw new CrawlError(payload.detail || payload.error || 'Crawl4AI returned an unsuccessful response.', {
+          isTransient: true,
+        });
+      }
+
+      const rawItems: Crawl4AIResultItem[] = Array.isArray(payload.results)
+        ? payload.results
+        : [
+            {
+              url: payload.url || urls[0],
+              success: payload.success ?? true,
+              markdown: payload.markdown,
+              links: payload.links,
+            },
+          ];
+
+      const pages: Array<{ url: string; markdown: string; internalLinks: string[] }> = [];
+      for (let i = 0; i < rawItems.length; i++) {
+        const item = rawItems[i];
+        if (item.success === false) continue;
+        const pageUrl = item.url || urls[i] || urls[0];
+        const markdown = extractMarkdown(item);
+        const internalLinks = extractInternalLinks(pageUrl, item, markdown);
+        pages.push({ url: pageUrl, markdown, internalLinks });
+      }
+      return pages;
+    } catch (err) {
+      lastErr = err;
+      if (err instanceof CrawlError && !err.isTransient) {
+        throw err;
+      }
+      const msg = err instanceof Error ? err.message : String(err);
+      const looksTransient =
+        err instanceof CrawlError
+          ? err.isTransient
+          : /timeout|timed out|abort|ECONNRESET|ECONNREFUSED|ENOTFOUND|fetch failed|network|socket/i.test(msg);
+      if (looksTransient && attempt === 0) {
+        await new Promise((r) => setTimeout(r, 500));
+        continue;
+      }
+      if (err instanceof CrawlError) throw err;
+      throw new CrawlError(msg, { isTransient: looksTransient });
+    }
   }
-
-  const payload = (await res.json()) as Crawl4AIResponsePayload;
-  if (payload.success === false && !Array.isArray(payload.results)) {
-    throw new Error(payload.detail || payload.error || 'Crawl4AI returned an unsuccessful response.');
-  }
-
-  const rawItems: Crawl4AIResultItem[] = Array.isArray(payload.results)
-    ? payload.results
-    : [
-        {
-          url: payload.url || urls[0],
-          success: payload.success ?? true,
-          markdown: payload.markdown,
-          links: payload.links,
-        },
-      ];
-
-  const pages: Array<{ url: string; markdown: string; internalLinks: string[] }> = [];
-  for (let i = 0; i < rawItems.length; i++) {
-    const item = rawItems[i];
-    if (item.success === false) continue;
-    const pageUrl = item.url || urls[i] || urls[0];
-    const markdown = extractMarkdown(item);
-    const internalLinks = extractInternalLinks(pageUrl, item, markdown);
-    pages.push({ url: pageUrl, markdown, internalLinks });
-  }
-  return pages;
+  throw lastErr instanceof Error ? lastErr : new CrawlError('Crawl4AI batch crawl failed', { isTransient: true });
 }
 
 async function crawl4aiMap(config: Crawl4AIConfig, url: string): Promise<{
@@ -302,10 +348,25 @@ export async function testCrawl4AIConnection(
   }
 }
 
+export interface ResearchLeadOptions {
+  force?: boolean;
+  managedByQueue?: boolean;
+  cachedCrawl?: { sourceUrls: string[]; rawCombinedMarkdown: string } | null;
+  contextBudgetOverride?: number;
+  allowPartialFallback?: boolean;
+  onCrawlSuccess?: (crawl: { sourceUrls: string[]; rawCombinedMarkdown: string }) => Promise<void> | void;
+  onStage?: (
+    stage: string,
+    progressPct: number,
+    meta?: { providerAttempted?: string; modelAttempted?: string }
+  ) => Promise<void> | void;
+  onProviderAttempt?: (provider: string, model: string) => Promise<void> | void;
+}
+
 export async function researchLeadWebsiteWithMeta(
   organizationId: string,
   leadId: string,
-  options?: { force?: boolean; managedByQueue?: boolean }
+  options?: ResearchLeadOptions
 ): Promise<{ research: LeadResearch; providerUsed: string; modelUsed: string }> {
   const lead = await db.getLead(organizationId, leadId);
   if (!lead) throw new Error('Lead not found.');
@@ -323,6 +384,7 @@ export async function researchLeadWebsiteWithMeta(
 
   const parsedUrl = validateExternalHttpUrl(lead.website);
   const targetUrl = parsedUrl.toString();
+  const urlCacheKey = canonicalUrlKey(targetUrl);
 
   await db.updateLead(organizationId, leadId, {
     research_status: 'researching',
@@ -335,73 +397,116 @@ export async function researchLeadWebsiteWithMeta(
       getCrawl4AIConfig(organizationId),
       db.getSettings(organizationId),
     ]);
-    if (!crawl4aiConfig.baseUrl) {
-      throw new Error(
-        'Crawl4AI private endpoint is not configured. Set CRAWL4AI_BASE_URL in environment variables or Settings.'
-      );
-    }
 
-    // Step 1: Crawl root website to map internal links and extract root Markdown
-    const { rootPage, links: discoveredLinks } = await crawl4aiMap(crawl4aiConfig, targetUrl);
+    let sourceUrls: string[] = [];
+    let rawCombinedMarkdown = '';
 
-    // Step 2: Score and select the most relevant business pages (home + up to 3 subpages)
-    const pagesToCrawl = selectRelevantUrls(targetUrl, discoveredLinks);
-    const scrapedPages: Array<{ url: string; markdown: string }> = [];
-    const seenScraped = new Set<string>();
-
-    if (rootPage) {
-      scrapedPages.push(rootPage);
-      seenScraped.add(canonicalUrlKey(rootPage.url));
-      seenScraped.add(canonicalUrlKey(targetUrl));
-    }
-
-    // Step 3: Extract Markdown from remaining selected pages
-    const remainingUrls = pagesToCrawl.filter((u) => !seenScraped.has(canonicalUrlKey(u)));
-    if (remainingUrls.length > 0) {
-      try {
-        const subPages = await crawl4aiCrawlBatch(crawl4aiConfig, remainingUrls);
-        for (const page of subPages) {
-          if (page.markdown && !seenScraped.has(canonicalUrlKey(page.url))) {
-            scrapedPages.push({ url: page.url, markdown: page.markdown });
-            seenScraped.add(canonicalUrlKey(page.url));
-          }
+    // Reuse cached crawl from current job retry or TTL crawl_cache when valid
+    if (options?.cachedCrawl?.rawCombinedMarkdown && options.cachedCrawl.sourceUrls.length > 0) {
+      sourceUrls = options.cachedCrawl.sourceUrls;
+      rawCombinedMarkdown = options.cachedCrawl.rawCombinedMarkdown;
+      await options?.onStage?.('sanitizing', 40);
+    } else {
+      const dbCached = !options?.force ? await db.getCrawlCache(urlCacheKey).catch(() => null) : null;
+      if (dbCached && dbCached.raw_markdown && dbCached.source_urls.length > 0) {
+        sourceUrls = dbCached.source_urls;
+        rawCombinedMarkdown = dbCached.raw_markdown;
+        await options?.onCrawlSuccess?.({ sourceUrls, rawCombinedMarkdown });
+        await options?.onStage?.('sanitizing', 40);
+      } else {
+        if (!crawl4aiConfig.baseUrl) {
+          throw new Error(
+            'Crawl4AI private endpoint is not configured. Set CRAWL4AI_BASE_URL in environment variables or Settings.'
+          );
         }
-      } catch {
-        for (const pageUrl of remainingUrls) {
+
+        await options?.onStage?.('crawling', 15);
+        // Step 1: Crawl root website to map internal links and extract root Markdown
+        const { rootPage, links: discoveredLinks } = await crawl4aiMap(crawl4aiConfig, targetUrl);
+
+        // Step 2: Score and select the most relevant business pages (home + up to 3 subpages)
+        const pagesToCrawl = selectRelevantUrls(targetUrl, discoveredLinks);
+        const scrapedPages: Array<{ url: string; markdown: string }> = [];
+        const seenScraped = new Set<string>();
+
+        if (rootPage) {
+          scrapedPages.push(rootPage);
+          seenScraped.add(canonicalUrlKey(rootPage.url));
+          seenScraped.add(canonicalUrlKey(targetUrl));
+        }
+
+        // Step 3: Extract Markdown from remaining selected pages
+        const remainingUrls = pagesToCrawl.filter((u) => !seenScraped.has(canonicalUrlKey(u)));
+        if (remainingUrls.length > 0) {
           try {
-            const single = await crawl4aiCrawlBatch(crawl4aiConfig, [pageUrl]);
-            for (const page of single) {
+            const subPages = await crawl4aiCrawlBatch(crawl4aiConfig, remainingUrls);
+            for (const page of subPages) {
               if (page.markdown && !seenScraped.has(canonicalUrlKey(page.url))) {
                 scrapedPages.push({ url: page.url, markdown: page.markdown });
                 seenScraped.add(canonicalUrlKey(page.url));
               }
             }
           } catch {
-            // Continue with other pages if a single subpage fails
+            for (const pageUrl of remainingUrls) {
+              try {
+                const single = await crawl4aiCrawlBatch(crawl4aiConfig, [pageUrl]);
+                for (const page of single) {
+                  if (page.markdown && !seenScraped.has(canonicalUrlKey(page.url))) {
+                    scrapedPages.push({ url: page.url, markdown: page.markdown });
+                    seenScraped.add(canonicalUrlKey(page.url));
+                  }
+                }
+              } catch {
+                // Continue with other pages if a single subpage fails
+              }
+            }
           }
         }
+
+        if (scrapedPages.length === 0) {
+          throw new CrawlError(`Crawl4AI could not extract readable content from ${targetUrl}.`, {
+            isTransient: true,
+          });
+        }
+
+        sourceUrls = scrapedPages.map((p) => p.url);
+        rawCombinedMarkdown = scrapedPages
+          .map((p) => `### SOURCE: ${p.url}\n\n${p.markdown}`)
+          .join('\n\n---\n\n');
+
+        await db
+          .setCrawlCache({
+            urlKey: urlCacheKey,
+            canonicalUrl: targetUrl,
+            sourceUrls,
+            rawMarkdown: rawCombinedMarkdown.slice(0, 45000),
+          })
+          .catch(() => {});
+        await options?.onCrawlSuccess?.({ sourceUrls, rawCombinedMarkdown: rawCombinedMarkdown.slice(0, 45000) });
+        await options?.onStage?.('sanitizing', 40);
       }
     }
 
-    if (scrapedPages.length === 0) {
-      throw new Error(`Crawl4AI could not extract readable content from ${targetUrl}.`);
-    }
-
-    const rawCombinedMarkdown = scrapedPages
-      .map((p) => `### SOURCE: ${p.url}\n\n${p.markdown}`)
-      .join('\n\n---\n\n');
-
-    const inputTokenBudget = Math.max(800, Math.min(12000, settings.research_input_token_budget || 2800));
-    const maxSanitizedChars = Math.max(4000, Math.min(20000, Math.floor(inputTokenBudget * 6.5)));
+    const inputTokenBudget = options?.contextBudgetOverride
+      ? Math.max(750, options.contextBudgetOverride)
+      : Math.max(800, Math.min(12000, settings.research_input_token_budget || 2800));
+    const maxSanitizedChars = Math.max(2400, Math.min(20000, Math.floor(inputTokenBudget * 6.5)));
     const { cleanedText: combinedMarkdown } = sanitizeAndChunkWebsiteMarkdown(rawCombinedMarkdown, maxSanitizedChars);
 
+    await options?.onStage?.('analyzing', 65);
     const { research: analysis, providerUsed, modelUsed } = await runResearchAnalysisWithMeta(
       organizationId,
       lead,
-      scrapedPages.map((p) => p.url),
-      combinedMarkdown
+      sourceUrls,
+      combinedMarkdown,
+      {
+        contextBudgetOverride: options?.contextBudgetOverride,
+        onProviderAttempt: options?.onProviderAttempt,
+        allowPartialFallback: options?.allowPartialFallback,
+      }
     );
 
+    await options?.onStage?.('saving', 90, { providerAttempted: providerUsed, modelAttempted: modelUsed });
     const saved = await db.upsertLeadResearch(organizationId, leadId, analysis);
     const nowIso = new Date().toISOString();
     await db.updateLead(organizationId, leadId, {
@@ -409,6 +514,7 @@ export async function researchLeadWebsiteWithMeta(
       research_error: '',
       last_researched_at: nowIso,
     });
+    await options?.onStage?.('completed', 100, { providerAttempted: providerUsed, modelAttempted: modelUsed });
 
     const log = await db.logActivity({
       organization_id: organizationId,
@@ -416,7 +522,7 @@ export async function researchLeadWebsiteWithMeta(
       entity_type: 'lead',
       entity_id: leadId,
       action: 'research_completed',
-      summary: `Researched ${lead.company_name || lead.email} (${saved.source_urls.length} pages, confidence ${saved.confidence_score}%, ${providerUsed}/${modelUsed})`,
+      summary: `Researched ${lead.company_name || lead.email} (${saved.source_urls.length} pages, confidence ${saved.confidence_score}%, ${providerUsed}/${modelUsed}${saved.is_partial ? ', partial' : ''})`,
       level: 'info',
     });
 
@@ -427,10 +533,11 @@ export async function researchLeadWebsiteWithMeta(
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     const classified = classifyAiError(err);
+    const isCrawlTransient = err instanceof CrawlError ? err.isTransient : false;
 
     if (
       options?.managedByQueue &&
-      (classified.isTransient || classified.status === 'rate_limited' || classified.isJsonValidation)
+      (isCrawlTransient || classified.isTransient || classified.status === 'rate_limited' || classified.isJsonValidation)
     ) {
       // Queue worker will put job into retrying / cooldown; keep lead research_status pending rather than failed or completed
       await db.updateLead(organizationId, leadId, {
@@ -472,7 +579,7 @@ export async function researchLeadWebsiteWithMeta(
 export async function researchLeadWebsite(
   organizationId: string,
   leadId: string,
-  options?: { force?: boolean; managedByQueue?: boolean }
+  options?: ResearchLeadOptions
 ): Promise<LeadResearch> {
   const { research } = await researchLeadWebsiteWithMeta(organizationId, leadId, options);
   return research;

@@ -19,6 +19,7 @@ import {
   verifyAgentModels,
 } from './server/ai.ts';
 import {
+  canDecryptSecret,
   decryptSecret,
   encryptSecret,
   generateSessionToken,
@@ -26,6 +27,7 @@ import {
   hashToken,
   isEncryptionKeyConfigured,
   newId,
+  parseSessionCookie,
   verifyPassword,
 } from './server/crypto.ts';
 import { db, getDatabaseStatus, initSupabaseIfAvailable, saveRuntimeSupabaseConfig } from './server/db.ts';
@@ -72,19 +74,89 @@ function toSafeUser(u: User & { organization_name: string }): SafeUser {
 
 function toSafeMailbox(m: Awaited<ReturnType<typeof db.listMailboxes>>[number]): SafeMailbox {
   const { smtp_pass_enc, imap_pass_enc, ...rest } = m;
+  const smtpOk = canDecryptSecret(smtp_pass_enc);
+  const imapOk = canDecryptSecret(imap_pass_enc);
+  const decryptMismatch = (Boolean(smtp_pass_enc) && !smtpOk) || (Boolean(imap_pass_enc) && !imapOk);
   return {
     ...rest,
-    has_smtp_password: Boolean(smtp_pass_enc),
-    has_imap_password: Boolean(imap_pass_enc),
+    health_status: decryptMismatch ? 'error' : rest.health_status,
+    last_error: decryptMismatch
+      ? 'Stored mailbox password could not be decrypted under the current ENCRYPTION_KEY. Re-enter the mailbox password or restore ENCRYPTION_KEY.'
+      : rest.last_error,
+    has_smtp_password: smtpOk,
+    has_imap_password: imapOk,
   };
+}
+
+const SESSION_COOKIE_NAME = 'glide_session';
+const SESSION_TTL_SECONDS = 7 * 24 * 60 * 60;
+
+function isSecureRequest(req: Request): boolean {
+  const fwdProto = String(req.headers['x-forwarded-proto'] || '').toLowerCase();
+  return req.secure || fwdProto.includes('https');
+}
+
+function setSessionCookie(req: Request, res: Response, rawToken: string): void {
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(rawToken)}`,
+    'Path=/',
+    'HttpOnly',
+    `Max-Age=${SESSION_TTL_SECONDS}`,
+  ];
+  if (isSecureRequest(req)) {
+    parts.push('SameSite=None', 'Secure', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function clearSessionCookie(req: Request, res: Response): void {
+  const parts = [
+    `${SESSION_COOKIE_NAME}=`,
+    'Path=/',
+    'HttpOnly',
+    'Max-Age=0',
+  ];
+  if (isSecureRequest(req)) {
+    parts.push('SameSite=None', 'Secure', 'Partitioned');
+  } else {
+    parts.push('SameSite=Lax');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function passesCookieCsrfCheck(req: Request): boolean {
+  if (!['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method.toUpperCase())) {
+    return true;
+  }
+  if (String(req.headers['x-requested-with'] || '').toLowerCase() === 'xmlhttprequest') {
+    return true;
+  }
+  const host = String(req.headers['x-forwarded-host'] || req.headers.host || '').split(',')[0].trim().toLowerCase();
+  const origin = String(req.headers.origin || '').trim();
+  const referer = String(req.headers.referer || '').trim();
+  const source = origin || referer;
+  if (!source || !host) return false;
+  try {
+    return new URL(source).host.toLowerCase() === host;
+  } catch {
+    return false;
+  }
 }
 
 async function requireAuth(req: AuthedRequest, res: Response, next: NextFunction): Promise<void> {
   try {
     const authHeader = req.headers.authorization || '';
-    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const cookieToken = !bearerToken ? parseSessionCookie(req.headers.cookie, SESSION_COOKIE_NAME) : '';
+    const token = bearerToken || cookieToken;
     if (!token) {
       res.status(401).json({ error: 'Authentication required.' });
+      return;
+    }
+    if (!bearerToken && cookieToken && !passesCookieCsrfCheck(req)) {
+      res.status(403).json({ error: 'Cross-site request rejected.' });
       return;
     }
     const user = await db.findSessionUser(hashToken(token));
@@ -252,8 +324,9 @@ async function startServer() {
       });
 
       const { rawToken, tokenHash } = generateSessionToken();
-      const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+      const expiresAt = new Date(Date.now() + SESSION_TTL_SECONDS * 1000).toISOString();
       await db.createSession(user.id, org.id, tokenHash, expiresAt);
+      setSessionCookie(req, res, rawToken);
 
       res.json({
         token: rawToken,
@@ -284,8 +357,9 @@ async function startServer() {
       }
 
       const { rawToken, tokenHash } = generateSessionToken();
-      const expiresAt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000).toISOString();
+      const expiresAt = new Date(Date.now() + SESSION_TTL_SECONDS * 1000).toISOString();
       await db.createSession(user.id, user.organization_id, tokenHash, expiresAt);
+      setSessionCookie(req, res, rawToken);
 
       res.json({
         token: rawToken,
@@ -298,10 +372,15 @@ async function startServer() {
 
   app.post('/api/auth/logout', async (req, res) => {
     const authHeader = req.headers.authorization || '';
-    const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-    if (token) {
-      await db.deleteSession(hashToken(token));
+    const bearerToken = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
+    const cookieToken = parseSessionCookie(req.headers.cookie, SESSION_COOKIE_NAME);
+    if (bearerToken) {
+      await db.deleteSession(hashToken(bearerToken));
     }
+    if (cookieToken && cookieToken !== bearerToken) {
+      await db.deleteSession(hashToken(cookieToken));
+    }
+    clearSessionCookie(req, res);
     res.json({ ok: true });
   });
 
@@ -803,6 +882,9 @@ async function startServer() {
       if (lead.website?.trim()) {
         await db.enqueueResearchJob(orgId, { leadId: lead.id, priority: 50, researchVersion: lead.research_version });
         triggerResearchWorker();
+        buildResearchDashboardData(orgId)
+          .then((stats) => broadcastToOrg(orgId, 'research:stats_updated', stats))
+          .catch(() => {});
       }
       if (typeof body.campaignId === 'string' && body.campaignId) {
         const camp = await db.getCampaign(orgId, body.campaignId);
@@ -901,6 +983,9 @@ async function startServer() {
         researchQueuedCount = enq.enqueued;
         if (researchQueuedCount > 0) {
           triggerResearchWorker();
+          buildResearchDashboardData(orgId)
+            .then((stats) => broadcastToOrg(orgId, 'research:stats_updated', stats))
+            .catch(() => {});
         }
       }
 
@@ -968,8 +1053,46 @@ async function startServer() {
 
   app.post('/api/leads/:id/research', requireAuth, async (req: AuthedRequest, res) => {
     try {
-      const research = await researchLeadWebsite(req.user!.organization_id, String(req.params.id), { force: true });
-      res.json({ research });
+      const orgId = req.user!.organization_id;
+      const leadId = String(req.params.id);
+      const lead = await db.getLead(orgId, leadId);
+      if (!lead) {
+        res.status(404).json({ error: 'Lead not found.' });
+        return;
+      }
+      if (!lead.website?.trim()) {
+        res.status(400).json({ error: 'Lead has no website URL to crawl.' });
+        return;
+      }
+
+      if (String(req.query.sync || '').toLowerCase() === 'true') {
+        const research = await researchLeadWebsite(orgId, leadId, { force: true });
+        res.json({ research });
+        return;
+      }
+
+      const enq = await db.enqueueResearchJob(orgId, {
+        leadId,
+        priority: 150,
+        force: true,
+        researchVersion: lead.research_version,
+      });
+      await db.updateLead(orgId, leadId, {
+        research_status: 'pending',
+        research_error: '',
+      });
+      const updatedLead = await db.getLead(orgId, leadId);
+      triggerResearchWorker();
+      const stats = await buildResearchDashboardData(orgId).catch(() => null);
+      if (stats) {
+        broadcastToOrg(orgId, 'research:stats_updated', stats);
+      }
+      broadcastToOrg(orgId, 'lead:updated', {
+        leadId,
+        research_status: 'pending',
+        research_error: '',
+      });
+      res.json({ ok: true, queued: true, job: enq.job, lead: updatedLead, stats });
     } catch (err) {
       res.status(400).json({ error: err instanceof Error ? err.message : 'Lead research failed.' });
     }
@@ -1560,19 +1683,29 @@ async function startServer() {
       const smtpPass = decryptSecret(mb.smtp_pass_enc);
       const imapPass = decryptSecret(mb.imap_pass_enc);
 
-      const smtp = mode === 'imap' ? { ok: true, message: 'Skipped' } : await testSmtpConnection({
-        host: mb.smtp_host,
-        port: mb.smtp_port,
-        user: mb.smtp_user,
-        pass: smtpPass,
-      });
+      const smtp =
+        mode === 'imap'
+          ? { ok: true, message: 'Skipped' }
+          : mb.smtp_pass_enc && !smtpPass
+          ? { ok: false, message: 'Stored SMTP password could not be decrypted (ENCRYPTION_KEY mismatch). Re-enter password.' }
+          : await testSmtpConnection({
+              host: mb.smtp_host,
+              port: mb.smtp_port,
+              user: mb.smtp_user,
+              pass: smtpPass,
+            });
 
-      const imap = mode === 'smtp' ? { ok: true, message: 'Skipped' } : await testImapConnection({
-        host: mb.imap_host,
-        port: mb.imap_port,
-        user: mb.imap_user,
-        pass: imapPass,
-      });
+      const imap =
+        mode === 'smtp'
+          ? { ok: true, message: 'Skipped' }
+          : mb.imap_pass_enc && !imapPass
+          ? { ok: false, message: 'Stored IMAP password could not be decrypted (ENCRYPTION_KEY mismatch). Re-enter password.' }
+          : await testImapConnection({
+              host: mb.imap_host,
+              port: mb.imap_port,
+              user: mb.imap_user,
+              pass: imapPass,
+            });
 
       const healthy = smtp.ok && imap.ok;
       const errSummary = [!smtp.ok ? `SMTP: ${smtp.message}` : '', !imap.ok ? `IMAP: ${imap.message}` : '']
