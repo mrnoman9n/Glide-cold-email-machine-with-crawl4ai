@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { Suspense, lazy, useCallback, useEffect, useRef, useState } from 'react';
 import {
   BarChart3,
   BookOpen,
@@ -16,20 +16,44 @@ import {
   Users,
   X,
 } from 'lucide-react';
-import { AgentStudioPage } from './components/AgentStudioPage.tsx';
-import { AnalyticsPage, SuppressionPage } from './components/AnalyticsSuppressionPage.tsx';
 import { AuthGate } from './components/AuthGate.tsx';
-import { CampaignsPage } from './components/CampaignsPage.tsx';
-import { EmailHistoryPage } from './components/EmailHistoryPage.tsx';
-import { InboxPage } from './components/InboxPage.tsx';
-import { KnowledgeBasePage } from './components/KnowledgeBasePage.tsx';
-import { LeadsPage } from './components/LeadsPage.tsx';
-import { MailboxesPage } from './components/MailboxesPage.tsx';
-import { OverviewPage } from './components/OverviewPage.tsx';
-import { SettingsPage } from './components/SettingsPage.tsx';
-import { ApiError, apiFetch, setAuthToken, setUnauthorizedHandler } from './lib/api.ts';
+import { ApiError, apiFetch, invalidateApiCache, setAuthToken, setUnauthorizedHandler } from './lib/api.ts';
 import { useRealtimeSocket, type RealtimeEvent } from './lib/ws.ts';
 import type { OverviewResponse, PageKey, SafeUser } from './types.ts';
+
+const OverviewPage = lazy(() => import('./components/OverviewPage.tsx').then((m) => ({ default: m.OverviewPage })));
+const LeadsPage = lazy(() => import('./components/LeadsPage.tsx').then((m) => ({ default: m.LeadsPage })));
+const CampaignsPage = lazy(() => import('./components/CampaignsPage.tsx').then((m) => ({ default: m.CampaignsPage })));
+const EmailHistoryPage = lazy(() => import('./components/EmailHistoryPage.tsx').then((m) => ({ default: m.EmailHistoryPage })));
+const InboxPage = lazy(() => import('./components/InboxPage.tsx').then((m) => ({ default: m.InboxPage })));
+const MailboxesPage = lazy(() => import('./components/MailboxesPage.tsx').then((m) => ({ default: m.MailboxesPage })));
+const KnowledgeBasePage = lazy(() => import('./components/KnowledgeBasePage.tsx').then((m) => ({ default: m.KnowledgeBasePage })));
+const AgentStudioPage = lazy(() => import('./components/AgentStudioPage.tsx').then((m) => ({ default: m.AgentStudioPage })));
+const AnalyticsPage = lazy(() => import('./components/AnalyticsSuppressionPage.tsx').then((m) => ({ default: m.AnalyticsPage })));
+const SuppressionPage = lazy(() => import('./components/AnalyticsSuppressionPage.tsx').then((m) => ({ default: m.SuppressionPage })));
+const SettingsPage = lazy(() => import('./components/SettingsPage.tsx').then((m) => ({ default: m.SettingsPage })));
+
+interface SidebarBadges {
+  unreadInbox: number;
+  activeCampaigns: number;
+  failedEmails: number;
+  pendingApproval: number;
+}
+
+function PageSkeleton() {
+  return (
+    <div className="space-y-4 animate-pulse">
+      <div className="h-8 w-64 rounded-lg bg-slate-800/70" />
+      <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+        <div className="h-24 rounded-xl bg-slate-900/70 border border-slate-800/80" />
+        <div className="h-24 rounded-xl bg-slate-900/70 border border-slate-800/80" />
+        <div className="h-24 rounded-xl bg-slate-900/70 border border-slate-800/80" />
+        <div className="h-24 rounded-xl bg-slate-900/70 border border-slate-800/80" />
+      </div>
+      <div className="h-64 rounded-xl bg-slate-900/60 border border-slate-800/80" />
+    </div>
+  );
+}
 
 const NAV_SECTIONS: Array<{
   title: string;
@@ -74,10 +98,17 @@ export default function App() {
 
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [overviewLoading, setOverviewLoading] = useState(false);
+  const [badges, setBadges] = useState<SidebarBadges>({
+    unreadInbox: 0,
+    activeCampaigns: 0,
+    failedEmails: 0,
+    pendingApproval: 0,
+  });
   const [refreshSignal, setRefreshSignal] = useState(0);
   const [lastRealtimeEvent, setLastRealtimeEvent] = useState<RealtimeEvent | null>(null);
   const [toast, setToast] = useState<string | null>(null);
   const [runningTick, setRunningTick] = useState(false);
+  const refreshDebounceRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const authenticated = Boolean(user);
 
@@ -87,6 +118,7 @@ export default function App() {
       setToken(null);
       setUser(null);
       setOverview(null);
+      invalidateApiCache();
     });
     return () => setUnauthorizedHandler(null);
   }, []);
@@ -142,24 +174,64 @@ export default function App() {
     }
   }, [authenticated]);
 
-  const loadOverview = useCallback(async () => {
+  const loadBadges = useCallback(async () => {
     if (!authenticated) return;
-    setOverviewLoading(true);
     try {
-      const data = await apiFetch<OverviewResponse>('/api/analytics/overview');
-      setOverview(data);
+      const data = await apiFetch<SidebarBadges>('/api/analytics/badges', { cacheTtlMs: 3000 });
+      setBadges(data);
     } catch {
-      // handled gracefully
-    } finally {
-      setOverviewLoading(false);
+      // Non-fatal
     }
   }, [authenticated]);
 
+  const loadOverview = useCallback(
+    async (force = false) => {
+      if (!authenticated) return;
+      setOverviewLoading(true);
+      try {
+        const data = await apiFetch<OverviewResponse>(`/api/analytics/overview${force ? '?fresh=1' : ''}`, {
+          bypassCache: force,
+        });
+        setOverview(data);
+      } catch {
+        // handled gracefully
+      } finally {
+        setOverviewLoading(false);
+      }
+    },
+    [authenticated]
+  );
+
+  // Load light sidebar badges immediately on auth & refreshSignal
   useEffect(() => {
     if (authenticated) {
-      loadOverview();
+      loadBadges();
     }
-  }, [authenticated, refreshSignal, loadOverview]);
+  }, [authenticated, refreshSignal, loadBadges]);
+
+  // Only load heavy Overview/Analytics data when the user is actually on Overview or Analytics
+  useEffect(() => {
+    if (authenticated && (activePage === 'overview' || activePage === 'analytics')) {
+      loadOverview(false);
+    }
+  }, [authenticated, activePage, refreshSignal, loadOverview]);
+
+  const bumpRefreshCoalesced = useCallback(() => {
+    if (refreshDebounceRef.current) return;
+    refreshDebounceRef.current = setTimeout(() => {
+      refreshDebounceRef.current = null;
+      invalidateApiCache();
+      setRefreshSignal((s) => s + 1);
+    }, 350);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (refreshDebounceRef.current) {
+        clearTimeout(refreshDebounceRef.current);
+      }
+    };
+  }, []);
 
   const handleRealtimeEvent = useCallback(
     (evt: RealtimeEvent) => {
@@ -168,7 +240,6 @@ export default function App() {
       }
       setLastRealtimeEvent(evt);
 
-      // Avoid blasting coarse Overview reloads on high-frequency background worker ticks
       const isFineGrainedResearchEvent =
         evt.event === 'research:stats_updated' ||
         evt.event === 'research:job_updated' ||
@@ -177,7 +248,7 @@ export default function App() {
         evt.event === 'activity:logged';
 
       if (!isFineGrainedResearchEvent) {
-        setRefreshSignal((s) => s + 1);
+        bumpRefreshCoalesced();
       }
 
       if (evt.event === 'reply:received') {
@@ -189,12 +260,13 @@ export default function App() {
         setTimeout(() => setToast(null), 4000);
       }
     },
-    []
+    [bumpRefreshCoalesced]
   );
 
   const { status: wsStatus } = useRealtimeSocket(token, handleRealtimeEvent, authenticated, refreshWsToken);
 
   const handleAuthenticated = (newToken: string, loggedUser: SafeUser) => {
+    invalidateApiCache();
     setAuthToken(newToken);
     setToken(newToken);
     setUser(loggedUser);
@@ -206,6 +278,7 @@ export default function App() {
     } catch {
       // ignore
     }
+    invalidateApiCache();
     setAuthToken(null);
     setToken(null);
     setUser(null);
@@ -220,6 +293,7 @@ export default function App() {
       });
       setToast(`Worker processed ${res.jobsProcessed} job(s), sent ${res.emailsSent} email(s).`);
       setTimeout(() => setToast(null), 4000);
+      invalidateApiCache();
       setRefreshSignal((s) => s + 1);
     } catch (err) {
       setToast(err instanceof Error ? err.message : 'Worker tick failed.');
@@ -244,10 +318,10 @@ export default function App() {
   const currentNav = NAV_ITEMS.find((n) => n.key === activePage);
 
   const getBadgeCount = (key: PageKey): number => {
-    if (!overview) return 0;
-    if (key === 'leads') return overview.kpis.totalLeads;
-    if (key === 'campaigns') return overview.kpis.activeCampaigns;
-    if (key === 'inbox') return overview.kpis.interestedProspects;
+    if (key === 'campaigns') return badges.activeCampaigns;
+    if (key === 'inbox') return badges.unreadInbox;
+    if (key === 'history') return badges.failedEmails + badges.pendingApproval;
+    if (key === 'leads' && overview) return overview.kpis.totalLeads;
     return 0;
   };
 
@@ -398,24 +472,26 @@ export default function App() {
         )}
 
         <main className="flex-1 p-4 sm:p-6 max-w-[1440px] w-full mx-auto">
-          {activePage === 'overview' && (
-            <OverviewPage
-              data={overview}
-              loading={overviewLoading}
-              onRefresh={loadOverview}
-              onNavigate={setActivePage}
-            />
-          )}
-          {activePage === 'leads' && <LeadsPage lastEvent={lastRealtimeEvent} wsStatus={wsStatus} />}
-          {activePage === 'campaigns' && <CampaignsPage refreshSignal={refreshSignal} />}
-          {activePage === 'history' && <EmailHistoryPage refreshSignal={refreshSignal} />}
-          {activePage === 'inbox' && <InboxPage refreshSignal={refreshSignal} />}
-          {activePage === 'mailboxes' && <MailboxesPage refreshSignal={refreshSignal} />}
-          {activePage === 'knowledge' && <KnowledgeBasePage />}
-          {activePage === 'agents' && <AgentStudioPage />}
-          {activePage === 'analytics' && <AnalyticsPage data={overview} />}
-          {activePage === 'suppression' && <SuppressionPage />}
-          {activePage === 'settings' && <SettingsPage />}
+          <Suspense fallback={<PageSkeleton />}>
+            {activePage === 'overview' && (
+              <OverviewPage
+                data={overview}
+                loading={overviewLoading}
+                onRefresh={() => loadOverview(true)}
+                onNavigate={setActivePage}
+              />
+            )}
+            {activePage === 'leads' && <LeadsPage lastEvent={lastRealtimeEvent} wsStatus={wsStatus} />}
+            {activePage === 'campaigns' && <CampaignsPage refreshSignal={refreshSignal} />}
+            {activePage === 'history' && <EmailHistoryPage refreshSignal={refreshSignal} />}
+            {activePage === 'inbox' && <InboxPage refreshSignal={refreshSignal} />}
+            {activePage === 'mailboxes' && <MailboxesPage refreshSignal={refreshSignal} />}
+            {activePage === 'knowledge' && <KnowledgeBasePage />}
+            {activePage === 'agents' && <AgentStudioPage />}
+            {activePage === 'analytics' && <AnalyticsPage data={overview} />}
+            {activePage === 'suppression' && <SuppressionPage />}
+            {activePage === 'settings' && <SettingsPage />}
+          </Suspense>
         </main>
       </div>
     </div>

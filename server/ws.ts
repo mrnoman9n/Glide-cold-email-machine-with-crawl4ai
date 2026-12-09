@@ -83,7 +83,22 @@ export function attachWebSocketServer(httpServer: HttpServer): void {
   });
 }
 
+type BroadcastListener = (organizationId: string, event: string, payload: unknown) => void;
+const broadcastListeners = new Set<BroadcastListener>();
+
+export function registerBroadcastListener(listener: BroadcastListener): () => void {
+  broadcastListeners.add(listener);
+  return () => broadcastListeners.delete(listener);
+}
+
 export function broadcastToOrg(organizationId: string, event: string, payload: unknown): void {
+  for (const listener of broadcastListeners) {
+    try {
+      listener(organizationId, event, payload);
+    } catch {
+      // Ignore cache hook errors
+    }
+  }
   const frame = JSON.stringify({ event, payload, timestamp: new Date().toISOString() });
   for (const client of clients) {
     if (client.organizationId === organizationId && client.ws.readyState === WebSocket.OPEN) {

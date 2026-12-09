@@ -39,6 +39,16 @@ export async function computeCapacityAwareSendSlot(params: {
   preferredMailboxId: string | null;
   excludeEmailId?: string;
   jitterMinutes?: number;
+  preloadedSlotUsage?: Array<{
+    id: string;
+    campaign_id: string;
+    mailbox_id: string | null;
+    status: string;
+    approval_status: string;
+    scheduled_for_utc: string;
+    sent_at: string | null;
+  }>;
+  preloadedMailboxes?: Mailbox[];
 }): Promise<{
   scheduledForUtc: string;
   mailboxId: string | null;
@@ -52,8 +62,8 @@ export async function computeCapacityAwareSendSlot(params: {
     delayDays <= 0 ? now : new Date(now.getTime() + delayDays * 24 * 60 * 60 * 1000);
 
   const [allOrgScheduled, mailboxes] = await Promise.all([
-    db.listScheduledEmails(organizationId),
-    db.listMailboxes(organizationId),
+    params.preloadedSlotUsage ? Promise.resolve(params.preloadedSlotUsage) : db.listScheduledSlotUsage(organizationId),
+    params.preloadedMailboxes ? Promise.resolve(params.preloadedMailboxes) : db.listMailboxes(organizationId),
   ]);
 
   const eligiblePool = mailboxes.filter((m) => {
@@ -1086,18 +1096,20 @@ export async function recalculatePendingCampaignSchedules(
   forceAllPending = false
 ): Promise<number> {
   const campaign = await db.getCampaign(organizationId, campaignId);
-  if (!campaign || campaign.status === 'stopped') return 0;
+  if (!campaign || campaign.status === 'stopped' || campaign.archived_at) return 0;
 
-  const [scheduled, campLeads, mailboxes] = await Promise.all([
+  const [scheduled, campLeads, mailboxes, slotUsage] = await Promise.all([
     db.listScheduledEmails(organizationId, campaignId),
     db.listCampaignLeads(organizationId, campaignId),
     db.listMailboxes(organizationId),
+    db.listScheduledSlotUsage(organizationId),
   ]);
 
   const leadIds = Array.from(new Set(scheduled.filter((s) => s.status === 'pending').map((s) => s.lead_id)));
   const leads = await db.listLeadsByIds(organizationId, leadIds);
   const leadMap = new Map(leads.map((l) => [l.id, l]));
   const clMap = new Map(campLeads.map((cl) => [cl.id, cl]));
+  const slotById = new Map(slotUsage.map((s) => [s.id, s]));
   const eligibleMailboxIds = new Set(
     mailboxes
       .filter(
@@ -1142,7 +1154,15 @@ export async function recalculatePendingCampaignSchedules(
       preferredMailboxId: hasInvalidMailbox ? null : se.mailbox_id || cl.assigned_mailbox_id,
       excludeEmailId: se.id,
       jitterMinutes: process.env.GLIDE_TEST_MODE === '1' ? 0 : Math.floor(Math.random() * 8),
+      preloadedSlotUsage: slotUsage,
+      preloadedMailboxes: mailboxes,
     });
+
+    const existingSlotEntry = slotById.get(se.id);
+    if (existingSlotEntry) {
+      existingSlotEntry.scheduled_for_utc = slot.scheduledForUtc;
+      existingSlotEntry.mailbox_id = slot.mailboxId;
+    }
 
     await db.updateScheduledEmail(se.id, {
       scheduled_for_utc: slot.scheduledForUtc,
@@ -1375,6 +1395,147 @@ export async function retryCampaignLeadExecution(
 
   triggerAsyncWorkerTick();
   return { stepNumber: targetStep, researchQueued };
+}
+
+export async function retryAllFailedInCampaign(
+  organizationId: string,
+  campaignId: string,
+  now: Date = new Date()
+): Promise<{
+  retriedEmails: number;
+  retriedLeads: number;
+  skipped: number;
+  errors: string[];
+}> {
+  const campaign = await db.getCampaign(organizationId, campaignId);
+  if (!campaign) {
+    throw new Error('Campaign not found.');
+  }
+  if (campaign.archived_at) {
+    throw new Error('Archived campaigns must be restored before retrying failed operations.');
+  }
+  if (campaign.status === 'stopped') {
+    throw new Error('Cannot retry failed operations on a stopped campaign. Duplicate the campaign instead.');
+  }
+
+  const [scheduled, campLeads, mailboxes, slotUsage] = await Promise.all([
+    db.listScheduledEmails(organizationId, campaignId),
+    db.listCampaignLeads(organizationId, campaignId),
+    db.listMailboxes(organizationId),
+    db.listScheduledSlotUsage(organizationId),
+  ]);
+
+  const clMap = new Map(campLeads.map((cl) => [cl.id, cl]));
+  const slotById = new Map(slotUsage.map((s) => [s.id, s]));
+  const failedEmails = scheduled.filter((s) => s.status === 'failed');
+  const attentionLeads = campLeads.filter((cl) => cl.status === 'needs_attention');
+
+  const leadIds = Array.from(
+    new Set([...failedEmails.map((e) => e.lead_id), ...attentionLeads.map((cl) => cl.lead_id)].filter(Boolean))
+  );
+  const leads = await db.listLeadsByIds(organizationId, leadIds);
+  const leadMap = new Map(leads.map((l) => [l.id, l]));
+
+  let retriedEmails = 0;
+  let retriedLeads = 0;
+  let skipped = 0;
+  const errors: string[] = [];
+  const handledClIds = new Set<string>();
+
+  for (const emailRow of failedEmails) {
+    const cl = clMap.get(emailRow.campaign_lead_id);
+    const lead = leadMap.get(emailRow.lead_id);
+    if (!cl || !lead) {
+      skipped++;
+      continue;
+    }
+    if (['replied', 'bounced', 'unsubscribed', 'suppressed'].includes(cl.status)) {
+      skipped++;
+      continue;
+    }
+    const alreadyActive = scheduled.some(
+      (s) =>
+        s.campaign_lead_id === cl.id &&
+        s.step_number === emailRow.step_number &&
+        (s.status === 'pending' || s.status === 'processing' || s.status === 'sent')
+    );
+    if (alreadyActive) {
+      skipped++;
+      continue;
+    }
+
+    try {
+      const slot = await computeCapacityAwareSendSlot({
+        organizationId,
+        campaign,
+        lead,
+        delayDays: 0,
+        now,
+        preferredMailboxId: emailRow.mailbox_id || cl.assigned_mailbox_id,
+        excludeEmailId: emailRow.id,
+        jitterMinutes: process.env.GLIDE_TEST_MODE === '1' ? 0 : Math.floor(Math.random() * 5),
+        preloadedSlotUsage: slotUsage,
+        preloadedMailboxes: mailboxes,
+      });
+
+      const slotEntry = slotById.get(emailRow.id);
+      if (slotEntry) {
+        slotEntry.status = 'pending';
+        slotEntry.scheduled_for_utc = slot.scheduledForUtc;
+        slotEntry.mailbox_id = slot.mailboxId;
+      } else {
+        slotUsage.push({
+          id: emailRow.id,
+          campaign_id: campaignId,
+          mailbox_id: slot.mailboxId,
+          status: 'pending',
+          approval_status: emailRow.approval_status,
+          scheduled_for_utc: slot.scheduledForUtc,
+          sent_at: null,
+        });
+      }
+
+      await db.updateScheduledEmail(emailRow.id, {
+        status: 'pending',
+        retry_count: 0,
+        next_retry_at: null,
+        last_error: '',
+        scheduled_for_utc: slot.scheduledForUtc,
+        mailbox_id: slot.mailboxId,
+      });
+      await db.updateCampaignLead(organizationId, cl.id, {
+        status: emailRow.approval_status === 'pending_review' ? 'waiting_eligibility' : 'scheduled',
+        next_send_at: slot.scheduledForUtc,
+        assigned_mailbox_id: slot.mailboxId || cl.assigned_mailbox_id,
+        attention_reason: '',
+      });
+      handledClIds.add(cl.id);
+      retriedEmails++;
+    } catch (err) {
+      errors.push(`${lead.email}: ${err instanceof Error ? err.message : 'Retry failed'}`);
+    }
+  }
+
+  for (const cl of attentionLeads) {
+    if (handledClIds.has(cl.id)) continue;
+    const lead = leadMap.get(cl.lead_id);
+    if (!lead || ['replied', 'bounced', 'unsubscribed', 'suppressed'].includes(lead.outreach_status)) {
+      skipped++;
+      continue;
+    }
+    try {
+      await retryCampaignLeadExecution(organizationId, campaignId, cl.id, now);
+      retriedLeads++;
+    } catch (err) {
+      errors.push(`${lead.email}: ${err instanceof Error ? err.message : 'Lead retry failed'}`);
+    }
+  }
+
+  if (campaign.status === 'active' && (retriedEmails > 0 || retriedLeads > 0)) {
+    triggerAsyncWorkerTick();
+  }
+
+  return { retriedEmails, retriedLeads, skipped, errors };
 }
 
 export async function enrollLeadsIntoCampaignWithDedup(

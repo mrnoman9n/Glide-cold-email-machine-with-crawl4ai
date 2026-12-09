@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useDeferredValue, useEffect, useMemo, useState } from 'react';
 import { Archive, Bell, MailOpen, RefreshCw, Search, Send } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
 import type { Conversation, Lead, LeadResearch, Message } from '../types.ts';
@@ -84,8 +84,9 @@ export function InboxPage({ refreshSignal }: InboxPageProps) {
     }
   }, [refreshSignal]);
 
+  const deferredSearch = useDeferredValue(search);
   const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = deferredSearch.trim().toLowerCase();
     return conversations.filter((c) => {
       if (filter === 'Archived') {
         if (!c.is_archived) return false;
@@ -99,7 +100,7 @@ export function InboxPage({ refreshSignal }: InboxPageProps) {
         .toLowerCase()
         .includes(q);
     });
-  }, [conversations, filter, search]);
+  }, [conversations, filter, deferredSearch]);
 
   const handleSyncImap = async () => {
     setSyncing(true);

@@ -326,11 +326,16 @@ export interface Campaign {
   auto_send: boolean;
   priority: number;
   ab_testing_guidelines: string;
+  campaign_mode?: 'standard' | 'fast';
+  archived_at?: string | null;
+  archived_by?: string | null;
+  status_before_archive?: 'draft' | 'active' | 'paused' | 'completed' | 'stopped' | null;
   leads_count?: number;
   sent_count?: number;
   pending_count?: number;
   failed_count?: number;
   completed_count?: number;
+  needs_attention_count?: number;
   replies_count?: number;
   positive_count?: number;
   created_at: string;
@@ -428,6 +433,54 @@ export interface CampaignMetrics {
   interested_prospects: number;
   last_activity_at?: string | null;
   daily_stats?: Array<{ date: string; sent: number; failed: number; replies: number }>;
+}
+
+export interface PaginatedCampaignsResponse {
+  campaigns: Campaign[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+  statusCounts: {
+    all: number;
+    active: number;
+    paused: number;
+    draft: number;
+    completed: number;
+    stopped: number;
+    archived: number;
+  };
+}
+
+export interface PaginatedCampaignLeadsResponse {
+  campaignLeads: CampaignLeadDetail[];
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+}
+
+export interface PaginatedCampaignQueueResponse {
+  scheduledEmails: Array<
+    ScheduledEmail & {
+      lead_name?: string;
+      lead_email?: string;
+      company_name?: string;
+      mailbox_email?: string;
+    }
+  >;
+  total: number;
+  page: number;
+  pageSize: number;
+  totalPages: number;
+  statusCounts: {
+    all: number;
+    pending: number;
+    pending_review: number;
+    sent: number;
+    failed: number;
+    cancelled: number;
+  };
 }
 
 export interface EmailHistoryItem extends ScheduledEmail {

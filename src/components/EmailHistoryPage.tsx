@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useDeferredValue, useEffect, useMemo, useState } from 'react';
 import { Check, Eye, Filter, RefreshCw, ShieldCheck, X } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
 import type { Campaign, EmailHistoryItem } from '../types.ts';
@@ -29,7 +29,7 @@ export function EmailHistoryPage({ refreshSignal }: EmailHistoryPageProps) {
 
       const [histRes, campRes] = await Promise.all([
         apiFetch<{ emails: EmailHistoryItem[] }>(`/api/emails/history${params.toString() ? `?${params.toString()}` : ''}`),
-        apiFetch<{ campaigns: Campaign[] }>('/api/campaigns'),
+        apiFetch<{ campaigns: Campaign[] }>('/api/campaigns?archived=all&pageSize=200'),
       ]);
       setEmails(histRes.emails);
       setCampaigns(campRes.campaigns);
@@ -48,8 +48,9 @@ export function EmailHistoryPage({ refreshSignal }: EmailHistoryPageProps) {
     loadHistory();
   }, [refreshSignal, campaignId, statusFilter, approvalFilter]);
 
+  const deferredSearch = useDeferredValue(search);
   const filtered = useMemo(() => {
-    const q = search.trim().toLowerCase();
+    const q = deferredSearch.trim().toLowerCase();
     if (!q) return emails;
     return emails.filter((e) =>
       [e.lead_name, e.lead_email, e.company_name, e.campaign_name, e.subject, e.sent_snapshot?.subject || '']
@@ -57,7 +58,7 @@ export function EmailHistoryPage({ refreshSignal }: EmailHistoryPageProps) {
         .toLowerCase()
         .includes(q)
     );
-  }, [emails, search]);
+  }, [emails, deferredSearch]);
 
   const counts = useMemo(() => {
     const sent = emails.filter((e) => e.status === 'sent').length;

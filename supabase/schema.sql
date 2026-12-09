@@ -164,9 +164,27 @@ CREATE TABLE IF NOT EXISTS campaigns (
   auto_send BOOLEAN NOT NULL DEFAULT TRUE,
   priority INTEGER NOT NULL DEFAULT 5,
   ab_testing_guidelines TEXT NOT NULL DEFAULT '',
+  campaign_mode TEXT NOT NULL DEFAULT 'standard',
+  archived_at TIMESTAMPTZ,
+  archived_by UUID,
+  status_before_archive TEXT,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
+
+-- Additive idempotent column migrations for existing Supabase databases
+ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS ab_testing_mode TEXT NOT NULL DEFAULT 'auto_ai_decide';
+ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS autonomous_approval BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS min_quality_score INTEGER NOT NULL DEFAULT 75;
+ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS max_regeneration_attempts INTEGER NOT NULL DEFAULT 2;
+ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS variation_count INTEGER NOT NULL DEFAULT 3;
+ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS auto_send BOOLEAN NOT NULL DEFAULT TRUE;
+ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS priority INTEGER NOT NULL DEFAULT 5;
+ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS ab_testing_guidelines TEXT NOT NULL DEFAULT '';
+ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS campaign_mode TEXT NOT NULL DEFAULT 'standard';
+ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS archived_at TIMESTAMPTZ;
+ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS archived_by UUID;
+ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS status_before_archive TEXT;
 
 -- 8. Email Sequences (4 steps per campaign)
 CREATE TABLE IF NOT EXISTS email_sequences (
@@ -596,14 +614,24 @@ CREATE INDEX IF NOT EXISTS idx_research_jobs_claim ON research_jobs (organizatio
 CREATE INDEX IF NOT EXISTS idx_research_jobs_org_lead_status ON research_jobs (organization_id, lead_id, status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_research_jobs_org_lead_created ON research_jobs (organization_id, lead_id, created_at DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_research_jobs_active_dedupe ON research_jobs (organization_id, lead_id, research_version) WHERE status IN ('waiting', 'processing', 'retrying', 'paused');
+CREATE INDEX IF NOT EXISTS idx_campaigns_org_created ON campaigns (organization_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_campaigns_org_status ON campaigns (organization_id, status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_email_sequences_org_camp ON email_sequences (organization_id, campaign_id, step_number);
+CREATE INDEX IF NOT EXISTS idx_campaign_leads_org_camp_status ON campaign_leads (organization_id, campaign_id, status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_campaign_leads_org_lead ON campaign_leads (organization_id, lead_id);
 CREATE INDEX IF NOT EXISTS idx_scheduled_emails_due ON scheduled_emails (status, scheduled_for_utc);
+CREATE INDEX IF NOT EXISTS idx_scheduled_emails_org_camp_status ON scheduled_emails (organization_id, campaign_id, status, scheduled_for_utc);
+CREATE INDEX IF NOT EXISTS idx_scheduled_emails_org_camplead ON scheduled_emails (organization_id, campaign_lead_id, step_number, status);
 CREATE INDEX IF NOT EXISTS idx_scheduled_emails_org_lead_approval ON scheduled_emails (organization_id, lead_id, status, approval_status);
 CREATE INDEX IF NOT EXISTS idx_email_variations_org_camplead ON email_variations (organization_id, campaign_lead_id);
 CREATE INDEX IF NOT EXISTS idx_email_events_org_type ON email_events (organization_id, event_type, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_conversations_org_last ON conversations (organization_id, last_message_at DESC);
+CREATE INDEX IF NOT EXISTS idx_conversations_org_camp ON conversations (organization_id, campaign_id);
+CREATE INDEX IF NOT EXISTS idx_messages_org_conv ON messages (organization_id, conversation_id, received_at ASC);
 CREATE INDEX IF NOT EXISTS idx_suppression_org_email ON suppression_records (organization_id, email);
 CREATE INDEX IF NOT EXISTS idx_background_jobs_pending ON background_jobs (status, run_at);
 CREATE INDEX IF NOT EXISTS idx_activity_logs_org ON activity_logs (organization_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_activity_logs_org_entity ON activity_logs (organization_id, entity_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_learning_insights_org ON learning_insights (organization_id, is_active);
 CREATE INDEX IF NOT EXISTS idx_gemini_keys_org ON gemini_api_keys (organization_id, is_enabled);
 CREATE INDEX IF NOT EXISTS idx_gemini_rate_limits_org ON gemini_rate_limits (organization_id, project_scope, model);

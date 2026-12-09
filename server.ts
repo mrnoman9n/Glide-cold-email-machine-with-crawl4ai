@@ -57,7 +57,7 @@ import type {
   SafeUser,
   User,
 } from './server/types.ts';
-import { attachWebSocketServer, broadcastToOrg, getConnectedClientCount } from './server/ws.ts';
+import { attachWebSocketServer, broadcastToOrg, getConnectedClientCount, registerBroadcastListener } from './server/ws.ts';
 import { isValidIanaTimezone } from './server/timezone.ts';
 import {
   checkCampaignCompletion,
@@ -67,6 +67,7 @@ import {
   launchCampaignLeads,
   pauseCampaignExecution,
   recalculatePendingCampaignSchedules,
+  retryAllFailedInCampaign,
   retryCampaignLeadExecution,
   runWorkerTick,
   startAutonomousWorker,
@@ -419,22 +420,47 @@ async function startServer() {
   });
 
   // ===== Overview & Analytics =====
+  const overviewCache = new Map<string, { ts: number; data: unknown }>();
+  const OVERVIEW_CACHE_TTL_MS = 5000;
+  registerBroadcastListener((orgId, event) => {
+    if (!event.startsWith('research:')) {
+      overviewCache.delete(orgId);
+    }
+  });
+
+  app.get('/api/analytics/badges', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const badges = await db.getSidebarBadgesData(req.user!.organization_id);
+      res.json(badges);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load badges.' });
+    }
+  });
+
   app.get('/api/analytics/overview', requireAuth, async (req: AuthedRequest, res) => {
     try {
       const orgId = req.user!.organization_id;
-      const [leadCounts, campaigns, mailboxes, events, scheduled, conversations, activity, jobs, notifications, variantPerformance] =
-        await Promise.all([
-          db.getLeadCounts(orgId),
-          db.listCampaigns(orgId),
-          db.listMailboxes(orgId),
-          db.listEmailEvents(orgId, 2000),
-          db.listScheduledEmails(orgId),
-          db.listConversations(orgId),
-          db.listActivityLogs(orgId, 25),
-          db.listRecentJobs(orgId, 20),
-          db.listNotifications(orgId, 20),
-          db.getVariantPerformance(orgId),
-        ]);
+      const forceFresh = req.query.fresh === '1';
+      const cached = !forceFresh ? overviewCache.get(orgId) : undefined;
+      if (cached && Date.now() - cached.ts < OVERVIEW_CACHE_TTL_MS) {
+        res.json(cached.data);
+        return;
+      }
+
+      const [light, activity, jobs, notifications, geminiConfigured] = await Promise.all([
+        db.getOverviewLightData(orgId),
+        db.listActivityLogs(orgId, 25),
+        db.listRecentJobs(orgId, 20),
+        db.listNotifications(orgId, 20),
+        hasAvailableGeminiKey(orgId),
+      ]);
+
+      const { campaigns, mailboxes, events, scheduledSlim, conversations, leadCountsByCampaign } = light;
+      const variantPerformance = await db.getVariantPerformance(orgId, {
+        scheduled: scheduledSlim,
+        events,
+        conversations,
+      });
 
       const sentEvents = events.filter((e) => e.event_type === 'sent');
       const failedEvents = events.filter((e) => e.event_type === 'failed');
@@ -477,30 +503,52 @@ async function startServer() {
         if (ev.event_type === 'bounced') bucket.bounces++;
       }
 
-      const campaignBreakdown = await Promise.all(
-        campaigns.map(async (c) => {
-          const cLeads = await db.listCampaignLeads(orgId, c.id);
-          const cSent = sentEvents.filter((e) => e.campaign_id === c.id).length;
-          const cOpens = openEvents.filter((e) => e.campaign_id === c.id).length;
-          const cReplies = conversations.filter((cv) => cv.campaign_id === c.id).length;
-          const cPositive = conversations.filter(
-            (cv) => cv.campaign_id === c.id && ['Interested', 'Positive', 'Meeting request'].includes(cv.classification)
-          ).length;
-          const cBounced = bounceEvents.filter((e) => e.campaign_id === c.id).length;
-          return {
-            id: c.id,
-            name: c.name,
-            status: c.status,
-            leadsCount: cLeads.length,
-            sent: cSent,
-            opens: cOpens,
-            replies: cReplies,
-            positiveReplies: cPositive,
-            bounces: cBounced,
-            replyRate: cSent > 0 ? Number(((cReplies / cSent) * 100).toFixed(1)) : 0,
-          };
-        })
-      );
+      const sentByCamp = new Map<string, number>();
+      const opensByCamp = new Map<string, number>();
+      const bouncesByCamp = new Map<string, number>();
+      const bouncesByMb = new Map<string, number>();
+      for (const e of events) {
+        if (e.event_type === 'sent' && e.campaign_id) sentByCamp.set(e.campaign_id, (sentByCamp.get(e.campaign_id) || 0) + 1);
+        if (e.event_type === 'opened' && e.campaign_id) opensByCamp.set(e.campaign_id, (opensByCamp.get(e.campaign_id) || 0) + 1);
+        if (e.event_type === 'bounced') {
+          if (e.campaign_id) bouncesByCamp.set(e.campaign_id, (bouncesByCamp.get(e.campaign_id) || 0) + 1);
+          if (e.mailbox_id) bouncesByMb.set(e.mailbox_id, (bouncesByMb.get(e.mailbox_id) || 0) + 1);
+        }
+      }
+
+      const repliesByCamp = new Map<string, number>();
+      const posByCamp = new Map<string, number>();
+      const repliesByMb = new Map<string, number>();
+      const classificationCounts: Record<string, number> = {};
+      for (const cv of conversations) {
+        classificationCounts[cv.classification] = (classificationCounts[cv.classification] || 0) + 1;
+        if (cv.campaign_id) {
+          repliesByCamp.set(cv.campaign_id, (repliesByCamp.get(cv.campaign_id) || 0) + 1);
+          if (['Interested', 'Positive', 'Meeting request'].includes(cv.classification)) {
+            posByCamp.set(cv.campaign_id, (posByCamp.get(cv.campaign_id) || 0) + 1);
+          }
+        }
+        if (cv.mailbox_id) {
+          repliesByMb.set(cv.mailbox_id, (repliesByMb.get(cv.mailbox_id) || 0) + 1);
+        }
+      }
+
+      const campaignBreakdown = campaigns.map((c) => {
+        const cSent = sentByCamp.get(c.id) || 0;
+        const cReplies = repliesByCamp.get(c.id) || 0;
+        return {
+          id: c.id,
+          name: c.name,
+          status: c.status,
+          leadsCount: leadCountsByCampaign.get(c.id) || 0,
+          sent: cSent,
+          opens: opensByCamp.get(c.id) || 0,
+          replies: cReplies,
+          positiveReplies: posByCamp.get(c.id) || 0,
+          bounces: bouncesByCamp.get(c.id) || 0,
+          replyRate: cSent > 0 ? Number(((cReplies / cSent) * 100).toFixed(1)) : 0,
+        };
+      });
 
       const mailboxBreakdown = mailboxes.map((m) => ({
         id: m.id,
@@ -510,19 +558,14 @@ async function startServer() {
         sent_today: m.sent_today,
         daily_limit: m.daily_limit,
         total_sent: m.total_sent,
-        bounces: bounceEvents.filter((e) => e.mailbox_id === m.id).length,
-        replies: conversations.filter((cv) => cv.mailbox_id === m.id).length,
+        bounces: bouncesByMb.get(m.id) || 0,
+        replies: repliesByMb.get(m.id) || 0,
       }));
 
-      const classificationCounts: Record<string, number> = {};
-      for (const c of conversations) {
-        classificationCounts[c.classification] = (classificationCounts[c.classification] || 0) + 1;
-      }
-
-      res.json({
+      const payload = {
         kpis: {
-          totalLeads: leadCounts.totalLeads,
-          researchedLeads: leadCounts.researchedLeads,
+          totalLeads: light.totalLeads,
+          researchedLeads: light.researchedLeads,
           totalCampaigns: campaigns.length,
           activeCampaigns: campaigns.filter((c) => c.status === 'active').length,
           emailsSent,
@@ -536,7 +579,7 @@ async function startServer() {
           meetingsRequested,
           activeMailboxes: mailboxes.filter((m) => m.is_enabled).length,
           totalMailboxes: mailboxes.length,
-          scheduledEmails: scheduled.filter((s) => s.status === 'pending').length,
+          scheduledEmails: scheduledSlim.filter((s) => s.status === 'pending').length,
         },
         dailyChart: Array.from(dayBuckets.values()),
         campaignBreakdown,
@@ -549,11 +592,14 @@ async function startServer() {
         systemHealth: {
           databaseDriver: getDatabaseStatus().driver,
           wsClients: getConnectedClientCount(orgId),
-          geminiConfigured: await hasAvailableGeminiKey(orgId),
+          geminiConfigured,
           pendingJobs: jobs.filter((j) => j.status === 'pending' || j.status === 'running').length,
           failedJobs: jobs.filter((j) => j.status === 'failed').length,
         },
-      });
+      };
+
+      overviewCache.set(orgId, { ts: Date.now(), data: payload });
+      res.json(payload);
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load analytics.' });
     }
@@ -1801,39 +1847,24 @@ async function startServer() {
   app.get('/api/campaigns', requireAuth, async (req: AuthedRequest, res) => {
     try {
       const orgId = req.user!.organization_id;
-      const [campaigns, scheduledEmails, conversations] = await Promise.all([
-        db.listCampaigns(orgId),
-        db.listScheduledEmails(orgId),
-        db.listConversations(orgId),
-      ]);
-      const enriched = await Promise.all(
-        campaigns.map(async (c) => {
-          const leads = await db.listCampaignLeads(orgId, c.id);
-          const campScheduled = scheduledEmails.filter((se) => se.campaign_id === c.id);
-          const sent = campScheduled.filter((se) => se.status === 'sent').length;
-          const pending = campScheduled.filter((se) => se.status === 'pending' || se.status === 'processing').length;
-          const failed = campScheduled.filter((se) => se.status === 'failed').length;
-          const completed = leads.filter((cl) => cl.status === 'completed').length;
-          const campConvs = conversations.filter(
-            (cv) => cv.campaign_id === c.id && !['Bounce', 'Out of office'].includes(cv.classification)
-          );
-          const replies = campConvs.length;
-          const positive = campConvs.filter((cv) =>
-            ['Interested', 'Positive', 'Meeting request'].includes(cv.classification)
-          ).length;
-          return {
-            ...c,
-            leads_count: leads.length,
-            sent_count: sent,
-            pending_count: pending,
-            failed_count: failed,
-            completed_count: completed,
-            replies_count: replies,
-            positive_count: positive,
-          };
-        })
-      );
-      res.json({ campaigns: enriched });
+      const pageParam = req.query.page !== undefined ? Number(req.query.page) : undefined;
+      const pageSizeParam = req.query.pageSize !== undefined ? Number(req.query.pageSize) : undefined;
+      const archivedParam =
+        req.query.archived === 'only' || req.query.archived === 'all' || req.query.archived === 'exclude'
+          ? (req.query.archived as 'only' | 'all' | 'exclude')
+          : undefined;
+      const sortDirParam = req.query.sortDir === 'asc' ? 'asc' : req.query.sortDir === 'desc' ? 'desc' : undefined;
+
+      const result = await db.getCampaignsPaginated(orgId, {
+        status: req.query.status ? String(req.query.status) : undefined,
+        search: req.query.search ? String(req.query.search) : undefined,
+        archived: archivedParam,
+        sortBy: req.query.sortBy ? String(req.query.sortBy) : undefined,
+        sortDir: sortDirParam,
+        page: Number.isFinite(pageParam) ? pageParam : undefined,
+        pageSize: Number.isFinite(pageSizeParam) ? pageSizeParam : undefined,
+      });
+      res.json(result);
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to list campaigns.' });
     }
@@ -1854,14 +1885,19 @@ async function startServer() {
         return;
       }
 
-      if (Array.isArray(body.mailbox_ids) && body.mailbox_ids.length > 0) {
-        const orgMailboxes = await db.listMailboxes(orgId);
-        const ownedSet = new Set(orgMailboxes.map((m) => m.id));
-        const hasInvalid = body.mailbox_ids.some((id) => !ownedSet.has(String(id)));
-        if (hasInvalid) {
-          res.status(400).json({ error: 'One or more assigned mailboxes do not belong to your organization.' });
-          return;
-        }
+      const orgMailboxes = await db.listMailboxes(orgId);
+      const ownedSet = new Set(orgMailboxes.map((m) => m.id));
+      let requestedMailboxes = Array.isArray(body.mailbox_ids) ? body.mailbox_ids.map(String) : undefined;
+      if (requestedMailboxes && requestedMailboxes.some((id) => !ownedSet.has(id))) {
+        res.status(400).json({ error: 'One or more assigned mailboxes do not belong to your organization.' });
+        return;
+      }
+
+      const campaignMode = body.campaign_mode === 'fast' ? 'fast' : 'standard';
+      if (campaignMode === 'fast' && (!requestedMailboxes || requestedMailboxes.length === 0)) {
+        requestedMailboxes = orgMailboxes
+          .filter((m) => m.is_enabled && m.health_status !== 'disabled' && m.health_status !== 'error')
+          .map((m) => m.id);
       }
 
       const startTime = typeof body.start_time === 'string' ? body.start_time.trim() : '08:30';
@@ -1887,6 +1923,7 @@ async function startServer() {
             typeof body.status === 'string' && ['draft', 'active', 'paused'].includes(body.status)
               ? (body.status as 'draft' | 'active' | 'paused')
               : 'draft',
+          campaign_mode: campaignMode,
           target_audience: typeof body.target_audience === 'string' ? body.target_audience : undefined,
           selected_services: Array.isArray(body.selected_services) ? body.selected_services.map(String) : undefined,
           daily_limit: body.daily_limit !== undefined ? Math.max(1, Number(body.daily_limit)) : undefined,
@@ -1894,7 +1931,7 @@ async function startServer() {
           start_time: startTime,
           end_time: endTime,
           timezone: typeof body.timezone === 'string' ? body.timezone.trim() : undefined,
-          mailbox_ids: Array.isArray(body.mailbox_ids) ? body.mailbox_ids.map(String) : undefined,
+          mailbox_ids: requestedMailboxes,
           track_opens: body.track_opens !== undefined ? Boolean(body.track_opens) : undefined,
           auto_reply_policy:
             body.auto_reply_policy === 'notify_only' || body.auto_reply_policy === 'manual_approval'
@@ -1915,18 +1952,35 @@ async function startServer() {
         },
         sequences
       );
+
+      // Optional initial lead enrollment (used by Fast Campaign wizard or direct creation with leads/list)
+      const directLeadIds = Array.isArray(body.leadIds) ? body.leadIds.map(String).filter(Boolean) : [];
+      const leadListId = typeof body.leadListId === 'string' ? body.leadListId.trim() : '';
+      let targetLeadIds = directLeadIds;
+      if (leadListId) {
+        const listMemberIds = await db.listLeadListMemberIds(orgId, leadListId);
+        targetLeadIds = Array.from(new Set([...targetLeadIds, ...listMemberIds]));
+      }
+
+      let enrollmentResult: Awaited<ReturnType<typeof enrollLeadsIntoCampaignWithDedup>> | null = null;
+      if (targetLeadIds.length > 0) {
+        enrollmentResult = await enrollLeadsIntoCampaignWithDedup(orgId, campaign.id, targetLeadIds);
+      } else if (campaign.status === 'active') {
+        await launchCampaignLeads(orgId, campaign.id);
+      }
+
       const log = await db.logActivity({
         organization_id: orgId,
         actor_id: req.user!.id,
         entity_type: 'campaign',
         entity_id: campaign.id,
-        action: 'campaign_created',
-        summary: `Created campaign "${campaign.name}"`,
+        action: campaignMode === 'fast' ? 'fast_campaign_created' : 'campaign_created',
+        summary: `Created ${campaignMode === 'fast' ? 'Fast Campaign' : 'campaign'} "${campaign.name}"${enrollmentResult ? ` (${enrollmentResult.added} leads enrolled)` : ''}`,
         level: 'info',
       });
       broadcastToOrg(orgId, 'campaign:updated', campaign);
       broadcastToOrg(orgId, 'activity:logged', log);
-      res.status(201).json({ campaign });
+      res.status(201).json({ campaign, enrollmentResult });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to create campaign.' });
     }
@@ -1940,25 +1994,52 @@ async function startServer() {
         res.status(404).json({ error: 'Campaign not found.' });
         return;
       }
-      const [sequences, campaignLeads, scheduledEmails, metrics, activityLogs, hasSentEmails] = await Promise.all([
-        db.listCampaignSequences(orgId, campaign.id),
-        db.listCampaignLeads(orgId, campaign.id),
-        db.listScheduledEmails(orgId, campaign.id),
-        db.getCampaignDashboardMetrics(orgId, campaign.id),
-        db.listActivityLogsForCampaign(orgId, campaign.id, 80),
-        db.hasSentEmailsForCampaign(orgId, campaign.id),
-      ]);
+
+      const summaryOnly = req.query.summary === '1' || req.query.includeLeads === '0';
+      const [sequences, campaignLeads, scheduledEmails, mailboxes, allConversations, activityLogs, hasSentEmails] =
+        await Promise.all([
+          db.listCampaignSequences(orgId, campaign.id),
+          db.listCampaignLeads(orgId, campaign.id),
+          db.listScheduledEmails(orgId, campaign.id),
+          db.listMailboxes(orgId),
+          db.listConversations(orgId),
+          db.listActivityLogsForCampaign(orgId, campaign.id, 80),
+          db.hasSentEmailsForCampaign(orgId, campaign.id),
+        ]);
 
       const neededLeadIds = Array.from(new Set(campaignLeads.map((cl) => cl.lead_id).filter(Boolean)));
       const campaignLeadRows = await db.listLeadsByIds(orgId, neededLeadIds);
+
+      const metrics = await db.getCampaignDashboardMetrics(orgId, campaign.id, new Date(), {
+        campaign,
+        campaignLeads,
+        scheduled: scheduledEmails,
+        mailboxes,
+        conversations: allConversations.filter((c) => c.campaign_id === campaign.id),
+        leads: campaignLeadRows,
+      });
+
+      if (summaryOnly) {
+        res.json({
+          campaign,
+          sequences,
+          metrics,
+          activityLogs,
+          hasSentEmails,
+        });
+        return;
+      }
+
       const leadMap = new Map(campaignLeadRows.map((l) => [l.id, l]));
-      const enrichedLeads = await Promise.all(
-        campaignLeads.map(async (cl) => ({
-          ...cl,
-          lead: leadMap.get(cl.lead_id) || null,
-          variations: await db.listEmailVariations(orgId, cl.id),
-        }))
+      const varMap = await db.listEmailVariationsByCampaignLeadIds(
+        orgId,
+        campaignLeads.map((cl) => cl.id)
       );
+      const enrichedLeads = campaignLeads.map((cl) => ({
+        ...cl,
+        lead: leadMap.get(cl.lead_id) || null,
+        variations: varMap.get(cl.id) || [],
+      }));
 
       res.json({
         campaign,
@@ -1971,6 +2052,67 @@ async function startServer() {
       });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load campaign detail.' });
+    }
+  });
+
+  app.get('/api/campaigns/:id/leads', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const campaignId = String(req.params.id);
+      const campaign = await db.getCampaign(orgId, campaignId);
+      if (!campaign) {
+        res.status(404).json({ error: 'Campaign not found.' });
+        return;
+      }
+      const data = await db.queryCampaignLeadsPaginated(orgId, campaignId, {
+        page: req.query.page ? Number(req.query.page) : 1,
+        pageSize: req.query.pageSize ? Number(req.query.pageSize) : 25,
+        search: req.query.search ? String(req.query.search) : '',
+        stageFilter: req.query.stageFilter ? String(req.query.stageFilter) : 'all',
+        researchFilter: req.query.researchFilter ? String(req.query.researchFilter) : 'all',
+        replyFilter: req.query.replyFilter ? String(req.query.replyFilter) : 'all',
+      });
+      res.json(data);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load campaign leads.' });
+    }
+  });
+
+  app.get('/api/campaigns/:id/queue', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const campaignId = String(req.params.id);
+      const campaign = await db.getCampaign(orgId, campaignId);
+      if (!campaign) {
+        res.status(404).json({ error: 'Campaign not found.' });
+        return;
+      }
+      const data = await db.queryCampaignScheduledEmailsPaginated(orgId, campaignId, {
+        page: req.query.page ? Number(req.query.page) : 1,
+        pageSize: req.query.pageSize ? Number(req.query.pageSize) : 25,
+        statusFilter: req.query.statusFilter ? String(req.query.statusFilter) : 'all',
+        search: req.query.search ? String(req.query.search) : '',
+      });
+      res.json(data);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load campaign queue.' });
+    }
+  });
+
+  app.get('/api/campaigns/:id/activity', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const campaignId = String(req.params.id);
+      const campaign = await db.getCampaign(orgId, campaignId);
+      if (!campaign) {
+        res.status(404).json({ error: 'Campaign not found.' });
+        return;
+      }
+      const limit = Math.max(10, Math.min(200, Number(req.query.limit || 80)));
+      const activityLogs = await db.listActivityLogsForCampaign(orgId, campaignId, limit);
+      res.json({ activityLogs });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load campaign activity.' });
     }
   });
 
@@ -2020,6 +2162,13 @@ async function startServer() {
       const existing = await db.getCampaign(orgId, campaignId);
       if (!existing) {
         res.status(404).json({ error: 'Campaign not found.' });
+        return;
+      }
+      if (existing.archived_at) {
+        res.status(409).json({
+          error: 'Archived campaigns must be restored before changing settings or status.',
+          code: 'CAMPAIGN_ARCHIVED',
+        });
         return;
       }
 
@@ -2178,16 +2327,89 @@ async function startServer() {
     try {
       const orgId = req.user!.organization_id;
       const campaignId = String(req.params.id);
-      await db.cancelPendingJobsForCampaign(orgId, campaignId);
-      const ok = await db.deleteCampaign(orgId, campaignId);
-      if (!ok) {
+      const permanent = String(req.query.permanent || '').toLowerCase() === 'true';
+
+      const existing = await db.getCampaign(orgId, campaignId);
+      if (!existing) {
         res.status(404).json({ error: 'Campaign not found.' });
         return;
       }
-      broadcastToOrg(orgId, 'campaign:deleted', { campaignId });
-      res.json({ ok: true });
+
+      if (permanent) {
+        const body = (req.body || {}) as { confirmPermanent?: boolean };
+        if (body.confirmPermanent !== true) {
+          res.status(400).json({
+            error: 'Permanent deletion requires explicit confirmation (confirmPermanent: true).',
+            code: 'CONFIRM_PERMANENT_REQUIRED',
+          });
+          return;
+        }
+        const ok = await db.permanentlyDeleteCampaign(orgId, campaignId);
+        if (!ok) {
+          res.status(404).json({ error: 'Campaign not found.' });
+          return;
+        }
+        const log = await db.logActivity({
+          organization_id: orgId,
+          actor_id: req.user!.id,
+          entity_type: 'campaign',
+          entity_id: campaignId,
+          action: 'campaign_permanently_deleted',
+          summary: `Permanently deleted campaign "${existing.name}" (leads, mailboxes, users, and inbox threads preserved)`,
+          level: 'warning',
+        });
+        broadcastToOrg(orgId, 'campaign:deleted', { campaignId, mode: 'permanent' });
+        broadcastToOrg(orgId, 'activity:logged', log);
+        res.json({ ok: true, mode: 'permanent', campaignId });
+        return;
+      }
+
+      const archived = await db.archiveCampaign(orgId, campaignId, req.user!.id);
+      if (!archived) {
+        res.status(404).json({ error: 'Campaign not found.' });
+        return;
+      }
+      const log = await db.logActivity({
+        organization_id: orgId,
+        actor_id: req.user!.id,
+        entity_type: 'campaign',
+        entity_id: campaignId,
+        action: 'campaign_archived',
+        summary: `Archived campaign "${archived.name}" (campaign history & email records preserved)`,
+        level: 'info',
+      });
+      broadcastToOrg(orgId, 'campaign:deleted', { campaignId, mode: 'archived', campaign: archived });
+      broadcastToOrg(orgId, 'campaign:updated', archived);
+      broadcastToOrg(orgId, 'activity:logged', log);
+      res.json({ ok: true, mode: 'archived', campaign: archived });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to delete campaign.' });
+    }
+  });
+
+  app.post('/api/campaigns/:id/restore', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const campaignId = String(req.params.id);
+      const restored = await db.restoreCampaign(orgId, campaignId);
+      if (!restored) {
+        res.status(404).json({ error: 'Campaign not found.' });
+        return;
+      }
+      const log = await db.logActivity({
+        organization_id: orgId,
+        actor_id: req.user!.id,
+        entity_type: 'campaign',
+        entity_id: campaignId,
+        action: 'campaign_restored',
+        summary: `Restored archived campaign "${restored.name}" (status: ${restored.status})`,
+        level: 'info',
+      });
+      broadcastToOrg(orgId, 'campaign:updated', restored);
+      broadcastToOrg(orgId, 'activity:logged', log);
+      res.json({ ok: true, campaign: restored });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to restore campaign.' });
     }
   });
 
@@ -2231,14 +2453,23 @@ async function startServer() {
     try {
       const orgId = req.user!.organization_id;
       const campaignId = String(req.params.id);
-      const { leadIds } = req.body as { leadIds?: string[] };
-      if (!Array.isArray(leadIds) || leadIds.length === 0) {
-        res.status(400).json({ error: 'Select at least one lead.' });
-        return;
-      }
+      const { leadIds, leadListId, selectAllMatching, search, statusFilter, tag, listId } = req.body as {
+        leadIds?: string[];
+        leadListId?: string;
+        selectAllMatching?: boolean;
+        search?: string;
+        statusFilter?: string;
+        tag?: string;
+        listId?: string;
+      };
+
       const campaign = await db.getCampaign(orgId, campaignId);
       if (!campaign) {
         res.status(404).json({ error: 'Campaign not found.' });
+        return;
+      }
+      if (campaign.archived_at) {
+        res.status(409).json({ error: 'Restore this archived campaign before enrolling leads.' });
         return;
       }
       if (campaign.status === 'stopped') {
@@ -2246,8 +2477,38 @@ async function startServer() {
         return;
       }
 
-      const result = await enrollLeadsIntoCampaignWithDedup(orgId, campaignId, leadIds.map(String));
+      let targetIds = Array.isArray(leadIds) ? leadIds.map(String).filter(Boolean) : [];
+      if (leadListId) {
+        const listMembers = await db.listLeadListMemberIds(orgId, leadListId);
+        targetIds = Array.from(new Set([...targetIds, ...listMembers]));
+      }
+      if (selectAllMatching) {
+        const matchedIds = await db.listMatchingLeadIds(orgId, {
+          search: search || '',
+          statusFilter: (statusFilter as 'all') || 'all',
+          tag: tag || '',
+          listId: listId || '',
+        });
+        targetIds = Array.from(new Set([...targetIds, ...matchedIds]));
+      }
+
+      if (targetIds.length === 0) {
+        res.status(400).json({ error: 'Select at least one lead.' });
+        return;
+      }
+
+      const result = await enrollLeadsIntoCampaignWithDedup(orgId, campaignId, targetIds);
+      const log = await db.logActivity({
+        organization_id: orgId,
+        actor_id: req.user!.id,
+        entity_type: 'campaign',
+        entity_id: campaignId,
+        action: 'campaign_leads_added',
+        summary: `Enrolled ${result.added} lead(s) into "${campaign.name}"`,
+        level: 'info',
+      });
       broadcastToOrg(orgId, 'campaign:updated', { campaignId });
+      broadcastToOrg(orgId, 'activity:logged', log);
       res.json(result);
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to enroll leads.' });
@@ -2319,6 +2580,30 @@ async function startServer() {
       res.json({ ok: true, removed: result.removed });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Bulk removal failed.' });
+    }
+  });
+
+  app.post('/api/campaigns/:id/retry-failed', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const campaignId = String(req.params.id);
+      const result = await retryAllFailedInCampaign(orgId, campaignId);
+      const log = await db.logActivity({
+        organization_id: orgId,
+        actor_id: req.user!.id,
+        entity_type: 'campaign',
+        entity_id: campaignId,
+        action: 'campaign_failed_retried',
+        summary: `Retried ${result.retriedEmails} failed email(s) and ${result.retriedLeads} lead(s)`,
+        level: result.errors.length > 0 ? 'warning' : 'info',
+      });
+      broadcastToOrg(orgId, 'campaign:updated', { campaignId });
+      broadcastToOrg(orgId, 'activity:logged', log);
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Retry all failed operations failed.';
+      const code = msg.includes('not found') ? 404 : msg.includes('stopped') || msg.includes('Archived') ? 409 : 500;
+      res.status(code).json({ error: msg });
     }
   });
 
