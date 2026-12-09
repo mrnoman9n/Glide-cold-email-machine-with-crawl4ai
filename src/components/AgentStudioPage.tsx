@@ -87,16 +87,20 @@ export function AgentStudioPage() {
   const [banner, setBanner] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
 
   const load = async (keepSelected?: string) => {
-    const [res, kRes] = await Promise.all([
-      apiFetch<{ agents: AgentWithConfig[] }>('/api/agents'),
-      apiFetch<GeminiKeysResponse>('/api/gemini-keys'),
-    ]);
-    setAgents(res.agents);
-    setKeysInfo(kRes);
-    const chosen = res.agents.find((a) => a.id === (keepSelected || activeId)) || res.agents[0];
-    if (chosen) {
-      setActiveId(chosen.id);
-      syncForm(chosen);
+    try {
+      const [res, kRes] = await Promise.all([
+        apiFetch<{ agents: AgentWithConfig[] }>('/api/agents'),
+        apiFetch<GeminiKeysResponse>('/api/gemini-keys'),
+      ]);
+      setAgents(res.agents);
+      setKeysInfo(kRes);
+      const chosen = res.agents.find((a) => a.id === (keepSelected || activeId)) || res.agents[0];
+      if (chosen) {
+        setActiveId(chosen.id);
+        syncForm(chosen);
+      }
+    } catch (err) {
+      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Failed to load AI agents.' });
     }
   };
 

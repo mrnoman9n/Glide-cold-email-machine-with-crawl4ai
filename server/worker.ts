@@ -719,9 +719,13 @@ export async function processDueEmails(now: Date = new Date()): Promise<number> 
 
       // Check 3: Approval & auto-send gate
       if (emailRow.approval_status !== 'approved' || (!campaign.auto_send && emailRow.approved_by !== 'manual')) {
+        const holdUntil = new Date(now.getTime() + 15 * 60_000).toISOString();
         await db.updateScheduledEmail(emailRow.id, {
           status: 'pending',
-          scheduled_for_utc: new Date(now.getTime() + 15 * 60_000).toISOString(),
+          scheduled_for_utc: holdUntil,
+        });
+        await db.updateCampaignLead(emailRow.organization_id, campLead.id, {
+          next_send_at: holdUntil,
         });
         continue;
       }
@@ -764,6 +768,10 @@ export async function processDueEmails(now: Date = new Date()): Promise<number> 
           scheduled_for_utc: tomorrowSlot.scheduledForUtc,
           last_error: `Rescheduled: campaign daily limit (${campaign.daily_limit}) reached today.`,
         });
+        await db.updateCampaignLead(emailRow.organization_id, campLead.id, {
+          assigned_mailbox_id: tomorrowSlot.mailboxId,
+          next_send_at: tomorrowSlot.scheduledForUtc,
+        });
         continue;
       }
 
@@ -779,6 +787,9 @@ export async function processDueEmails(now: Date = new Date()): Promise<number> 
           3
         );
         await db.updateScheduledEmail(emailRow.id, { status: 'pending', scheduled_for_utc: nextSlot });
+        await db.updateCampaignLead(emailRow.organization_id, campLead.id, {
+          next_send_at: nextSlot,
+        });
         continue;
       }
 
@@ -814,6 +825,10 @@ export async function processDueEmails(now: Date = new Date()): Promise<number> 
           mailbox_id: nextCapSlot.mailboxId,
           scheduled_for_utc: nextCapSlot.scheduledForUtc,
           last_error: 'Rescheduled: all eligible mailboxes reached daily capacity today.',
+        });
+        await db.updateCampaignLead(emailRow.organization_id, campLead.id, {
+          assigned_mailbox_id: nextCapSlot.mailboxId,
+          next_send_at: nextCapSlot.scheduledForUtc,
         });
         continue;
       }
@@ -971,6 +986,21 @@ export async function processDueEmails(now: Date = new Date()): Promise<number> 
         next_retry_at: shouldRetry ? nextUtc : null,
         last_error: msg,
       });
+
+      if (emailRow.campaign_lead_id) {
+        if (shouldRetry) {
+          await db.updateCampaignLead(emailRow.organization_id, emailRow.campaign_lead_id, {
+            next_send_at: nextUtc,
+          });
+        } else {
+          await db.updateCampaignLead(emailRow.organization_id, emailRow.campaign_lead_id, {
+            status: 'needs_attention',
+            attention_reason: `Email delivery failed after 3 attempts: ${msg}`.slice(0, 240),
+            next_send_at: null,
+          });
+          await checkCampaignCompletion(emailRow.organization_id, emailRow.campaign_id);
+        }
+      }
 
       await db.recordEmailEvent({
         organization_id: emailRow.organization_id,

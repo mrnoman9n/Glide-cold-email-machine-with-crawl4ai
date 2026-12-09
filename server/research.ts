@@ -997,7 +997,7 @@ export async function researchLeadWebsiteWithMeta(
       {
         contextBudgetOverride: options?.contextBudgetOverride,
         onProviderAttempt: options?.onProviderAttempt,
-        allowPartialFallback: true,
+        allowPartialFallback: options?.allowPartialFallback ?? !options?.managedByQueue,
         researchDepth,
         rawContentForSignals: rawCombinedMarkdown,
       }

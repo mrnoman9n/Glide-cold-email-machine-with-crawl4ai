@@ -35,39 +35,54 @@ export function InboxPage({ refreshSignal }: InboxPageProps) {
   const [banner, setBanner] = useState<string | null>(null);
 
   const loadConversations = async () => {
-    const res = await apiFetch<{ conversations: Conversation[] }>('/api/inbox/conversations');
-    setConversations(res.conversations);
-    if (!selectedId && res.conversations.length > 0) {
-      setSelectedId(res.conversations[0].id);
+    try {
+      const res = await apiFetch<{ conversations: Conversation[] }>('/api/inbox/conversations');
+      setConversations(res.conversations);
+      if (!selectedId && res.conversations.length > 0) {
+        setSelectedId(res.conversations[0].id);
+      }
+    } catch (err) {
+      setBanner(err instanceof Error ? err.message : 'Failed to load inbox conversations.');
     }
   };
 
-  const loadThread = async (id: string) => {
-    const res = await apiFetch<{
-      conversation: Conversation;
-      messages: Message[];
-      lead: Lead | null;
-      research: LeadResearch | null;
-    }>(`/api/inbox/conversations/${id}`);
-    setThread(res);
-    if (!res.conversation.is_read) {
-      await apiFetch(`/api/inbox/conversations/${id}`, {
-        method: 'PATCH',
-        body: JSON.stringify({ is_read: true }),
-      });
-      setConversations((prev) => prev.map((c) => (c.id === id ? { ...c, is_read: true } : c)));
+  const loadThread = async (id: string, autoMarkRead = false) => {
+    try {
+      const res = await apiFetch<{
+        conversation: Conversation;
+        messages: Message[];
+        lead: Lead | null;
+        research: LeadResearch | null;
+      }>(`/api/inbox/conversations/${id}`);
+      if (autoMarkRead && !res.conversation.is_read) {
+        await apiFetch(`/api/inbox/conversations/${id}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ is_read: true }),
+        });
+        res.conversation.is_read = true;
+        setConversations((prev) => prev.map((c) => (c.id === id ? { ...c, is_read: true } : c)));
+      }
+      setThread(res);
+    } catch (err) {
+      setBanner(err instanceof Error ? err.message : 'Failed to load thread.');
     }
   };
 
   useEffect(() => {
-    loadConversations().catch(() => {});
+    loadConversations();
   }, [refreshSignal]);
 
   useEffect(() => {
     if (selectedId) {
-      loadThread(selectedId).catch(() => {});
+      loadThread(selectedId, true);
     }
-  }, [selectedId, refreshSignal]);
+  }, [selectedId]);
+
+  useEffect(() => {
+    if (selectedId && refreshSignal > 0) {
+      loadThread(selectedId, false);
+    }
+  }, [refreshSignal]);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -146,12 +161,48 @@ export function InboxPage({ refreshSignal }: InboxPageProps) {
     }
   };
 
+  const toggleRead = async (conv: Conversation) => {
+    setBanner(null);
+    const nextRead = !conv.is_read;
+    try {
+      await apiFetch(`/api/inbox/conversations/${conv.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ is_read: nextRead }),
+      });
+      setConversations((prev) => prev.map((c) => (c.id === conv.id ? { ...c, is_read: nextRead } : c)));
+      setThread((prev) =>
+        prev && prev.conversation.id === conv.id
+          ? { ...prev, conversation: { ...prev.conversation, is_read: nextRead } }
+          : prev
+      );
+    } catch (err) {
+      setBanner(err instanceof Error ? err.message : 'Failed to update read status.');
+    }
+  };
+
   const toggleArchive = async (conv: Conversation) => {
-    await apiFetch(`/api/inbox/conversations/${conv.id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ is_archived: !conv.is_archived }),
-    });
-    await loadConversations();
+    setBanner(null);
+    const nextArchived = !conv.is_archived;
+    try {
+      await apiFetch(`/api/inbox/conversations/${conv.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ is_archived: nextArchived }),
+      });
+      setConversations((prev) => prev.map((c) => (c.id === conv.id ? { ...c, is_archived: nextArchived } : c)));
+      setThread((prev) => {
+        if (!prev || prev.conversation.id !== conv.id) return prev;
+        if ((nextArchived && filter !== 'Archived') || (!nextArchived && filter === 'Archived')) {
+          return null;
+        }
+        return { ...prev, conversation: { ...prev.conversation, is_archived: nextArchived } };
+      });
+      if ((nextArchived && filter !== 'Archived') || (!nextArchived && filter === 'Archived')) {
+        setSelectedId(null);
+      }
+      await loadConversations();
+    } catch (err) {
+      setBanner(err instanceof Error ? err.message : 'Failed to archive conversation.');
+    }
   };
 
   return (
@@ -276,14 +327,9 @@ export function InboxPage({ refreshSignal }: InboxPageProps) {
                 </div>
                 <div className="flex items-center gap-2 shrink-0">
                   <button
-                    onClick={() =>
-                      apiFetch(`/api/inbox/conversations/${thread.conversation.id}`, {
-                        method: 'PATCH',
-                        body: JSON.stringify({ is_read: !thread.conversation.is_read }),
-                      }).then(() => loadConversations())
-                    }
+                    onClick={() => toggleRead(thread.conversation)}
                     className="p-1.5 text-slate-400 hover:text-white"
-                    title="Toggle Read"
+                    title={thread.conversation.is_read ? 'Mark as Unread' : 'Mark as Read'}
                   >
                     <MailOpen className="w-4 h-4" />
                   </button>

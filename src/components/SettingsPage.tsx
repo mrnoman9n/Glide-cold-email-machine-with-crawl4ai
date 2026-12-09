@@ -405,24 +405,32 @@ export function SettingsPage() {
 
   const handleVerifySupabase = async () => {
     setBanner(null);
-    const res = await apiFetch<{ connected: boolean; driver: string; message: string }>('/api/settings/supabase', {
-      method: 'POST',
-      body: JSON.stringify({
-        supabaseUrl: supabaseUrl.trim() || undefined,
-        supabaseSecretKey: supabaseSecret.trim() || undefined,
-      }),
-    });
-    setSupabaseSecret('');
-    await load();
-    setBanner({ type: res.connected ? 'ok' : 'err', text: res.message });
+    try {
+      const res = await apiFetch<{ connected: boolean; driver: string; message: string }>('/api/settings/supabase', {
+        method: 'POST',
+        body: JSON.stringify({
+          supabaseUrl: supabaseUrl.trim() || undefined,
+          supabaseSecretKey: supabaseSecret.trim() || undefined,
+        }),
+      });
+      setSupabaseSecret('');
+      await load();
+      setBanner({ type: res.connected ? 'ok' : 'err', text: res.message });
+    } catch (err) {
+      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Supabase verification failed.' });
+    }
   };
 
   const handleLoadSchema = async () => {
-    if (!schemaSql) {
-      const res = await apiFetch<{ sql: string }>('/api/settings/supabase-schema');
-      setSchemaSql(res.sql);
+    try {
+      if (!schemaSql) {
+        const res = await apiFetch<{ sql: string }>('/api/settings/supabase-schema');
+        setSchemaSql(res.sql);
+      }
+      setShowSchema((v) => !v);
+    } catch (err) {
+      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Failed to load SQL schema.' });
     }
-    setShowSchema((v) => !v);
   };
 
   const handleCopySql = () => {

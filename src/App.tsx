@@ -221,6 +221,9 @@ export default function App() {
       setToast(`Worker processed ${res.jobsProcessed} job(s), sent ${res.emailsSent} email(s).`);
       setTimeout(() => setToast(null), 4000);
       setRefreshSignal((s) => s + 1);
+    } catch (err) {
+      setToast(err instanceof Error ? err.message : 'Worker tick failed.');
+      setTimeout(() => setToast(null), 5000);
     } finally {
       setRunningTick(false);
     }

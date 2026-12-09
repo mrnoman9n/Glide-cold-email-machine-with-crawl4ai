@@ -670,19 +670,36 @@ export async function checkResearchRateBudget(
       // Check if an explicit fallback or another enabled provider key can take over before declaring cooldown
       const fbModel = (runtime.fallbackModel || '').trim();
       if (fbModel && fbModel !== 'none' && fbModel !== runtime.model) {
+        const expectedFbProvider =
+          runtime.fallbackProvider && runtime.fallbackProvider !== 'auto'
+            ? normalizeProvider(runtime.fallbackProvider)
+            : inferProviderFromModel(fbModel);
         const fbResolved = await resolveCandidates(organizationId, {
           provider: runtime.fallbackProvider,
           model: fbModel,
           keyPoolMode: runtime.keyPoolMode,
           assignedKeyIds: runtime.assignedKeyIds,
         });
-        const fbProvider =
-          fbResolved.resolvedProvider ||
-          (runtime.fallbackProvider && runtime.fallbackProvider !== 'auto'
-            ? runtime.fallbackProvider
-            : inferProviderFromModel(fbModel) || 'groq');
-        const fbState = getRateStateForKey(organizationId, makeProviderScopeKey(fbProvider, fbModel));
-        hasAlternateAvailable = fbResolved.eligible.length > 0 && fbState.cooldownUntilMs <= now;
+        const fbProvider = fbResolved.resolvedProvider || expectedFbProvider || 'groq';
+        const fbExplicitlySupported = fbResolved.eligible.some(
+          (k) => k.defaultModel === fbModel || k.supportedModels.includes(fbModel)
+        );
+        const fbModelCompatibleWithProvider =
+          fbExplicitlySupported ||
+          !expectedFbProvider ||
+          fbProvider === expectedFbProvider ||
+          fbProvider === 'openrouter' ||
+          fbProvider === 'custom';
+        const primaryKeyIds = new Set(resolved.eligible.map((k) => k.id));
+        const fbHasIndependentPool =
+          fbProvider !== resolved.resolvedProvider ||
+          fbResolved.eligible.some((k) => !primaryKeyIds.has(k.id));
+        if (fbResolved.eligible.length > 0 && fbModelCompatibleWithProvider) {
+          const fbState = getRateStateForKey(organizationId, makeProviderScopeKey(fbProvider, fbModel));
+          if ((!approachingBudget || fbHasIndependentPool) && fbState.cooldownUntilMs <= now) {
+            hasAlternateAvailable = true;
+          }
+        }
       }
       if (!hasAlternateAvailable) {
         const altTargets = await discoverAlternateProviderTargets(organizationId, {
@@ -830,11 +847,20 @@ export async function reserveResearchTokenBudget(
     };
   }
   const runtime = await getAgentRuntime(organizationId, 'research').catch(() => null);
-  const resolvedProvider = runtime
-    ? runtime.provider && runtime.provider !== 'auto'
-      ? runtime.provider
-      : inferProviderFromModel(runtime.model) || 'gemini'
-    : 'groq';
+  let resolvedProvider: string = 'groq';
+  if (runtime) {
+    if (runtime.provider && runtime.provider !== 'auto') {
+      resolvedProvider = runtime.provider;
+    } else {
+      const resolvedPool = await resolveCandidates(organizationId, {
+        provider: runtime.provider,
+        model: runtime.model,
+        keyPoolMode: runtime.keyPoolMode,
+        assignedKeyIds: runtime.assignedKeyIds,
+      });
+      resolvedProvider = resolvedPool.resolvedProvider || inferProviderFromModel(runtime.model) || 'groq';
+    }
+  }
   const scopeKey = runtime ? makeProviderScopeKey(resolvedProvider, runtime.model) : ORG_FALLBACK_SCOPE;
   const settings = await db.getSettings(organizationId);
   const configuredOut = Math.max(250, settings.research_max_completion_tokens || 800);
@@ -1593,11 +1619,11 @@ export function validateResearchPayload(
       bottleneck_hypotheses,
       opportunities,
       personalization_angles,
-      recommended_framework: fwRaw as VariantCode,
+      recommended_framework,
       recommended_reason,
       verified_facts,
       unknown_fields,
-      confidence_score: Math.round(rawScore as number),
+      confidence_score: Math.round(confidence_score),
       supporting_evidence: optStrArray('supporting_evidence'),
       contradictions: optStrArray('contradictions'),
       business_profile,

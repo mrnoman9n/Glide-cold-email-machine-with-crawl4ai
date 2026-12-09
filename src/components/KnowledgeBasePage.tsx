@@ -35,6 +35,8 @@ export function KnowledgeBasePage() {
     try {
       const res = await apiFetch<{ entries: KnowledgeEntry[] }>('/api/knowledge');
       setEntries(res.entries);
+    } catch (err) {
+      setBanner(err instanceof Error ? err.message : 'Failed to load knowledge base.');
     } finally {
       setLoading(false);
     }

@@ -239,6 +239,16 @@ export function LeadsPage({ lastEvent, wsStatus = 'disconnected' }: LeadsPagePro
   const fetchSeqRef = useRef(0);
   const silentRefetchTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const pumpInFlightRef = useRef(false);
+  const pendingResearchCountRef = useRef(0);
+  const activeLeadIdRef = useRef<string | null>(null);
+
+  useEffect(() => {
+    pendingResearchCountRef.current = (researchStats?.waiting || 0) + (researchStats?.retrying || 0);
+  }, [researchStats?.waiting, researchStats?.retrying]);
+
+  useEffect(() => {
+    activeLeadIdRef.current = activeLead?.id || null;
+  }, [activeLead?.id]);
 
   // Debounce search input without resetting page on initial mount or same value
   useEffect(() => {
@@ -256,13 +266,14 @@ export function LeadsPage({ lastEvent, wsStatus = 'disconnected' }: LeadsPagePro
       const cRes = await apiFetch<{ campaigns: Campaign[] }>('/api/campaigns');
       setCampaigns(cRes.campaigns);
       if (cRes.campaigns.length > 0) {
-        if (!assignCampaignId) setAssignCampaignId(cRes.campaigns[0].id);
-        if (!enrollListCampaignId) setEnrollListCampaignId(cRes.campaigns[0].id);
+        const firstId = cRes.campaigns[0].id;
+        setAssignCampaignId((prev) => prev || firstId);
+        setEnrollListCampaignId((prev) => prev || firstId);
       }
     } catch {
       // Non-fatal
     }
-  }, [assignCampaignId, enrollListCampaignId]);
+  }, []);
 
   const loadLeadLists = useCallback(async () => {
     try {
@@ -513,7 +524,7 @@ export function LeadsPage({ lastEvent, wsStatus = 'disconnected' }: LeadsPagePro
 
     const tick = async () => {
       try {
-        if (!pumpInFlightRef.current && (researchStats?.waiting || 0) + (researchStats?.retrying || 0) > 0) {
+        if (!pumpInFlightRef.current && pendingResearchCountRef.current > 0) {
           pumpInFlightRef.current = true;
           try {
             const pumped = await apiFetch<{ stats?: ResearchDashboardStats }>('/api/research/pump', {
@@ -528,8 +539,9 @@ export function LeadsPage({ lastEvent, wsStatus = 'disconnected' }: LeadsPagePro
           setResearchStats(stats);
         }
         await loadLeads(true);
-        if (activeLead?.id) {
-          await loadLeadDetail(activeLead.id, true);
+        const curLeadId = activeLeadIdRef.current;
+        if (curLeadId) {
+          await loadLeadDetail(curLeadId, true);
         }
       } catch {
         pumpInFlightRef.current = false;
@@ -539,7 +551,7 @@ export function LeadsPage({ lastEvent, wsStatus = 'disconnected' }: LeadsPagePro
     const intervalMs = wsStatus === 'connected' ? 4000 : 2500;
     const timer = setInterval(tick, intervalMs);
     return () => clearInterval(timer);
-  }, [hasActiveResearchWork, researchStats?.isPaused, researchStats?.waiting, researchStats?.retrying, wsStatus, loadLeads, activeLead?.id, loadLeadDetail]);
+  }, [hasActiveResearchWork, researchStats?.isPaused, wsStatus, loadLeads, loadLeadDetail]);
 
   const openLeadDrawer = async (lead: Lead, initialTab: LeadDrawerTab = 'overview') => {
     setActiveLead(lead);

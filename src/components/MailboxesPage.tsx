@@ -51,6 +51,8 @@ export function MailboxesPage({ refreshSignal }: MailboxesPageProps) {
     try {
       const res = await apiFetch<{ mailboxes: SafeMailbox[] }>('/api/mailboxes');
       setMailboxes(res.mailboxes);
+    } catch (err) {
+      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Failed to load mailboxes.' });
     } finally {
       setLoading(false);
     }
@@ -211,16 +213,27 @@ export function MailboxesPage({ refreshSignal }: MailboxesPageProps) {
   };
 
   const handleToggleEnabled = async (mb: SafeMailbox) => {
-    await apiFetch(`/api/mailboxes/${mb.id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ is_enabled: !mb.is_enabled }),
-    });
-    await load();
+    setBanner(null);
+    try {
+      await apiFetch(`/api/mailboxes/${mb.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ is_enabled: !mb.is_enabled }),
+      });
+      await load();
+    } catch (err) {
+      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Failed to update mailbox status.' });
+    }
   };
 
   const handleDelete = async (id: string) => {
-    await apiFetch(`/api/mailboxes/${id}`, { method: 'DELETE' });
-    await load();
+    setBanner(null);
+    try {
+      await apiFetch(`/api/mailboxes/${id}`, { method: 'DELETE' });
+      setBanner({ type: 'ok', text: 'Mailbox removed and detached from campaigns.' });
+      await load();
+    } catch (err) {
+      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Failed to delete mailbox.' });
+    }
   };
 
   return (

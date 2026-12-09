@@ -77,16 +77,26 @@ export function AnalyticsPage({ data }: { data: OverviewResponse | null }) {
   };
 
   const toggleRule = async (rule: LearningInsight) => {
-    const res = await apiFetch<{ insight: LearningInsight }>(`/api/learning/${rule.id}`, {
-      method: 'PATCH',
-      body: JSON.stringify({ is_active: !rule.is_active }),
-    });
-    setLearnedRules((prev) => prev.map((r) => (r.id === rule.id ? res.insight : r)));
+    setErrMsg('');
+    try {
+      const res = await apiFetch<{ insight: LearningInsight }>(`/api/learning/${rule.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({ is_active: !rule.is_active }),
+      });
+      setLearnedRules((prev) => prev.map((r) => (r.id === rule.id ? res.insight : r)));
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : 'Failed to update learning rule.');
+    }
   };
 
   const deleteRule = async (id: string) => {
-    await apiFetch(`/api/learning/${id}`, { method: 'DELETE' });
-    setLearnedRules((prev) => prev.filter((r) => r.id !== id));
+    setErrMsg('');
+    try {
+      await apiFetch(`/api/learning/${id}`, { method: 'DELETE' });
+      setLearnedRules((prev) => prev.filter((r) => r.id !== id));
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : 'Failed to delete learning rule.');
+    }
   };
 
   return (
@@ -552,12 +562,15 @@ export function SuppressionPage() {
   const [reason, setReason] = useState<'do_not_contact' | 'unsubscribe' | 'bounce' | 'manual'>('do_not_contact');
   const [notes, setNotes] = useState('');
   const [loading, setLoading] = useState(true);
+  const [errMsg, setErrMsg] = useState('');
 
   const load = async () => {
     setLoading(true);
     try {
       const res = await apiFetch<{ records: SuppressionRecord[] }>('/api/suppression');
       setRecords(res.records);
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : 'Failed to load suppression list.');
     } finally {
       setLoading(false);
     }
@@ -570,18 +583,28 @@ export function SuppressionPage() {
   const handleAdd = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!email.trim()) return;
-    await apiFetch('/api/suppression', {
-      method: 'POST',
-      body: JSON.stringify({ email, scope: 'global', reason, notes }),
-    });
-    setEmail('');
-    setNotes('');
-    await load();
+    setErrMsg('');
+    try {
+      await apiFetch('/api/suppression', {
+        method: 'POST',
+        body: JSON.stringify({ email, scope: 'global', reason, notes }),
+      });
+      setEmail('');
+      setNotes('');
+      await load();
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : 'Failed to add suppression record.');
+    }
   };
 
   const handleDelete = async (id: string) => {
-    await apiFetch(`/api/suppression/${id}`, { method: 'DELETE' });
-    await load();
+    setErrMsg('');
+    try {
+      await apiFetch(`/api/suppression/${id}`, { method: 'DELETE' });
+      await load();
+    } catch (err) {
+      setErrMsg(err instanceof Error ? err.message : 'Failed to remove suppression record.');
+    }
   };
 
   return (
@@ -592,6 +615,12 @@ export function SuppressionPage() {
           Centralized do-not-contact, bounce, and one-click unsubscribe ledger honoring CAN-SPAM, UK GDPR, and PECR.
         </p>
       </div>
+
+      {errMsg && (
+        <div className="text-xs px-4 py-2.5 rounded-lg border border-rose-500/30 bg-rose-950/30 text-rose-200">
+          {errMsg}
+        </div>
+      )}
 
       <form
         onSubmit={handleAdd}

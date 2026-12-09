@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   BarChart2,
@@ -196,6 +196,10 @@ export function CampaignsPage({ refreshSignal }: CampaignsPageProps) {
 
   // AI Copywriter & QC Inspector drawer
   const [inspectLead, setInspectLead] = useState<CampaignLeadDetail | null>(null);
+  const inspectLeadRef = useRef<CampaignLeadDetail | null>(null);
+  useEffect(() => {
+    inspectLeadRef.current = inspectLead;
+  }, [inspectLead]);
   const [inspectStep, setInspectStep] = useState(1);
   const [generatingCopy, setGeneratingCopy] = useState(false);
   const [retryingLeadId, setRetryingLeadId] = useState<string | null>(null);
@@ -258,8 +262,9 @@ export function CampaignsPage({ refreshSignal }: CampaignsPageProps) {
     try {
       const res = await apiFetch<CampaignDetailPayload>(`/api/campaigns/${id}`);
       setDetailData(res);
-      if (inspectLead) {
-        const refreshed = res.campaignLeads.find((cl) => cl.id === inspectLead.id);
+      const curInspect = inspectLeadRef.current;
+      if (curInspect) {
+        const refreshed = res.campaignLeads.find((cl) => cl.id === curInspect.id);
         if (refreshed) setInspectLead(refreshed);
       }
     } catch (err) {
@@ -270,7 +275,7 @@ export function CampaignsPage({ refreshSignal }: CampaignsPageProps) {
   };
 
   useEffect(() => {
-    loadList();
+    loadList(refreshSignal > 0);
     if (selectedCampaignId) loadDetail(selectedCampaignId);
   }, [refreshSignal]);
 
@@ -972,7 +977,7 @@ export function CampaignsPage({ refreshSignal }: CampaignsPageProps) {
                             <span>Pause</span>
                           </button>
                         )}
-                        {camp.status !== 'stopped' && (
+                        {camp.status !== 'stopped' && camp.status !== 'completed' && (
                           <button
                             onClick={() => setConfirmAction({ type: 'stop_campaign', campaign: camp })}
                             className="p-1.5 text-slate-400 hover:text-rose-400"

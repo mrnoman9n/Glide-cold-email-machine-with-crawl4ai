@@ -594,6 +594,7 @@ CREATE INDEX IF NOT EXISTS idx_leads_org_created ON leads (organization_id, crea
 CREATE INDEX IF NOT EXISTS idx_leads_org_research_created ON leads (organization_id, research_status, created_at DESC, id ASC);
 CREATE INDEX IF NOT EXISTS idx_research_jobs_claim ON research_jobs (organization_id, status, priority DESC, next_retry_at, created_at);
 CREATE INDEX IF NOT EXISTS idx_research_jobs_org_lead_status ON research_jobs (organization_id, lead_id, status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_research_jobs_org_lead_created ON research_jobs (organization_id, lead_id, created_at DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_research_jobs_active_dedupe ON research_jobs (organization_id, lead_id, research_version) WHERE status IN ('waiting', 'processing', 'retrying', 'paused');
 CREATE INDEX IF NOT EXISTS idx_scheduled_emails_due ON scheduled_emails (status, scheduled_for_utc);
 CREATE INDEX IF NOT EXISTS idx_scheduled_emails_org_lead_approval ON scheduled_emails (organization_id, lead_id, status, approval_status);

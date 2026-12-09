@@ -700,6 +700,7 @@ CREATE INDEX IF NOT EXISTS idx_leads_org_status ON leads (organization_id, resea
 CREATE INDEX IF NOT EXISTS idx_leads_org_research_created ON leads (organization_id, research_status, created_at DESC, id ASC);
 CREATE INDEX IF NOT EXISTS idx_research_jobs_claim ON research_jobs (organization_id, status, priority DESC, next_retry_at, created_at);
 CREATE INDEX IF NOT EXISTS idx_research_jobs_org_lead_status ON research_jobs (organization_id, lead_id, status, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_research_jobs_org_lead_created ON research_jobs (organization_id, lead_id, created_at DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_research_jobs_active_dedupe ON research_jobs (organization_id, lead_id, research_version) WHERE status IN ('waiting', 'processing', 'retrying', 'paused');
 CREATE INDEX IF NOT EXISTS idx_scheduled_emails_org_lead_approval ON scheduled_emails (organization_id, lead_id, status, approval_status);
 CREATE INDEX IF NOT EXISTS idx_email_variations_org_camplead ON email_variations (organization_id, campaign_lead_id);
@@ -1829,6 +1830,7 @@ export const db = {
         .maybeSingle();
       if (!data || !data.users) return null;
       const u = data.users as unknown as Record<string, unknown>;
+      if (u.is_active === false) return null;
       const org = u.organizations as { name?: string } | null;
       return {
         id: String(u.id),
@@ -2237,22 +2239,32 @@ export const db = {
 
   async updateLead(organizationId: string, leadId: string, patch: Partial<Lead>): Promise<Lead | null> {
     const now = nowIso();
-    const cleanPatch: Record<string, unknown> = { ...patch, updated_at: now };
-    delete cleanPatch.id;
-    delete cleanPatch.organization_id;
-    delete cleanPatch.created_at;
-    delete cleanPatch.research_job_status;
-    delete cleanPatch.research_priority;
-    delete cleanPatch.research_stage;
-    delete cleanPatch.research_progress_pct;
-    delete cleanPatch.research_attempts;
-    delete cleanPatch.research_max_attempts;
-    delete cleanPatch.research_last_attempt_at;
-    delete cleanPatch.research_provider_attempted;
-    delete cleanPatch.research_model_attempted;
-    delete cleanPatch.research_key_name;
-    delete cleanPatch.research_crawl_endpoint;
-    delete cleanPatch.research_crawl_status;
+    const allowedLeadFields: Array<keyof Lead> = [
+      'first_name',
+      'last_name',
+      'email',
+      'company_name',
+      'website',
+      'industry',
+      'location',
+      'country',
+      'timezone',
+      'phone',
+      'custom_notes',
+      'tags',
+      'research_version',
+      'research_error',
+      'last_researched_at',
+      'research_status',
+      'outreach_status',
+    ];
+    const cleanPatch: Record<string, unknown> = { updated_at: now };
+    const rawPatch = patch as Record<string, unknown>;
+    for (const key of allowedLeadFields) {
+      if (rawPatch[key] !== undefined) {
+        cleanPatch[key] = rawPatch[key];
+      }
+    }
     if (typeof cleanPatch.email === 'string') {
       cleanPatch.email = cleanPatch.email.trim().toLowerCase();
     }
@@ -2532,8 +2544,8 @@ export const db = {
     }
 
     if (tag) {
-      whereClauses.push('l.tags LIKE ?');
-      params.push(`%"${tag.replace(/[%_\\"]/g, '')}"%`);
+      whereClauses.push('json_valid(l.tags) AND EXISTS (SELECT 1 FROM json_each(l.tags) je WHERE je.value = ?)');
+      params.push(tag);
     }
 
     if (search) {
@@ -2556,19 +2568,25 @@ export const db = {
     const rows = sqlite
       .prepare(
         `SELECT l.*,
-          (SELECT rj.status FROM research_jobs rj WHERE rj.lead_id = l.id ORDER BY rj.created_at DESC LIMIT 1) AS research_job_status,
-          (SELECT rj.priority FROM research_jobs rj WHERE rj.lead_id = l.id ORDER BY rj.created_at DESC LIMIT 1) AS research_priority,
-          (SELECT rj.stage FROM research_jobs rj WHERE rj.lead_id = l.id ORDER BY rj.created_at DESC LIMIT 1) AS research_stage,
-          (SELECT rj.progress_pct FROM research_jobs rj WHERE rj.lead_id = l.id ORDER BY rj.created_at DESC LIMIT 1) AS research_progress_pct,
-          (SELECT rj.attempts FROM research_jobs rj WHERE rj.lead_id = l.id ORDER BY rj.created_at DESC LIMIT 1) AS research_attempts,
-          (SELECT rj.max_attempts FROM research_jobs rj WHERE rj.lead_id = l.id ORDER BY rj.created_at DESC LIMIT 1) AS research_max_attempts,
-          (SELECT rj.last_attempt_at FROM research_jobs rj WHERE rj.lead_id = l.id ORDER BY rj.created_at DESC LIMIT 1) AS research_last_attempt_at,
-          (SELECT COALESCE(NULLIF(rj.provider_used, ''), rj.provider_attempted) FROM research_jobs rj WHERE rj.lead_id = l.id ORDER BY rj.created_at DESC LIMIT 1) AS research_provider_attempted,
-          (SELECT COALESCE(NULLIF(rj.model_used, ''), rj.model_attempted) FROM research_jobs rj WHERE rj.lead_id = l.id ORDER BY rj.created_at DESC LIMIT 1) AS research_model_attempted,
-          (SELECT rj.key_name_used FROM research_jobs rj WHERE rj.lead_id = l.id ORDER BY rj.created_at DESC LIMIT 1) AS research_key_name,
-          (SELECT rj.crawl_endpoint_used FROM research_jobs rj WHERE rj.lead_id = l.id ORDER BY rj.created_at DESC LIMIT 1) AS research_crawl_endpoint,
-          (SELECT rj.crawl_status FROM research_jobs rj WHERE rj.lead_id = l.id ORDER BY rj.created_at DESC LIMIT 1) AS research_crawl_status
+          rj.status AS research_job_status,
+          rj.priority AS research_priority,
+          rj.stage AS research_stage,
+          rj.progress_pct AS research_progress_pct,
+          rj.attempts AS research_attempts,
+          rj.max_attempts AS research_max_attempts,
+          rj.last_attempt_at AS research_last_attempt_at,
+          COALESCE(NULLIF(rj.provider_used, ''), rj.provider_attempted) AS research_provider_attempted,
+          COALESCE(NULLIF(rj.model_used, ''), rj.model_attempted) AS research_model_attempted,
+          rj.key_name_used AS research_key_name,
+          rj.crawl_endpoint_used AS research_crawl_endpoint,
+          rj.crawl_status AS research_crawl_status
          FROM leads l
+         LEFT JOIN research_jobs rj
+           ON rj.id = (
+             SELECT rj2.id FROM research_jobs rj2
+             WHERE rj2.organization_id = l.organization_id AND rj2.lead_id = l.id
+             ORDER BY rj2.created_at DESC LIMIT 1
+           )
          WHERE ${whereSql}
          ORDER BY l.${sortBy} ${sortDir}, l.id ASC
          LIMIT ? OFFSET ?`
@@ -2679,8 +2697,8 @@ export const db = {
     if (statusClause) whereClauses.push(statusClause);
 
     if (tag) {
-      whereClauses.push('l.tags LIKE ?');
-      params.push(`%"${tag.replace(/[%_\\"]/g, '')}"%`);
+      whereClauses.push('json_valid(l.tags) AND EXISTS (SELECT 1 FROM json_each(l.tags) je WHERE je.value = ?)');
+      params.push(tag);
     }
     if (search) {
       const like = `%${search}%`;
@@ -3067,12 +3085,39 @@ export const db = {
     const existing = await this.getMailbox(organizationId, mailboxId);
     if (!existing) return null;
     const now = nowIso();
-    const merged: Mailbox = { ...existing, ...patch, updated_at: now };
+    const allowedMailboxFields: Array<keyof Mailbox> = [
+      'email',
+      'display_name',
+      'smtp_host',
+      'smtp_port',
+      'smtp_user',
+      'smtp_pass_enc',
+      'imap_host',
+      'imap_port',
+      'imap_user',
+      'imap_pass_enc',
+      'daily_limit',
+      'sent_today',
+      'total_sent',
+      'last_reset_date',
+      'is_enabled',
+      'health_status',
+      'last_checked_at',
+      'last_error',
+    ];
+    const cleanPatch: Record<string, unknown> = { updated_at: now };
+    const rawPatch = patch as Record<string, unknown>;
+    for (const key of allowedMailboxFields) {
+      if (rawPatch[key] !== undefined) {
+        cleanPatch[key] = rawPatch[key];
+      }
+    }
+    const merged: Mailbox = { ...existing, ...(cleanPatch as Partial<Mailbox>), updated_at: now };
 
     if (supabaseClient && activeDriver === 'supabase') {
       const { data, error } = await supabaseClient
         .from('mailboxes')
-        .update({ ...patch, updated_at: now })
+        .update(cleanPatch)
         .eq('organization_id', organizationId)
         .eq('id', mailboxId)
         .select('*')
@@ -3114,6 +3159,28 @@ export const db = {
 
   async deleteMailbox(organizationId: string, mailboxId: string): Promise<boolean> {
     if (supabaseClient && activeDriver === 'supabase') {
+      const campaigns = await this.listCampaigns(organizationId);
+      const now = nowIso();
+      for (const c of campaigns) {
+        if (c.mailbox_ids.includes(mailboxId)) {
+          await supabaseClient
+            .from('campaigns')
+            .update({ mailbox_ids: c.mailbox_ids.filter((id) => id !== mailboxId), updated_at: now })
+            .eq('organization_id', organizationId)
+            .eq('id', c.id);
+        }
+      }
+      await supabaseClient
+        .from('campaign_leads')
+        .update({ assigned_mailbox_id: null, updated_at: now })
+        .eq('organization_id', organizationId)
+        .eq('assigned_mailbox_id', mailboxId);
+      await supabaseClient
+        .from('scheduled_emails')
+        .update({ mailbox_id: null, updated_at: now })
+        .eq('organization_id', organizationId)
+        .eq('mailbox_id', mailboxId)
+        .in('status', ['pending', 'processing']);
       const { error } = await supabaseClient
         .from('mailboxes')
         .delete()
@@ -3121,10 +3188,33 @@ export const db = {
         .eq('id', mailboxId);
       return !error;
     }
-    const info = sqlite
-      .prepare('DELETE FROM mailboxes WHERE organization_id = ? AND id = ?')
-      .run(organizationId, mailboxId);
-    return info.changes > 0;
+
+    const tx = sqlite.transaction((): boolean => {
+      const info = sqlite
+        .prepare('DELETE FROM mailboxes WHERE organization_id = ? AND id = ?')
+        .run(organizationId, mailboxId);
+      if (info.changes === 0) return false;
+      const now = nowIso();
+      const campRows = sqlite
+        .prepare('SELECT id, mailbox_ids FROM campaigns WHERE organization_id = ?')
+        .all(organizationId) as Array<{ id: string; mailbox_ids: string }>;
+      for (const cr of campRows) {
+        const ids = parseJson<string[]>(cr.mailbox_ids, []);
+        if (ids.includes(mailboxId)) {
+          sqlite
+            .prepare('UPDATE campaigns SET mailbox_ids = ?, updated_at = ? WHERE organization_id = ? AND id = ?')
+            .run(JSON.stringify(ids.filter((id) => id !== mailboxId)), now, organizationId, cr.id);
+        }
+      }
+      sqlite
+        .prepare('UPDATE campaign_leads SET assigned_mailbox_id = NULL, updated_at = ? WHERE organization_id = ? AND assigned_mailbox_id = ?')
+        .run(now, organizationId, mailboxId);
+      sqlite
+        .prepare("UPDATE scheduled_emails SET mailbox_id = NULL, updated_at = ? WHERE organization_id = ? AND mailbox_id = ? AND status IN ('pending', 'processing')")
+        .run(now, organizationId, mailboxId);
+      return true;
+    });
+    return tx();
   },
 
   // ===== Campaigns & Sequences =====
@@ -4797,11 +4887,29 @@ export const db = {
   async updateConversation(organizationId: string, id: string, patch: Partial<Conversation>): Promise<Conversation | null> {
     const existing = await this.getConversation(organizationId, id);
     if (!existing) return null;
-    const merged = { ...existing, ...patch };
+    const allowedConvFields: Array<keyof Conversation> = [
+      'lead_id',
+      'campaign_id',
+      'mailbox_id',
+      'classification',
+      'classification_confidence',
+      'classification_reason',
+      'is_read',
+      'is_archived',
+      'last_message_at',
+    ];
+    const cleanPatch: Record<string, unknown> = {};
+    const rawPatch = patch as Record<string, unknown>;
+    for (const key of allowedConvFields) {
+      if (rawPatch[key] !== undefined) {
+        cleanPatch[key] = rawPatch[key];
+      }
+    }
+    const merged = { ...existing, ...(cleanPatch as Partial<Conversation>) };
     if (supabaseClient && activeDriver === 'supabase') {
       const { data } = await supabaseClient
         .from('conversations')
-        .update(patch)
+        .update(cleanPatch)
         .eq('organization_id', organizationId)
         .eq('id', id)
         .select('*')
@@ -4845,22 +4953,43 @@ export const db = {
   },
 
   async addMessage(input: Omit<Message, 'id'>): Promise<{ message: Message; duplicate: boolean }> {
+    const rawMsgId = (input.message_id || '').trim();
+    const normMessageId = rawMsgId || `<glide-${newId()}@glide.local>`;
+    const scopedFallbackId = `${normMessageId}#${input.organization_id.slice(0, 8)}`;
+
     if (supabaseClient && activeDriver === 'supabase') {
-      const { data: existing } = await supabaseClient
+      const { data: existingOrg } = await supabaseClient
         .from('messages')
         .select('*')
-        .eq('message_id', input.message_id)
+        .eq('organization_id', input.organization_id)
+        .in('message_id', [normMessageId, scopedFallbackId])
+        .limit(1)
         .maybeSingle();
-      if (existing) return { message: existing as Message, duplicate: true };
-      const msg: Message = { id: newId(), ...input };
+      if (existingOrg) return { message: existingOrg as Message, duplicate: true };
+
+      const { data: globalCollision } = await supabaseClient
+        .from('messages')
+        .select('id')
+        .eq('message_id', normMessageId)
+        .limit(1)
+        .maybeSingle();
+      const finalMsgId = globalCollision ? scopedFallbackId : normMessageId;
+      const msg: Message = { id: newId(), ...input, message_id: finalMsgId };
       const { error } = await supabaseClient.from('messages').insert(msg);
       if (error) return { message: msg, duplicate: true };
       return { message: msg, duplicate: false };
     }
 
-    const existing = sqlite.prepare('SELECT * FROM messages WHERE message_id = ?').get(input.message_id) as Message | undefined;
-    if (existing) return { message: existing, duplicate: true };
-    const msg: Message = { id: newId(), ...input };
+    const existingOrg = sqlite
+      .prepare('SELECT * FROM messages WHERE organization_id = ? AND message_id IN (?, ?) LIMIT 1')
+      .get(input.organization_id, normMessageId, scopedFallbackId) as Message | undefined;
+    if (existingOrg) return { message: existingOrg, duplicate: true };
+
+    const globalCollision = sqlite
+      .prepare('SELECT id FROM messages WHERE message_id = ? LIMIT 1')
+      .get(normMessageId) as { id: string } | undefined;
+    const finalMsgId = globalCollision ? scopedFallbackId : normMessageId;
+    const msg: Message = { id: newId(), ...input, message_id: finalMsgId };
     sqlite
       .prepare(
         `INSERT INTO messages (id, organization_id, conversation_id, direction, from_email, to_email, subject, body_text, body_html, message_id, in_reply_to, received_at)
@@ -4934,10 +5063,24 @@ export const db = {
 
   async updateKnowledgeEntry(organizationId: string, id: string, patch: Partial<KnowledgeEntry>): Promise<KnowledgeEntry | null> {
     const now = nowIso();
+    const allowedKnowledgeFields: Array<keyof KnowledgeEntry> = [
+      'title',
+      'category',
+      'content',
+      'status',
+      'chunk_count',
+    ];
+    const cleanPatch: Record<string, unknown> = { updated_at: now };
+    const rawPatch = patch as Record<string, unknown>;
+    for (const key of allowedKnowledgeFields) {
+      if (rawPatch[key] !== undefined) {
+        cleanPatch[key] = rawPatch[key];
+      }
+    }
     if (supabaseClient && activeDriver === 'supabase') {
       const { data } = await supabaseClient
         .from('knowledge_base')
-        .update({ ...patch, updated_at: now })
+        .update(cleanPatch)
         .eq('organization_id', organizationId)
         .eq('id', id)
         .select('*')
@@ -4948,7 +5091,7 @@ export const db = {
       .prepare('SELECT * FROM knowledge_base WHERE organization_id = ? AND id = ?')
       .get(organizationId, id) as KnowledgeEntry | undefined;
     if (!existing) return null;
-    const m = { ...existing, ...patch, updated_at: now };
+    const m = { ...existing, ...(cleanPatch as Partial<KnowledgeEntry>), updated_at: now };
     sqlite
       .prepare('UPDATE knowledge_base SET title=?, category=?, content=?, status=?, chunk_count=?, updated_at=? WHERE organization_id=? AND id=?')
       .run(m.title, m.category, m.content, m.status, m.chunk_count, m.updated_at, organizationId, id);
@@ -7229,10 +7372,18 @@ export const db = {
     patch: Partial<Pick<LearningInsight, 'title' | 'rule_text' | 'is_active' | 'confidence'>>
   ): Promise<LearningInsight | null> {
     const now = nowIso();
+    const cleanPatch: Record<string, unknown> = { updated_at: now };
+    const rawPatch = patch as Record<string, unknown>;
+    if (typeof rawPatch.title === 'string') cleanPatch.title = rawPatch.title;
+    if (typeof rawPatch.rule_text === 'string') cleanPatch.rule_text = rawPatch.rule_text;
+    if (rawPatch.is_active !== undefined) cleanPatch.is_active = Boolean(rawPatch.is_active);
+    if (rawPatch.confidence !== undefined && Number.isFinite(Number(rawPatch.confidence))) {
+      cleanPatch.confidence = Math.max(0, Math.min(100, Number(rawPatch.confidence)));
+    }
     if (supabaseClient && activeDriver === 'supabase') {
       const { data } = await supabaseClient
         .from('learning_insights')
-        .update({ ...patch, updated_at: now })
+        .update(cleanPatch)
         .eq('organization_id', organizationId)
         .eq('id', id)
         .select('*')
@@ -7245,8 +7396,8 @@ export const db = {
     if (!existing) return null;
     const next: LearningInsight = {
       ...(existing as unknown as LearningInsight),
-      ...patch,
-      is_active: patch.is_active !== undefined ? Boolean(patch.is_active) : Boolean(existing.is_active),
+      ...(cleanPatch as Partial<LearningInsight>),
+      is_active: cleanPatch.is_active !== undefined ? Boolean(cleanPatch.is_active) : Boolean(existing.is_active),
       updated_at: now,
     };
     sqlite

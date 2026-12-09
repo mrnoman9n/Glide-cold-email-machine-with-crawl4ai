@@ -46,7 +46,17 @@ import {
   testCrawl4AIConnection,
 } from './server/research.ts';
 import { buildResearchDashboardData, runResearchWorkerCycle, triggerResearchWorker } from './server/researchWorker.ts';
-import type { AgentProviderSetting, AIProvider, Lead, SafeMailbox, SafeUser, User } from './server/types.ts';
+import type {
+  AgentProviderSetting,
+  AIProvider,
+  Conversation,
+  KnowledgeEntry,
+  Lead,
+  LearningInsight,
+  SafeMailbox,
+  SafeUser,
+  User,
+} from './server/types.ts';
 import { attachWebSocketServer, broadcastToOrg, getConnectedClientCount } from './server/ws.ts';
 import { isValidIanaTimezone } from './server/timezone.ts';
 import {
@@ -632,7 +642,15 @@ async function startServer() {
   app.patch('/api/learning/:id', requireAuth, async (req: AuthedRequest, res) => {
     try {
       const orgId = req.user!.organization_id;
-      const updated = await db.updateLearningInsight(orgId, String(req.params.id), req.body);
+      const body = req.body as Record<string, unknown>;
+      const patch: Partial<Pick<LearningInsight, 'title' | 'rule_text' | 'is_active' | 'confidence'>> = {};
+      if (typeof body.title === 'string') patch.title = body.title.trim();
+      if (typeof body.rule_text === 'string') patch.rule_text = body.rule_text.trim();
+      if (body.is_active !== undefined) patch.is_active = Boolean(body.is_active);
+      if (body.confidence !== undefined && Number.isFinite(Number(body.confidence))) {
+        patch.confidence = Math.max(0, Math.min(100, Number(body.confidence)));
+      }
+      const updated = await db.updateLearningInsight(orgId, String(req.params.id), patch);
       if (!updated) {
         res.status(404).json({ error: 'Learning insight not found.' });
         return;
@@ -645,8 +663,12 @@ async function startServer() {
   });
 
   app.delete('/api/learning/:id', requireAuth, async (req: AuthedRequest, res) => {
-    const ok = await db.deleteLearningInsight(req.user!.organization_id, String(req.params.id));
-    res.json({ ok });
+    try {
+      const ok = await db.deleteLearningInsight(req.user!.organization_id, String(req.params.id));
+      res.json({ ok });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to delete learning rule.' });
+    }
   });
 
   // ===== Leads & Research =====
@@ -1172,32 +1194,87 @@ async function startServer() {
   });
 
   app.patch('/api/leads/:id', requireAuth, async (req: AuthedRequest, res) => {
-    const updated = await db.updateLead(req.user!.organization_id, String(req.params.id), req.body);
-    if (!updated) {
-      res.status(404).json({ error: 'Lead not found.' });
-      return;
+    try {
+      const orgId = req.user!.organization_id;
+      const leadId = String(req.params.id);
+      const body = (req.body || {}) as Record<string, unknown>;
+      const patch: Partial<Lead> = {};
+      if (body.first_name !== undefined) patch.first_name = String(body.first_name).trim();
+      if (body.last_name !== undefined) patch.last_name = String(body.last_name).trim();
+      if (body.company_name !== undefined) patch.company_name = String(body.company_name).trim();
+      if (body.website !== undefined) patch.website = String(body.website).trim();
+      if (body.industry !== undefined) patch.industry = String(body.industry).trim();
+      if (body.location !== undefined) patch.location = String(body.location).trim();
+      if (body.country !== undefined) patch.country = String(body.country).trim();
+      if (body.timezone !== undefined) patch.timezone = String(body.timezone).trim();
+      if (body.phone !== undefined) patch.phone = String(body.phone).trim();
+      if (body.custom_notes !== undefined) patch.custom_notes = String(body.custom_notes);
+      if (body.tags !== undefined) {
+        patch.tags = Array.isArray(body.tags)
+          ? body.tags.map((t) => String(t).trim()).filter(Boolean)
+          : typeof body.tags === 'string'
+          ? body.tags.split(',').map((t) => t.trim()).filter(Boolean)
+          : [];
+      }
+      if (body.email !== undefined) {
+        const nextEmail = String(body.email).trim().toLowerCase();
+        if (!nextEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(nextEmail)) {
+          res.status(400).json({ error: 'Invalid lead email address.' });
+          return;
+        }
+        const conflict = await db.findLeadByEmail(orgId, nextEmail);
+        if (conflict && conflict.id !== leadId) {
+          res.status(409).json({ error: `Another lead already uses ${nextEmail}.` });
+          return;
+        }
+        patch.email = nextEmail;
+      }
+      if (body.outreach_status !== undefined) {
+        const nextStatus = String(body.outreach_status) as Lead['outreach_status'];
+        if (!ALLOWED_OUTREACH_STATUSES.has(nextStatus)) {
+          res.status(400).json({ error: `Invalid outreach_status: ${body.outreach_status}` });
+          return;
+        }
+        patch.outreach_status = nextStatus;
+      }
+
+      const updated = await db.updateLead(orgId, leadId, patch);
+      if (!updated) {
+        res.status(404).json({ error: 'Lead not found.' });
+        return;
+      }
+      broadcastToOrg(orgId, 'lead:updated', updated);
+      res.json({ lead: updated });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update lead.' });
     }
-    broadcastToOrg(req.user!.organization_id, 'lead:updated', updated);
-    res.json({ lead: updated });
   });
 
   app.delete('/api/leads/:id', requireAuth, async (req: AuthedRequest, res) => {
-    const ok = await db.deleteLead(req.user!.organization_id, String(req.params.id));
-    if (!ok) {
-      res.status(404).json({ error: 'Lead not found.' });
-      return;
+    try {
+      const ok = await db.deleteLead(req.user!.organization_id, String(req.params.id));
+      if (!ok) {
+        res.status(404).json({ error: 'Lead not found.' });
+        return;
+      }
+      broadcastToOrg(req.user!.organization_id, 'lead:deleted', { leadId: req.params.id });
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to delete lead.' });
     }
-    broadcastToOrg(req.user!.organization_id, 'lead:deleted', { leadId: req.params.id });
-    res.json({ ok: true });
   });
 
   app.get('/api/leads/:id/detail', requireAuth, async (req: AuthedRequest, res) => {
-    const detail = await db.getLeadDetail(req.user!.organization_id, String(req.params.id));
-    if (!detail) {
-      res.status(404).json({ error: 'Lead not found.' });
-      return;
+    try {
+      const detail = await db.getLeadDetail(req.user!.organization_id, String(req.params.id));
+      if (!detail) {
+        res.status(404).json({ error: 'Lead not found.' });
+        return;
+      }
+      res.json(detail);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load lead detail.' });
     }
-    res.json(detail);
   });
 
   app.get('/api/leads/:id/research', requireAuth, async (req: AuthedRequest, res) => {
@@ -1722,40 +1799,44 @@ async function startServer() {
 
   // ===== Campaigns, Sequences & 3-Variation AI Copywriting =====
   app.get('/api/campaigns', requireAuth, async (req: AuthedRequest, res) => {
-    const orgId = req.user!.organization_id;
-    const [campaigns, scheduledEmails, conversations] = await Promise.all([
-      db.listCampaigns(orgId),
-      db.listScheduledEmails(orgId),
-      db.listConversations(orgId),
-    ]);
-    const enriched = await Promise.all(
-      campaigns.map(async (c) => {
-        const leads = await db.listCampaignLeads(orgId, c.id);
-        const campScheduled = scheduledEmails.filter((se) => se.campaign_id === c.id);
-        const sent = campScheduled.filter((se) => se.status === 'sent').length;
-        const pending = campScheduled.filter((se) => se.status === 'pending' || se.status === 'processing').length;
-        const failed = campScheduled.filter((se) => se.status === 'failed').length;
-        const completed = leads.filter((cl) => cl.status === 'completed').length;
-        const campConvs = conversations.filter(
-          (cv) => cv.campaign_id === c.id && !['Bounce', 'Out of office'].includes(cv.classification)
-        );
-        const replies = campConvs.length;
-        const positive = campConvs.filter((cv) =>
-          ['Interested', 'Positive', 'Meeting request'].includes(cv.classification)
-        ).length;
-        return {
-          ...c,
-          leads_count: leads.length,
-          sent_count: sent,
-          pending_count: pending,
-          failed_count: failed,
-          completed_count: completed,
-          replies_count: replies,
-          positive_count: positive,
-        };
-      })
-    );
-    res.json({ campaigns: enriched });
+    try {
+      const orgId = req.user!.organization_id;
+      const [campaigns, scheduledEmails, conversations] = await Promise.all([
+        db.listCampaigns(orgId),
+        db.listScheduledEmails(orgId),
+        db.listConversations(orgId),
+      ]);
+      const enriched = await Promise.all(
+        campaigns.map(async (c) => {
+          const leads = await db.listCampaignLeads(orgId, c.id);
+          const campScheduled = scheduledEmails.filter((se) => se.campaign_id === c.id);
+          const sent = campScheduled.filter((se) => se.status === 'sent').length;
+          const pending = campScheduled.filter((se) => se.status === 'pending' || se.status === 'processing').length;
+          const failed = campScheduled.filter((se) => se.status === 'failed').length;
+          const completed = leads.filter((cl) => cl.status === 'completed').length;
+          const campConvs = conversations.filter(
+            (cv) => cv.campaign_id === c.id && !['Bounce', 'Out of office'].includes(cv.classification)
+          );
+          const replies = campConvs.length;
+          const positive = campConvs.filter((cv) =>
+            ['Interested', 'Positive', 'Meeting request'].includes(cv.classification)
+          ).length;
+          return {
+            ...c,
+            leads_count: leads.length,
+            sent_count: sent,
+            pending_count: pending,
+            failed_count: failed,
+            completed_count: completed,
+            replies_count: replies,
+            positive_count: positive,
+          };
+        })
+      );
+      res.json({ campaigns: enriched });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to list campaigns.' });
+    }
   });
 
   app.post('/api/campaigns', requireAuth, async (req: AuthedRequest, res) => {
@@ -1852,41 +1933,45 @@ async function startServer() {
   });
 
   app.get('/api/campaigns/:id', requireAuth, async (req: AuthedRequest, res) => {
-    const orgId = req.user!.organization_id;
-    const campaign = await db.getCampaign(orgId, String(req.params.id));
-    if (!campaign) {
-      res.status(404).json({ error: 'Campaign not found.' });
-      return;
+    try {
+      const orgId = req.user!.organization_id;
+      const campaign = await db.getCampaign(orgId, String(req.params.id));
+      if (!campaign) {
+        res.status(404).json({ error: 'Campaign not found.' });
+        return;
+      }
+      const [sequences, campaignLeads, scheduledEmails, metrics, activityLogs, hasSentEmails] = await Promise.all([
+        db.listCampaignSequences(orgId, campaign.id),
+        db.listCampaignLeads(orgId, campaign.id),
+        db.listScheduledEmails(orgId, campaign.id),
+        db.getCampaignDashboardMetrics(orgId, campaign.id),
+        db.listActivityLogsForCampaign(orgId, campaign.id, 80),
+        db.hasSentEmailsForCampaign(orgId, campaign.id),
+      ]);
+
+      const neededLeadIds = Array.from(new Set(campaignLeads.map((cl) => cl.lead_id).filter(Boolean)));
+      const campaignLeadRows = await db.listLeadsByIds(orgId, neededLeadIds);
+      const leadMap = new Map(campaignLeadRows.map((l) => [l.id, l]));
+      const enrichedLeads = await Promise.all(
+        campaignLeads.map(async (cl) => ({
+          ...cl,
+          lead: leadMap.get(cl.lead_id) || null,
+          variations: await db.listEmailVariations(orgId, cl.id),
+        }))
+      );
+
+      res.json({
+        campaign,
+        sequences,
+        campaignLeads: enrichedLeads,
+        scheduledEmails,
+        metrics,
+        activityLogs,
+        hasSentEmails,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load campaign detail.' });
     }
-    const [sequences, campaignLeads, scheduledEmails, metrics, activityLogs, hasSentEmails] = await Promise.all([
-      db.listCampaignSequences(orgId, campaign.id),
-      db.listCampaignLeads(orgId, campaign.id),
-      db.listScheduledEmails(orgId, campaign.id),
-      db.getCampaignDashboardMetrics(orgId, campaign.id),
-      db.listActivityLogsForCampaign(orgId, campaign.id, 80),
-      db.hasSentEmailsForCampaign(orgId, campaign.id),
-    ]);
-
-    const neededLeadIds = Array.from(new Set(campaignLeads.map((cl) => cl.lead_id).filter(Boolean)));
-    const campaignLeadRows = await db.listLeadsByIds(orgId, neededLeadIds);
-    const leadMap = new Map(campaignLeadRows.map((l) => [l.id, l]));
-    const enrichedLeads = await Promise.all(
-      campaignLeads.map(async (cl) => ({
-        ...cl,
-        lead: leadMap.get(cl.lead_id) || null,
-        variations: await db.listEmailVariations(orgId, cl.id),
-      }))
-    );
-
-    res.json({
-      campaign,
-      sequences,
-      campaignLeads: enrichedLeads,
-      scheduledEmails,
-      metrics,
-      activityLogs,
-      hasSentEmails,
-    });
   });
 
   app.post('/api/campaigns/:id/duplicate', requireAuth, async (req: AuthedRequest, res) => {
@@ -2090,16 +2175,20 @@ async function startServer() {
   });
 
   app.delete('/api/campaigns/:id', requireAuth, async (req: AuthedRequest, res) => {
-    const orgId = req.user!.organization_id;
-    const campaignId = String(req.params.id);
-    await db.cancelPendingJobsForCampaign(orgId, campaignId);
-    const ok = await db.deleteCampaign(orgId, campaignId);
-    if (!ok) {
-      res.status(404).json({ error: 'Campaign not found.' });
-      return;
+    try {
+      const orgId = req.user!.organization_id;
+      const campaignId = String(req.params.id);
+      await db.cancelPendingJobsForCampaign(orgId, campaignId);
+      const ok = await db.deleteCampaign(orgId, campaignId);
+      if (!ok) {
+        res.status(404).json({ error: 'Campaign not found.' });
+        return;
+      }
+      broadcastToOrg(orgId, 'campaign:deleted', { campaignId });
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to delete campaign.' });
     }
-    broadcastToOrg(orgId, 'campaign:deleted', { campaignId });
-    res.json({ ok: true });
   });
 
   app.put('/api/campaigns/:id/sequences', requireAuth, async (req: AuthedRequest, res) => {
@@ -2479,8 +2568,12 @@ async function startServer() {
 
   // ===== Mailboxes (SpaceMail SMTP/IMAP) =====
   app.get('/api/mailboxes', requireAuth, async (req: AuthedRequest, res) => {
-    const mailboxes = await db.listMailboxes(req.user!.organization_id);
-    res.json({ mailboxes: mailboxes.map(toSafeMailbox) });
+    try {
+      const mailboxes = await db.listMailboxes(req.user!.organization_id);
+      res.json({ mailboxes: mailboxes.map(toSafeMailbox) });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to list mailboxes.' });
+    }
   });
 
   app.post('/api/mailboxes', requireAuth, async (req: AuthedRequest, res) => {
@@ -2578,13 +2671,17 @@ async function startServer() {
   });
 
   app.delete('/api/mailboxes/:id', requireAuth, async (req: AuthedRequest, res) => {
-    const ok = await db.deleteMailbox(req.user!.organization_id, String(req.params.id));
-    if (!ok) {
-      res.status(404).json({ error: 'Mailbox not found.' });
-      return;
+    try {
+      const ok = await db.deleteMailbox(req.user!.organization_id, String(req.params.id));
+      if (!ok) {
+        res.status(404).json({ error: 'Mailbox not found.' });
+        return;
+      }
+      broadcastToOrg(req.user!.organization_id, 'mailbox:deleted', { mailboxId: req.params.id });
+      res.json({ ok: true });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to delete mailbox.' });
     }
-    broadcastToOrg(req.user!.organization_id, 'mailbox:deleted', { mailboxId: req.params.id });
-    res.json({ ok: true });
   });
 
   app.post('/api/mailboxes/:id/test', requireAuth, async (req: AuthedRequest, res) => {
@@ -2721,47 +2818,73 @@ async function startServer() {
 
   // ===== Unified Inbox =====
   app.get('/api/inbox/conversations', requireAuth, async (req: AuthedRequest, res) => {
-    const orgId = req.user!.organization_id;
-    const [conversations, campaigns] = await Promise.all([
-      db.listConversations(orgId),
-      db.listCampaigns(orgId),
-    ]);
-    const neededLeadIds = Array.from(
-      new Set(conversations.map((c) => c.lead_id).filter((id): id is string => Boolean(id)))
-    );
-    const leads = await db.listLeadsByIds(orgId, neededLeadIds);
-    const campMap = new Map(campaigns.map((c) => [c.id, c.name]));
-    const leadMap = new Map(leads.map((l) => [l.id, l]));
-    res.json({
-      conversations: conversations.map((c) => ({
-        ...c,
-        campaign_name: c.campaign_id ? campMap.get(c.campaign_id) || 'Campaign' : 'Direct',
-        lead: c.lead_id ? leadMap.get(c.lead_id) || null : null,
-      })),
-    });
+    try {
+      const orgId = req.user!.organization_id;
+      const [conversations, campaigns] = await Promise.all([
+        db.listConversations(orgId),
+        db.listCampaigns(orgId),
+      ]);
+      const neededLeadIds = Array.from(
+        new Set(conversations.map((c) => c.lead_id).filter((id): id is string => Boolean(id)))
+      );
+      const leads = await db.listLeadsByIds(orgId, neededLeadIds);
+      const campMap = new Map(campaigns.map((c) => [c.id, c.name]));
+      const leadMap = new Map(leads.map((l) => [l.id, l]));
+      res.json({
+        conversations: conversations.map((c) => ({
+          ...c,
+          campaign_name: c.campaign_id ? campMap.get(c.campaign_id) || 'Campaign' : 'Direct',
+          lead: c.lead_id ? leadMap.get(c.lead_id) || null : null,
+        })),
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to list conversations.' });
+    }
   });
 
   app.get('/api/inbox/conversations/:id', requireAuth, async (req: AuthedRequest, res) => {
-    const orgId = req.user!.organization_id;
-    const conv = await db.getConversation(orgId, String(req.params.id));
-    if (!conv) {
-      res.status(404).json({ error: 'Conversation not found.' });
-      return;
+    try {
+      const orgId = req.user!.organization_id;
+      const conv = await db.getConversation(orgId, String(req.params.id));
+      if (!conv) {
+        res.status(404).json({ error: 'Conversation not found.' });
+        return;
+      }
+      const messages = await db.listMessages(orgId, conv.id);
+      const lead = conv.lead_id ? await db.getLead(orgId, conv.lead_id) : null;
+      const research = lead ? await db.getLeadResearch(orgId, lead.id) : null;
+      res.json({ conversation: conv, messages, lead, research });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load conversation.' });
     }
-    const messages = await db.listMessages(orgId, conv.id);
-    const lead = conv.lead_id ? await db.getLead(orgId, conv.lead_id) : null;
-    const research = lead ? await db.getLeadResearch(orgId, lead.id) : null;
-    res.json({ conversation: conv, messages, lead, research });
   });
 
   app.patch('/api/inbox/conversations/:id', requireAuth, async (req: AuthedRequest, res) => {
-    const updated = await db.updateConversation(req.user!.organization_id, String(req.params.id), req.body);
-    if (!updated) {
-      res.status(404).json({ error: 'Conversation not found.' });
-      return;
+    try {
+      const orgId = req.user!.organization_id;
+      const body = (req.body || {}) as Record<string, unknown>;
+      const patch: Partial<Conversation> = {};
+      if (body.is_read !== undefined) patch.is_read = Boolean(body.is_read);
+      if (body.is_archived !== undefined) patch.is_archived = Boolean(body.is_archived);
+      if (typeof body.classification === 'string' && body.classification.trim()) {
+        patch.classification = body.classification.trim() as Conversation['classification'];
+      }
+      if (body.classification_confidence !== undefined && Number.isFinite(Number(body.classification_confidence))) {
+        patch.classification_confidence = Math.max(0, Math.min(100, Number(body.classification_confidence)));
+      }
+      if (typeof body.classification_reason === 'string') {
+        patch.classification_reason = body.classification_reason;
+      }
+      const updated = await db.updateConversation(orgId, String(req.params.id), patch);
+      if (!updated) {
+        res.status(404).json({ error: 'Conversation not found.' });
+        return;
+      }
+      broadcastToOrg(orgId, 'inbox:updated', updated);
+      res.json({ conversation: updated });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update conversation.' });
     }
-    broadcastToOrg(req.user!.organization_id, 'inbox:updated', updated);
-    res.json({ conversation: updated });
   });
 
   app.post('/api/inbox/conversations/:id/reply', requireAuth, async (req: AuthedRequest, res) => {
@@ -2846,21 +2969,25 @@ async function startServer() {
 
   // ===== Knowledge Base & Semantic Embeddings =====
   app.get('/api/knowledge', requireAuth, async (req: AuthedRequest, res) => {
-    const orgId = req.user!.organization_id;
-    let entries = await db.listKnowledge(orgId);
-    if ((await hasAvailableGeminiKey(orgId)) && entries.some((e) => e.status === 'pending')) {
-      for (const e of entries) {
-        if (e.status === 'pending') {
-          try {
-            await indexKnowledgeEntry(orgId, e.id);
-          } catch {
-            // Keep pending if embedding API temporarily unavailable
+    try {
+      const orgId = req.user!.organization_id;
+      let entries = await db.listKnowledge(orgId);
+      if ((await hasAvailableGeminiKey(orgId)) && entries.some((e) => e.status === 'pending')) {
+        for (const e of entries) {
+          if (e.status === 'pending') {
+            try {
+              await indexKnowledgeEntry(orgId, e.id);
+            } catch {
+              // Keep pending if embedding API temporarily unavailable
+            }
           }
         }
+        entries = await db.listKnowledge(orgId);
       }
-      entries = await db.listKnowledge(orgId);
+      res.json({ entries });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load knowledge base.' });
     }
-    res.json({ entries });
   });
 
   app.post('/api/knowledge', requireAuth, async (req: AuthedRequest, res) => {
@@ -2894,7 +3021,28 @@ async function startServer() {
   app.patch('/api/knowledge/:id', requireAuth, async (req: AuthedRequest, res) => {
     try {
       const orgId = req.user!.organization_id;
-      const updated = await db.updateKnowledgeEntry(orgId, String(req.params.id), req.body);
+      const body = (req.body || {}) as Record<string, unknown>;
+      const patch: Partial<KnowledgeEntry> = {};
+      if (body.title !== undefined) {
+        const title = String(body.title).trim();
+        if (!title) {
+          res.status(400).json({ error: 'Knowledge entry title cannot be empty.' });
+          return;
+        }
+        patch.title = title;
+      }
+      if (body.category !== undefined) {
+        patch.category = String(body.category).trim() || 'services';
+      }
+      if (body.content !== undefined) {
+        const content = String(body.content).trim();
+        if (!content) {
+          res.status(400).json({ error: 'Knowledge entry content cannot be empty.' });
+          return;
+        }
+        patch.content = content;
+      }
+      const updated = await db.updateKnowledgeEntry(orgId, String(req.params.id), patch);
       if (!updated) {
         res.status(404).json({ error: 'Knowledge entry not found.' });
         return;
@@ -2912,8 +3060,12 @@ async function startServer() {
   });
 
   app.delete('/api/knowledge/:id', requireAuth, async (req: AuthedRequest, res) => {
-    const ok = await db.deleteKnowledgeEntry(req.user!.organization_id, String(req.params.id));
-    res.json({ ok });
+    try {
+      const ok = await db.deleteKnowledgeEntry(req.user!.organization_id, String(req.params.id));
+      res.json({ ok });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to delete knowledge entry.' });
+    }
   });
 
   app.post('/api/knowledge/:id/reindex', requireAuth, async (req: AuthedRequest, res) => {
@@ -2941,8 +3093,12 @@ async function startServer() {
 
   // ===== AI Agent Studio =====
   app.get('/api/agents', requireAuth, async (req: AuthedRequest, res) => {
-    const agents = await db.listAgentsWithConfigs(req.user!.organization_id);
-    res.json({ agents });
+    try {
+      const agents = await db.listAgentsWithConfigs(req.user!.organization_id);
+      res.json({ agents });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load AI agents.' });
+    }
   });
 
   const VALID_PROVIDERS = new Set<string>([
@@ -3108,8 +3264,12 @@ async function startServer() {
 
   // ===== Suppression & Compliance =====
   app.get('/api/suppression', requireAuth, async (req: AuthedRequest, res) => {
-    const records = await db.listSuppressionRecords(req.user!.organization_id);
-    res.json({ records });
+    try {
+      const records = await db.listSuppressionRecords(req.user!.organization_id);
+      res.json({ records });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load suppression list.' });
+    }
   });
 
   app.post('/api/suppression', requireAuth, async (req: AuthedRequest, res) => {
@@ -3153,8 +3313,12 @@ async function startServer() {
   });
 
   app.delete('/api/suppression/:id', requireAuth, async (req: AuthedRequest, res) => {
-    const ok = await db.deleteSuppressionRecord(req.user!.organization_id, String(req.params.id));
-    res.json({ ok });
+    try {
+      const ok = await db.deleteSuppressionRecord(req.user!.organization_id, String(req.params.id));
+      res.json({ ok });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to remove suppression record.' });
+    }
   });
 
   // ===== Universal AI API Key Management & Usage Telemetry =====
@@ -3557,45 +3721,49 @@ async function startServer() {
 
   // ===== Settings, Integrations & Team =====
   app.get('/api/settings', requireAuth, async (req: AuthedRequest, res) => {
-    const orgId = req.user!.organization_id;
-    const [settings, teamUsers, geminiReady] = await Promise.all([
-      db.getSettings(orgId),
-      db.listUsers(orgId),
-      hasAvailableGeminiKey(orgId),
-    ]);
-    const crawl4ai = await getCrawl4AIConfig(orgId);
-    const discordWebhook = await getDiscordWebhookUrl(orgId);
-    const dbStatus = getDatabaseStatus();
+    try {
+      const orgId = req.user!.organization_id;
+      const [settings, teamUsers, geminiReady] = await Promise.all([
+        db.getSettings(orgId),
+        db.listUsers(orgId),
+        hasAvailableGeminiKey(orgId),
+      ]);
+      const crawl4ai = await getCrawl4AIConfig(orgId);
+      const discordWebhook = await getDiscordWebhookUrl(orgId);
+      const dbStatus = getDatabaseStatus();
 
-    res.json({
-      settings: {
-        default_timezone: settings.default_timezone,
-        default_daily_limit: settings.default_daily_limit,
-        sending_window_start: settings.sending_window_start,
-        sending_window_end: settings.sending_window_end,
-        research_worker_paused: settings.research_worker_paused,
-        research_auto_backfill: settings.research_auto_backfill,
-        research_concurrency: settings.research_concurrency,
-        research_max_completion_tokens: settings.research_max_completion_tokens,
-        research_input_token_budget: settings.research_input_token_budget,
-        research_request_delay_ms: settings.research_request_delay_ms,
-        research_tpm_limit: settings.research_tpm_limit,
-        research_otpm_limit: settings.research_otpm_limit,
-        research_depth: settings.research_depth || 'standard',
-        crawl4aiConfigured: Boolean(crawl4ai.baseUrl || crawl4ai.fallbackUrl),
-        crawl4aiBaseUrl: crawl4ai.baseUrl,
-        crawl4aiFallbackUrl: crawl4ai.fallbackUrl,
-        crawl4aiTokenConfigured: Boolean(crawl4ai.apiToken),
-        discordConfigured: Boolean(discordWebhook),
-        geminiConfigured: geminiReady,
-        encryptionConfigured: isEncryptionKeyConfigured(),
-        database: dbStatus,
-      },
-      teamUsers,
-    });
+      res.json({
+        settings: {
+          default_timezone: settings.default_timezone,
+          default_daily_limit: settings.default_daily_limit,
+          sending_window_start: settings.sending_window_start,
+          sending_window_end: settings.sending_window_end,
+          research_worker_paused: settings.research_worker_paused,
+          research_auto_backfill: settings.research_auto_backfill,
+          research_concurrency: settings.research_concurrency,
+          research_max_completion_tokens: settings.research_max_completion_tokens,
+          research_input_token_budget: settings.research_input_token_budget,
+          research_request_delay_ms: settings.research_request_delay_ms,
+          research_tpm_limit: settings.research_tpm_limit,
+          research_otpm_limit: settings.research_otpm_limit,
+          research_depth: settings.research_depth || 'standard',
+          crawl4aiConfigured: Boolean(crawl4ai.baseUrl || crawl4ai.fallbackUrl),
+          crawl4aiBaseUrl: crawl4ai.baseUrl,
+          crawl4aiFallbackUrl: crawl4ai.fallbackUrl,
+          crawl4aiTokenConfigured: Boolean(crawl4ai.apiToken),
+          discordConfigured: Boolean(discordWebhook),
+          geminiConfigured: geminiReady,
+          encryptionConfigured: isEncryptionKeyConfigured(),
+          database: dbStatus,
+        },
+        teamUsers,
+      });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load settings.' });
+    }
   });
 
-  app.put('/api/settings', requireAuth, async (req: AuthedRequest, res) => {
+  app.put('/api/settings', requireAuth, requireAdminOrOwner, async (req: AuthedRequest, res) => {
     try {
       const orgId = req.user!.organization_id;
       const b = req.body as Record<string, unknown>;
@@ -3614,12 +3782,34 @@ async function startServer() {
       if (typeof b.discord_webhook_url === 'string' && b.discord_webhook_url.trim()) {
         patch.discord_webhook_enc = encryptSecret(b.discord_webhook_url.trim());
       }
-      if (b.default_timezone !== undefined) patch.default_timezone = String(b.default_timezone);
+      if (b.default_timezone !== undefined) {
+        const tz = String(b.default_timezone).trim();
+        if (!tz || !isValidIanaTimezone(tz)) {
+          res.status(400).json({ error: 'Invalid IANA timezone identifier.' });
+          return;
+        }
+        patch.default_timezone = tz;
+      }
       if (b.default_daily_limit !== undefined) {
         patch.default_daily_limit = Math.max(1, Math.min(1000, Number(b.default_daily_limit)));
       }
-      if (b.sending_window_start !== undefined) patch.sending_window_start = String(b.sending_window_start);
-      if (b.sending_window_end !== undefined) patch.sending_window_end = String(b.sending_window_end);
+      if (b.sending_window_start !== undefined || b.sending_window_end !== undefined) {
+        const current = await db.getSettings(orgId);
+        const start =
+          b.sending_window_start !== undefined ? String(b.sending_window_start).trim() : current.sending_window_start;
+        const end =
+          b.sending_window_end !== undefined ? String(b.sending_window_end).trim() : current.sending_window_end;
+        if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(start) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(end)) {
+          res.status(400).json({ error: 'Sending window times must use HH:MM 24-hour format.' });
+          return;
+        }
+        if (start >= end) {
+          res.status(400).json({ error: 'Sending window start must be earlier than end.' });
+          return;
+        }
+        if (b.sending_window_start !== undefined) patch.sending_window_start = start;
+        if (b.sending_window_end !== undefined) patch.sending_window_end = end;
+      }
       if (b.research_worker_paused !== undefined) patch.research_worker_paused = Boolean(b.research_worker_paused);
       if (b.research_auto_backfill !== undefined) patch.research_auto_backfill = Boolean(b.research_auto_backfill);
       if (b.research_concurrency !== undefined) {
@@ -3667,21 +3857,25 @@ async function startServer() {
     }
   });
 
-  app.post('/api/settings/test-discord', requireAuth, async (req: AuthedRequest, res) => {
-    const orgId = req.user!.organization_id;
-    const { webhookUrl } = req.body as { webhookUrl?: string };
-    if (webhookUrl?.trim()) {
-      await db.upsertSettings(orgId, { discord_webhook_enc: encryptSecret(webhookUrl.trim()) });
+  app.post('/api/settings/test-discord', requireAuth, requireAdminOrOwner, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const { webhookUrl } = req.body as { webhookUrl?: string };
+      if (webhookUrl?.trim()) {
+        await db.upsertSettings(orgId, { discord_webhook_enc: encryptSecret(webhookUrl.trim()) });
+      }
+      const result = await sendDiscordNotification(orgId, {
+        type: 'test',
+        title: 'GLIDE AI Webhook Verified',
+        message: `Connected by ${req.user!.full_name} (${req.user!.email}). Interested replies and system alerts will appear here in real time.`,
+      });
+      res.json(result);
+    } catch (err) {
+      res.status(500).json({ ok: false, message: err instanceof Error ? err.message : 'Discord test failed.' });
     }
-    const result = await sendDiscordNotification(orgId, {
-      type: 'test',
-      title: 'GLIDE AI Webhook Verified',
-      message: `Connected by ${req.user!.full_name} (${req.user!.email}). Interested replies and system alerts will appear here in real time.`,
-    });
-    res.json(result);
   });
 
-  app.post('/api/settings/test-crawl4ai', requireAuth, async (req: AuthedRequest, res) => {
+  app.post('/api/settings/test-crawl4ai', requireAuth, requireAdminOrOwner, async (req: AuthedRequest, res) => {
     try {
       const orgId = req.user!.organization_id;
       const { baseUrl, apiToken } = req.body as { baseUrl?: string; apiToken?: string };
@@ -3705,7 +3899,7 @@ async function startServer() {
     }
   });
 
-  app.post('/api/settings/supabase', requireAuth, async (req: AuthedRequest, res) => {
+  app.post('/api/settings/supabase', requireAuth, requireAdminOrOwner, async (req: AuthedRequest, res) => {
     try {
       const { supabaseUrl, supabaseSecretKey } = req.body as {
         supabaseUrl?: string;
@@ -3771,8 +3965,12 @@ async function startServer() {
   });
 
   app.post('/api/worker/tick', requireAuth, async (_req, res) => {
-    const result = await runWorkerTick(false);
-    res.json({ ok: true, ...result });
+    try {
+      const result = await runWorkerTick(false);
+      res.json({ ok: true, ...result });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Worker tick failed.' });
+    }
   });
 
   // ===== Frontend Serving (Vite dev middleware or production dist) =====
