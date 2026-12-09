@@ -11,7 +11,14 @@ import {
   triggerResearchWorker,
 } from './researchWorker.ts';
 import { computeNextValidSendUtc, isWithinLocalSendingWindow } from './timezone.ts';
-import type { Campaign, EmailSequenceStep, Lead, Mailbox, SentEmailSnapshot } from './types.ts';
+import type {
+  Campaign,
+  EmailSequenceStep,
+  Lead,
+  LeadListCampaignEnrollResult,
+  Mailbox,
+  SentEmailSnapshot,
+} from './types.ts';
 import { broadcastToOrg } from './ws.ts';
 
 let workerRunning = false;
@@ -42,7 +49,7 @@ export async function computeCapacityAwareSendSlot(params: {
   const todayUtc = now.toISOString().slice(0, 10);
   const recipientTz = lead.timezone || campaign.timezone || 'America/New_York';
   const baseTime =
-    delayDays <= 0 ? now : new Date(now.getTime() + Math.max(1, delayDays) * 24 * 60 * 60 * 1000);
+    delayDays <= 0 ? now : new Date(now.getTime() + delayDays * 24 * 60 * 60 * 1000);
 
   const [allOrgScheduled, mailboxes] = await Promise.all([
     db.listScheduledEmails(organizationId),
@@ -59,7 +66,7 @@ export async function computeCapacityAwareSendSlot(params: {
   let cursor = baseTime;
   let sawTodayFullReason = '';
 
-  for (let dayAttempt = 0; dayAttempt < 14; dayAttempt++) {
+  for (let dayAttempt = 0; dayAttempt < 60; dayAttempt++) {
     const slotUtc = computeNextValidSendUtc(
       cursor,
       recipientTz,
@@ -159,10 +166,10 @@ export async function generateStepForCampaignLead(
   now: Date = new Date()
 ): Promise<void> {
   const campaign = await db.getCampaign(organizationId, campaignId);
-  if (!campaign || campaign.status === 'paused' || campaign.status === 'stopped') return;
+  if (!campaign || campaign.status !== 'active') return;
   const campLead = await db.getCampaignLead(organizationId, campaignLeadId);
   if (!campLead) return;
-  if (['replied', 'bounced', 'unsubscribed', 'suppressed', 'paused', 'needs_attention'].includes(campLead.status)) {
+  if (['replied', 'bounced', 'unsubscribed', 'suppressed', 'paused', 'needs_attention', 'completed'].includes(campLead.status)) {
     return;
   }
 
@@ -170,13 +177,52 @@ export async function generateStepForCampaignLead(
   if (!lead) return;
 
   const suppressed = await db.isSuppressed(organizationId, lead.email, campaignId);
-  if (suppressed) {
-    await db.updateCampaignLead(organizationId, campaignLeadId, { status: 'suppressed' });
+  if (suppressed || ['bounced', 'unsubscribed', 'suppressed'].includes(lead.outreach_status)) {
+    const mappedStatus =
+      lead.outreach_status === 'bounced' || lead.outreach_status === 'unsubscribed'
+        ? lead.outreach_status
+        : 'suppressed';
+    await db.updateCampaignLead(organizationId, campaignLeadId, { status: mappedStatus });
+    await checkCampaignCompletion(organizationId, campaign);
     return;
   }
 
-  // Automatic research if pending/failed; NEVER re-crawl if already completed or actively researching
-  if (lead.website && (lead.research_status === 'pending' || lead.research_status === 'failed')) {
+  // Prevent duplicating an already active or sent step
+  const existingCampaignEmails = await db.listScheduledEmails(organizationId, campaignId);
+  const existingStepEmail = existingCampaignEmails.find(
+    (s) =>
+      s.campaign_lead_id === campaignLeadId &&
+      s.step_number === stepNumber &&
+      (s.status === 'sent' || s.status === 'pending' || s.status === 'processing')
+  );
+  if (existingStepEmail && scheduleSendAfter) {
+    if (existingStepEmail.status === 'sent') {
+      await db.updateCampaignLead(organizationId, campaignLeadId, {
+        current_step: stepNumber,
+        status: stepNumber >= 4 ? 'completed' : 'in_sequence',
+        last_sent_at: existingStepEmail.sent_at || campLead.last_sent_at,
+        next_send_at: stepNumber >= 4 ? null : campLead.next_send_at,
+      });
+      if (stepNumber >= 4) {
+        await checkCampaignCompletion(organizationId, campaign);
+      }
+    } else {
+      await db.updateCampaignLead(organizationId, campaignLeadId, {
+        current_step: stepNumber,
+        status: existingStepEmail.approval_status === 'pending_review' ? 'waiting_eligibility' : 'scheduled',
+        assigned_mailbox_id: existingStepEmail.mailbox_id || campLead.assigned_mailbox_id,
+        next_send_at: existingStepEmail.scheduled_for_utc,
+        attention_reason: '',
+      });
+    }
+    return;
+  }
+
+  // Automatic research if pending/waiting/retrying/failed; NEVER re-crawl if already completed
+  if (
+    lead.website &&
+    ['pending', 'failed'].includes(lead.research_status)
+  ) {
     try {
       await researchLeadWebsite(organizationId, lead.id);
     } catch {
@@ -314,13 +360,20 @@ export async function generateStepForCampaignLead(
 
   if (scheduleSendAfter && campaign.status === 'active') {
     const isAutonomousApprove = campaign.autonomous_approval !== false;
-    const delayDays = stepNumber === 1 ? 0 : Math.max(1, stepCfg.delay_days);
+    const rawDelayDays = stepNumber === 1 ? 0 : Math.max(0, Number(stepCfg.delay_days ?? 0));
+    const anchorBase = (() => {
+      if (stepNumber <= 1 || rawDelayDays <= 0 || !campLead.last_sent_at) return now;
+      const lastSentMs = Date.parse(campLead.last_sent_at);
+      if (!Number.isFinite(lastSentMs)) return now;
+      const targetMs = lastSentMs + rawDelayDays * 24 * 60 * 60 * 1000;
+      return new Date(Math.max(targetMs, now.getTime()));
+    })();
     const slot = await computeCapacityAwareSendSlot({
       organizationId,
       campaign,
       lead,
-      delayDays,
-      now,
+      delayDays: stepNumber > 1 && !campLead.last_sent_at ? rawDelayDays : 0,
+      now: anchorBase,
       preferredMailboxId: campLead.assigned_mailbox_id,
       jitterMinutes: process.env.GLIDE_TEST_MODE === '1' ? 0 : Math.floor(Math.random() * 10),
     });
@@ -472,6 +525,8 @@ export async function processDueJobs(now: Date = new Date()): Promise<number> {
       const p =
         job.job_type === 'research_lead'
           ? 20
+          : job.job_type === 'assign_leads_to_list'
+          ? 15
           : job.job_type === 'generate_sequence'
           ? await getPriority(job.organization_id, String(job.payload.campaignId || ''))
           : 1;
@@ -491,11 +546,101 @@ export async function processDueJobs(now: Date = new Date()): Promise<number> {
         if (leadId) {
           await researchLeadWebsite(job.organization_id, leadId);
         }
+      } else if (job.job_type === 'assign_leads_to_list') {
+        const listIds = Array.isArray(job.payload.listIds)
+          ? job.payload.listIds.map(String).filter(Boolean)
+          : typeof job.payload.listId === 'string' && job.payload.listId
+          ? [job.payload.listId]
+          : [];
+        const selectAllMatching = Boolean(job.payload.selectAllMatching);
+        const filter =
+          job.payload.filter && typeof job.payload.filter === 'object'
+            ? (job.payload.filter as Record<string, string>)
+            : {};
+        let targetLeadIds = Array.isArray(job.payload.leadIds)
+          ? job.payload.leadIds.map(String).filter(Boolean)
+          : [];
+        if (selectAllMatching && targetLeadIds.length === 0) {
+          targetLeadIds = await db.listMatchingLeadIds(job.organization_id, {
+            search: filter.search || '',
+            statusFilter: (filter.statusFilter as 'all') || 'all',
+            tag: filter.tag || '',
+            listId: filter.listId || '',
+          });
+        }
+
+        let totalAdded = 0;
+        let totalSkipped = 0;
+        for (const listId of listIds) {
+          const res = await db.addLeadsToList(job.organization_id, listId, targetLeadIds, (prog) => {
+            broadcastToOrg(job.organization_id, 'lead_list:assignment_progress', {
+              jobId: job.id,
+              listId,
+              processed: prog.processed,
+              total: prog.total,
+              added: prog.added,
+              skipped: prog.skipped,
+            });
+          });
+          totalAdded += res.added;
+          totalSkipped += res.skipped;
+        }
+        const assignLog = await db.logActivity({
+          organization_id: job.organization_id,
+          actor_id: null,
+          entity_type: 'lead_list',
+          entity_id: listIds[0] || 'bulk',
+          action: 'lead_list_assigned',
+          summary: `Assigned ${totalAdded} lead membership(s) across ${listIds.length} list(s) (${totalSkipped} skipped/duplicate).`,
+          level: 'info',
+        });
+        broadcastToOrg(job.organization_id, 'lead_list:updated', {
+          jobId: job.id,
+          listIds,
+          added: totalAdded,
+          skipped: totalSkipped,
+        });
+        broadcastToOrg(job.organization_id, 'activity:logged', assignLog);
       } else if (job.job_type === 'generate_sequence') {
         const campaignId = String(job.payload.campaignId || '');
         const campaignLeadId = String(job.payload.campaignLeadId || '');
         const stepNumber = Number(job.payload.stepNumber || 1);
         const scheduleSend = job.payload.scheduleSend !== false;
+
+        const targetCampaign = await db.getCampaign(job.organization_id, campaignId);
+        const targetCampLead = await db.getCampaignLead(job.organization_id, campaignLeadId);
+
+        if (!targetCampaign || targetCampaign.status !== 'active') {
+          if (targetCampaign?.status === 'paused' && targetCampLead?.status === 'copy_generating') {
+            await db.updateCampaignLead(job.organization_id, campaignLeadId, { status: 'queued' });
+          }
+          await db.updateJob(job.id, {
+            status: 'completed',
+            locked_at: null,
+            last_error: `Skipped generate_sequence: campaign is ${targetCampaign?.status || 'deleted'}`,
+          });
+          broadcastToOrg(job.organization_id, 'job:updated', { id: job.id, job_type: job.job_type, status: 'completed' });
+          continue;
+        }
+
+        if (targetCampLead) {
+          const targetLead = await db.getLead(job.organization_id, targetCampLead.lead_id);
+          const createdAgeMs = Math.max(0, now.getTime() - (Date.parse(job.created_at) || now.getTime()));
+          if (
+            targetLead?.website?.trim() &&
+            targetLead.research_status === 'researching' &&
+            createdAgeMs < 180_000 &&
+            process.env.GLIDE_TEST_MODE !== '1'
+          ) {
+            await db.deferJobRunAt(
+              job.id,
+              new Date(now.getTime() + 15_000).toISOString(),
+              'Waiting for active website research to complete before generating copy.'
+            );
+            continue;
+          }
+        }
+
         await generateStepForCampaignLead(job.organization_id, campaignId, campaignLeadId, stepNumber, scheduleSend, now);
       } else if (job.job_type === 'poll_imap') {
         const mailboxId = String(job.payload.mailboxId || '');
@@ -543,13 +688,19 @@ export async function processDueEmails(now: Date = new Date()): Promise<number> 
     if (!claimed) continue;
 
     try {
-      // Check 1: Campaign exists and is active
+      // Check 1: Campaign exists and is active (preserve original scheduled_for_utc if paused!)
       const campaign = await db.getCampaign(emailRow.organization_id, emailRow.campaign_id);
       if (!campaign || campaign.status !== 'active') {
-        await db.updateScheduledEmail(emailRow.id, {
-          status: campaign?.status === 'stopped' ? 'cancelled' : 'pending',
-          scheduled_for_utc: new Date(now.getTime() + 15 * 60_000).toISOString(),
-        });
+        if (!campaign || campaign.status === 'stopped') {
+          await db.updateScheduledEmail(emailRow.id, {
+            status: 'cancelled',
+            last_error: 'Campaign stopped.',
+          });
+        } else {
+          await db.updateScheduledEmail(emailRow.id, {
+            status: 'pending',
+          });
+        }
         continue;
       }
 
@@ -858,7 +1009,12 @@ export async function processDueEmails(now: Date = new Date()): Promise<number> 
   return sentCount;
 }
 
-async function checkCampaignCompletion(organizationId: string, campaign: Campaign): Promise<void> {
+export async function checkCampaignCompletion(organizationId: string, campaignOrId: Campaign | string): Promise<void> {
+  const campaign =
+    typeof campaignOrId === 'string'
+      ? await db.getCampaign(organizationId, campaignOrId)
+      : campaignOrId;
+  if (!campaign) return;
   const leads = await db.listCampaignLeads(organizationId, campaign.id);
   if (leads.length === 0) return;
   const anyActive = leads.some((l) =>
@@ -893,59 +1049,446 @@ async function pollImapAcrossOrgs(): Promise<number> {
   return totalIngested;
 }
 
-export async function runWorkerTick(
-  includeImap = false,
-  now: Date = new Date()
-): Promise<{
-  jobsProcessed: number;
-  emailsSent: number;
-  imapIngested: number;
-}> {
-  if (workerRunning) {
-    return { jobsProcessed: 0, emailsSent: 0, imapIngested: 0 };
-  }
-  workerRunning = true;
-  try {
-    await resetRolledOverMailboxes(now);
-    const researchStatus = getResearchWorkerRuntimeStatus();
-    const researchDispatched = researchStatus.started
-      ? (triggerResearchWorker(), 0)
-      : await runResearchWorkerCycle({
-          skipBackfill: true,
-          waitForCompletion: true,
-        }).catch(() => 0);
-    const jobsProcessed = (await processDueJobs(now)) + researchDispatched;
-    const emailsSent = await processDueEmails(now);
-    let imapIngested = 0;
-    if (includeImap) {
-      imapIngested = await pollImapAcrossOrgs();
+export async function recalculatePendingCampaignSchedules(
+  organizationId: string,
+  campaignId: string,
+  now: Date = new Date(),
+  forceAllPending = false
+): Promise<number> {
+  const campaign = await db.getCampaign(organizationId, campaignId);
+  if (!campaign || campaign.status === 'stopped') return 0;
+
+  const [scheduled, campLeads, mailboxes] = await Promise.all([
+    db.listScheduledEmails(organizationId, campaignId),
+    db.listCampaignLeads(organizationId, campaignId),
+    db.listMailboxes(organizationId),
+  ]);
+
+  const leadIds = Array.from(new Set(scheduled.filter((s) => s.status === 'pending').map((s) => s.lead_id)));
+  const leads = await db.listLeadsByIds(organizationId, leadIds);
+  const leadMap = new Map(leads.map((l) => [l.id, l]));
+  const clMap = new Map(campLeads.map((cl) => [cl.id, cl]));
+  const eligibleMailboxIds = new Set(
+    mailboxes
+      .filter(
+        (m) =>
+          m.is_enabled &&
+          m.health_status !== 'disabled' &&
+          m.health_status !== 'error' &&
+          (campaign.mailbox_ids.length === 0 || campaign.mailbox_ids.includes(m.id))
+      )
+      .map((m) => m.id)
+  );
+
+  let updatedCount = 0;
+  for (const se of scheduled) {
+    if (se.status !== 'pending') continue;
+    const lead = leadMap.get(se.lead_id);
+    const cl = clMap.get(se.campaign_lead_id);
+    if (!lead || !cl) continue;
+
+    const scheduledTime = new Date(se.scheduled_for_utc);
+    const isOverdue = !Number.isFinite(scheduledTime.getTime()) || scheduledTime.getTime() < now.getTime();
+    const hasInvalidMailbox = Boolean(se.mailbox_id && eligibleMailboxIds.size > 0 && !eligibleMailboxIds.has(se.mailbox_id));
+    const needsWindowCheck =
+      forceAllPending ||
+      !isWithinLocalSendingWindow(
+        scheduledTime,
+        lead.timezone || campaign.timezone || 'America/New_York',
+        campaign.sending_days,
+        campaign.start_time,
+        campaign.end_time
+      );
+
+    if (!isOverdue && !hasInvalidMailbox && !needsWindowCheck) continue;
+
+    const anchorBase = isOverdue ? now : scheduledTime;
+    const slot = await computeCapacityAwareSendSlot({
+      organizationId,
+      campaign,
+      lead,
+      delayDays: 0,
+      now: anchorBase,
+      preferredMailboxId: hasInvalidMailbox ? null : se.mailbox_id || cl.assigned_mailbox_id,
+      excludeEmailId: se.id,
+      jitterMinutes: process.env.GLIDE_TEST_MODE === '1' ? 0 : Math.floor(Math.random() * 8),
+    });
+
+    await db.updateScheduledEmail(se.id, {
+      scheduled_for_utc: slot.scheduledForUtc,
+      mailbox_id: slot.mailboxId,
+    });
+    if (cl.current_step === se.step_number && ['scheduled', 'waiting_eligibility', 'paused'].includes(cl.status)) {
+      await db.updateCampaignLead(organizationId, cl.id, {
+        next_send_at: slot.scheduledForUtc,
+        assigned_mailbox_id: slot.mailboxId || cl.assigned_mailbox_id,
+      });
     }
-    return { jobsProcessed, emailsSent, imapIngested };
-  } finally {
-    workerRunning = false;
+    updatedCount++;
   }
+  return updatedCount;
 }
 
-export async function startAutonomousWorker(): Promise<void> {
-  await db.resetStaleRunningJobs();
-  await startResearchWorker();
-  if (intervalHandle) return;
+export async function launchCampaignLeads(
+  organizationId: string,
+  campaignId: string,
+  now: Date = new Date()
+): Promise<number> {
+  const campaign = await db.getCampaign(organizationId, campaignId);
+  if (!campaign || campaign.status !== 'active') return 0;
 
-  setTimeout(() => {
-    runWorkerTick(false).catch(() => {});
-  }, 2000);
+  await recalculatePendingCampaignSchedules(organizationId, campaignId, now, false);
 
-  intervalHandle = setInterval(() => {
-    imapPollCounter++;
-    const shouldPollImap = imapPollCounter % 4 === 0;
-    runWorkerTick(shouldPollImap).catch(() => {});
-  }, 15_000);
+  const [campLeads, scheduled, activeJobs] = await Promise.all([
+    db.listCampaignLeads(organizationId, campaignId),
+    db.listScheduledEmails(organizationId, campaignId),
+    db.listActiveJobsForCampaign(organizationId, campaignId),
+  ]);
+
+  const leadIds = Array.from(new Set(campLeads.map((cl) => cl.lead_id).filter(Boolean)));
+  const leads = await db.listLeadsByIds(organizationId, leadIds);
+  const leadMap = new Map(leads.map((l) => [l.id, l]));
+
+  let queued = 0;
+  for (const cl of campLeads) {
+    if (['replied', 'bounced', 'unsubscribed', 'suppressed', 'completed', 'needs_attention'].includes(cl.status)) {
+      continue;
+    }
+
+    const lead = leadMap.get(cl.lead_id);
+    if (!lead || ['replied', 'interested', 'bounced', 'unsubscribed', 'suppressed'].includes(lead.outreach_status)) {
+      const exitStatus =
+        lead?.outreach_status === 'bounced' || lead?.outreach_status === 'unsubscribed'
+          ? lead.outreach_status
+          : lead?.outreach_status === 'replied' || lead?.outreach_status === 'interested'
+          ? 'replied'
+          : 'suppressed';
+      await db.updateCampaignLead(organizationId, cl.id, { status: exitStatus, next_send_at: null });
+      continue;
+    }
+
+    const clEmails = scheduled.filter((s) => s.campaign_lead_id === cl.id);
+    let targetStep = Math.max(1, Math.min(4, cl.current_step || 1));
+
+    // Advance past any already-sent step up to step 4
+    while (
+      targetStep <= 4 &&
+      clEmails.some((s) => s.step_number === targetStep && s.status === 'sent')
+    ) {
+      if (targetStep >= 4) {
+        await db.updateCampaignLead(organizationId, cl.id, {
+          current_step: 4,
+          status: 'completed',
+          next_send_at: null,
+        });
+        targetStep = 5;
+        break;
+      }
+      targetStep++;
+    }
+    if (targetStep > 4) continue;
+
+    // If a non-cancelled pending/processing email already exists for targetStep, restore status without duplicating!
+    const existingActiveEmail = clEmails.find(
+      (s) => s.step_number === targetStep && (s.status === 'pending' || s.status === 'processing')
+    );
+    if (existingActiveEmail) {
+      const targetClStatus =
+        existingActiveEmail.approval_status === 'pending_review' ? 'waiting_eligibility' : 'scheduled';
+      if (
+        cl.status !== targetClStatus ||
+        cl.current_step !== targetStep ||
+        cl.next_send_at !== existingActiveEmail.scheduled_for_utc
+      ) {
+        await db.updateCampaignLead(organizationId, cl.id, {
+          current_step: targetStep,
+          status: targetClStatus,
+          assigned_mailbox_id: existingActiveEmail.mailbox_id || cl.assigned_mailbox_id,
+          next_send_at: existingActiveEmail.scheduled_for_utc,
+        });
+      }
+      continue;
+    }
+
+    // Only enqueue if no pending or running generate_sequence job already exists for this campaignLead/step
+    const hasPendingGenJob = activeJobs.some(
+      (j) =>
+        j.job_type === 'generate_sequence' &&
+        String(j.payload.campaignLeadId || '') === cl.id &&
+        Number(j.payload.stepNumber || 1) === targetStep
+    );
+
+    if (['queued', 'paused', 'waiting_eligibility', 'scheduled', 'in_sequence', 'copy_generating'].includes(cl.status)) {
+      await enqueueLeadResearchIfNeeded(organizationId, cl.lead_id);
+      if (cl.status !== 'queued' || cl.current_step !== targetStep) {
+        await db.updateCampaignLead(organizationId, cl.id, {
+          current_step: targetStep,
+          status: 'queued',
+        });
+      }
+      if (!hasPendingGenJob) {
+        await db.enqueueJob(
+          organizationId,
+          'generate_sequence',
+          {
+            campaignId,
+            campaignLeadId: cl.id,
+            stepNumber: targetStep,
+            scheduleSend: true,
+          },
+          now.toISOString()
+        );
+        queued++;
+      }
+    }
+  }
+
+  await checkCampaignCompletion(organizationId, campaign);
+  triggerAsyncWorkerTick();
+  return queued;
 }
 
-export function triggerAsyncWorkerTick(): void {
-  setTimeout(() => {
-    runWorkerTick(false).catch(() => {});
-  }, 50);
+export async function pauseCampaignExecution(organizationId: string, campaignId: string): Promise<Campaign | null> {
+  const existing = await db.getCampaign(organizationId, campaignId);
+  if (!existing) return null;
+  if (existing.status === 'stopped') {
+    throw new Error('Stopped campaigns cannot be paused. Duplicate this campaign to run it again.');
+  }
+  const updated = await db.updateCampaign(organizationId, campaignId, { status: 'paused' });
+  await db.cancelPendingJobsForCampaign(organizationId, campaignId);
+
+  // Reset any in-flight copy_generating leads whose job hasn't completed back to queued so resume picks them up cleanly
+  const campLeads = await db.listCampaignLeads(organizationId, campaignId);
+  for (const cl of campLeads) {
+    if (cl.status === 'copy_generating') {
+      await db.updateCampaignLead(organizationId, cl.id, { status: 'queued' });
+    }
+  }
+  return updated;
+}
+
+export async function stopCampaignExecution(organizationId: string, campaignId: string): Promise<Campaign | null> {
+  const existing = await db.getCampaign(organizationId, campaignId);
+  if (!existing) return null;
+  const updated = await db.updateCampaign(organizationId, campaignId, { status: 'stopped' });
+  await db.cancelPendingEmailsForCampaign(organizationId, campaignId);
+  await db.cancelPendingJobsForCampaign(organizationId, campaignId);
+
+  const campLeads = await db.listCampaignLeads(organizationId, campaignId);
+  for (const cl of campLeads) {
+    if (['queued', 'waiting_eligibility', 'copy_generating', 'scheduled', 'in_sequence'].includes(cl.status)) {
+      await db.updateCampaignLead(organizationId, cl.id, {
+        status: 'paused',
+        next_send_at: null,
+        attention_reason: cl.attention_reason || 'Halted because campaign was stopped.',
+      });
+    }
+  }
+  return updated;
+}
+
+export async function retryCampaignLeadExecution(
+  organizationId: string,
+  campaignId: string,
+  campaignLeadId: string,
+  now: Date = new Date()
+): Promise<{ stepNumber: number; researchQueued: boolean }> {
+  const campaign = await db.getCampaign(organizationId, campaignId);
+  const campLead = await db.getCampaignLead(organizationId, campaignLeadId);
+  if (!campaign || !campLead || campLead.campaign_id !== campaignId) {
+    throw new Error('Campaign or enrolled lead not found.');
+  }
+  if (campaign.status === 'stopped') {
+    throw new Error('Cannot retry leads on a stopped campaign. Duplicate the campaign instead.');
+  }
+  if (['replied', 'bounced', 'unsubscribed', 'suppressed', 'completed'].includes(campLead.status)) {
+    throw new Error(`Cannot retry a lead with terminal status "${campLead.status}".`);
+  }
+
+  const scheduled = await db.listScheduledEmails(organizationId, campaignId);
+  const clEmails = scheduled.filter((s) => s.campaign_lead_id === campaignLeadId);
+  let targetStep = Math.max(1, Math.min(4, campLead.current_step || 1));
+  while (targetStep < 4 && clEmails.some((s) => s.step_number === targetStep && s.status === 'sent')) {
+    targetStep++;
+  }
+
+  // If a pending email already exists for targetStep (for example, failed manual send doesn't match 'pending'), cancel failed? Failed is already 'failed'.
+  // Re-trigger research if failed or pending
+  const researchQueued = await enqueueLeadResearchIfNeeded(organizationId, campLead.lead_id, 60);
+
+  await db.updateCampaignLead(organizationId, campaignLeadId, {
+    status: 'queued',
+    current_step: targetStep,
+    attention_reason: '',
+  });
+
+  const alreadyQueued = await db.hasPendingJobForCampaignLead(
+    organizationId,
+    'generate_sequence',
+    campaignId,
+    campaignLeadId,
+    targetStep
+  );
+  if (!alreadyQueued && campaign.status === 'active') {
+    await db.enqueueJob(
+      organizationId,
+      'generate_sequence',
+      {
+        campaignId,
+        campaignLeadId,
+        stepNumber: targetStep,
+        scheduleSend: true,
+      },
+      now.toISOString()
+    );
+  }
+
+  triggerAsyncWorkerTick();
+  return { stepNumber: targetStep, researchQueued };
+}
+
+export async function enrollLeadsIntoCampaignWithDedup(
+  organizationId: string,
+  campaignId: string,
+  rawLeadIds: string[]
+): Promise<LeadListCampaignEnrollResult> {
+  const campaign = await db.getCampaign(organizationId, campaignId);
+  if (!campaign) {
+    throw new Error('Campaign not found.');
+  }
+
+  const cleanIds = Array.from(new Set(rawLeadIds.map(String).filter(Boolean)));
+  if (cleanIds.length === 0) {
+    return {
+      added: 0,
+      alreadyEnrolled: 0,
+      duplicateProspects: 0,
+      suppressed: 0,
+      ineligible: 0,
+      researchQueued: 0,
+      totalTargeted: 0,
+    };
+  }
+
+  const [existingCampaignLeads, suppressionRecords, targetLeads] = await Promise.all([
+    db.listCampaignLeads(organizationId, campaignId),
+    db.listSuppressionRecords(organizationId),
+    db.listLeadsByIds(organizationId, cleanIds),
+  ]);
+
+  const existingLeadIds = existingCampaignLeads.map((cl) => cl.lead_id);
+  const existingEnrolledLeads =
+    existingLeadIds.length > 0 ? await db.listLeadsByIds(organizationId, existingLeadIds) : [];
+
+  const alreadyEnrolledLeadIdSet = new Set<string>(existingLeadIds);
+  const enrolledEmailSet = new Set<string>(
+    existingEnrolledLeads.map((l) => l.email.trim().toLowerCase()).filter(Boolean)
+  );
+  const suppressedEmailSet = new Set<string>(
+    suppressionRecords
+      .filter((r) => r.scope === 'global' || (r.scope === 'campaign' && r.campaign_id === campaignId))
+      .map((r) => r.email.trim().toLowerCase())
+      .filter(Boolean)
+  );
+  const leadsById = new Map<string, Lead>(targetLeads.map((l) => [l.id, l]));
+
+  let alreadyEnrolled = 0;
+  let duplicateProspects = 0;
+  let suppressed = 0;
+  let ineligible = 0;
+  const eligibleLeads: Lead[] = [];
+
+  for (const leadId of cleanIds) {
+    const lead = leadsById.get(leadId);
+    if (!lead) {
+      ineligible++;
+      continue;
+    }
+    if (alreadyEnrolledLeadIdSet.has(lead.id)) {
+      alreadyEnrolled++;
+      continue;
+    }
+    const normEmail = lead.email.trim().toLowerCase();
+    if ((normEmail && suppressedEmailSet.has(normEmail)) || lead.outreach_status === 'suppressed') {
+      suppressed++;
+      continue;
+    }
+    if (lead.outreach_status === 'bounced' || lead.outreach_status === 'unsubscribed') {
+      ineligible++;
+      continue;
+    }
+    if (normEmail && enrolledEmailSet.has(normEmail)) {
+      duplicateProspects++;
+      continue;
+    }
+    eligibleLeads.push(lead);
+    alreadyEnrolledLeadIdSet.add(lead.id);
+    if (normEmail) {
+      enrolledEmailSet.add(normEmail);
+    }
+  }
+
+  const createdCampaignLeads =
+    eligibleLeads.length > 0
+      ? await db.bulkAddLeadsToCampaign(
+          organizationId,
+          campaignId,
+          eligibleLeads.map((l) => l.id)
+        )
+      : [];
+
+  const added = createdCampaignLeads.length;
+
+  if (campaign.status === 'active' && createdCampaignLeads.length > 0) {
+    await db.bulkEnqueueJobs(
+      organizationId,
+      'generate_sequence',
+      createdCampaignLeads.map((cl) => ({
+        campaignId,
+        campaignLeadId: cl.id,
+        stepNumber: 1,
+        scheduleSend: true,
+      }))
+    );
+  }
+
+  let researchQueued = 0;
+  const researchCandidates = eligibleLeads.filter(
+    (l) => Boolean(l.website?.trim()) && (l.research_status === 'pending' || l.research_status === 'failed')
+  );
+  for (let i = 0; i < researchCandidates.length; i += 20) {
+    const chunk = researchCandidates.slice(i, i + 20);
+    const results = await Promise.all(
+      chunk.map((lead) =>
+        db.enqueueResearchJob(organizationId, {
+          leadId: lead.id,
+          priority: 50,
+          researchVersion: lead.research_version ?? 1,
+          force: lead.research_status === 'failed',
+        })
+      )
+    );
+    for (const r of results) {
+      if (r.created || r.job) researchQueued++;
+    }
+  }
+
+  if (researchQueued > 0) {
+    triggerResearchWorker();
+  }
+  if ((campaign.status === 'active' && added > 0) || researchQueued > 0) {
+    triggerAsyncWorkerTick();
+  }
+
+  return {
+    added,
+    alreadyEnrolled,
+    duplicateProspects,
+    suppressed,
+    ineligible,
+    researchQueued,
+    totalTargeted: cleanIds.length,
+  };
 }
 
 export async function enqueueLeadResearchIfNeeded(
@@ -955,54 +1498,76 @@ export async function enqueueLeadResearchIfNeeded(
 ): Promise<boolean> {
   const lead = await db.getLead(organizationId, leadId);
   if (!lead || !lead.website?.trim()) return false;
-  if (lead.research_status !== 'pending' && lead.research_status !== 'failed') return false;
+  if (lead.research_status === 'completed') {
+    const existingReport = await db.getLeadResearch(organizationId, lead.id);
+    if (existingReport) return false;
+  }
   const res = await db.enqueueResearchJob(organizationId, {
     leadId,
     priority,
     researchVersion: lead.research_version ?? 1,
     force: lead.research_status === 'failed',
   });
-  if (res.created) {
+  if (res.created || res.reason === 'reset_to_waiting') {
     triggerResearchWorker();
+    return true;
   }
-  return Boolean(res.created || res.job);
+  return Boolean(res.job);
 }
 
-export async function launchCampaignLeads(organizationId: string, campaignId: string): Promise<number> {
-  const [campLeads, scheduled] = await Promise.all([
-    db.listCampaignLeads(organizationId, campaignId),
-    db.listScheduledEmails(organizationId, campaignId),
-  ]);
-  let queued = 0;
-  for (const cl of campLeads) {
-    if (cl.status === 'queued' || cl.status === 'paused' || cl.status === 'waiting_eligibility') {
-      await enqueueLeadResearchIfNeeded(organizationId, cl.lead_id);
-      await db.updateCampaignLead(organizationId, cl.id, { status: 'queued' });
-      await db.enqueueJob(organizationId, 'generate_sequence', {
-        campaignId,
-        campaignLeadId: cl.id,
-        stepNumber: cl.current_step || 1,
-        scheduleSend: true,
-      });
-      queued++;
-    } else if (cl.status === 'in_sequence' && cl.current_step < 4) {
-      const nextStep = cl.current_step + 1;
-      const hasNextStepEmail = scheduled.some(
-        (s) => s.campaign_lead_id === cl.id && s.step_number === nextStep && (s.status === 'pending' || s.status === 'sent')
-      );
-      if (!hasNextStepEmail) {
-        await db.enqueueJob(organizationId, 'generate_sequence', {
-          campaignId,
-          campaignLeadId: cl.id,
-          stepNumber: nextStep,
-          scheduleSend: true,
-        });
-        queued++;
+export async function runWorkerTick(
+  includeImap = true,
+  now: Date = new Date()
+): Promise<{
+  jobsProcessed: number;
+  emailsSent: number;
+  imapIngested: number;
+  researchDispatched: number;
+}> {
+  if (workerRunning) {
+    return { jobsProcessed: 0, emailsSent: 0, imapIngested: 0, researchDispatched: 0 };
+  }
+  workerRunning = true;
+  let jobsProcessed = 0;
+  let emailsSent = 0;
+  let imapIngested = 0;
+  let researchDispatched = 0;
+  try {
+    await db.resetStaleRunningJobs();
+    await resetRolledOverMailboxes(now);
+
+    researchDispatched = await runResearchWorkerCycle({
+      waitForCompletion: process.env.GLIDE_TEST_MODE === '1',
+    }).catch(() => 0);
+
+    jobsProcessed = await processDueJobs(now);
+    emailsSent = await processDueEmails(now);
+
+    if (includeImap) {
+      imapPollCounter++;
+      if (imapPollCounter % 4 === 1) {
+        imapIngested = await pollImapAcrossOrgs();
       }
     }
+  } finally {
+    workerRunning = false;
   }
-  triggerAsyncWorkerTick();
-  return queued;
+  return { jobsProcessed, emailsSent, imapIngested, researchDispatched };
+}
+
+export function triggerAsyncWorkerTick(): void {
+  setTimeout(() => {
+    runWorkerTick(false).catch(() => {});
+  }, 50);
+}
+
+export async function startAutonomousWorker(): Promise<void> {
+  await startResearchWorker();
+  if (intervalHandle) return;
+  intervalHandle = setInterval(() => {
+    runWorkerTick(true).catch(() => {});
+  }, 15_000);
+  runWorkerTick(false).catch(() => {});
 }
 
 export type { Lead };

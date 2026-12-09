@@ -1084,17 +1084,17 @@ export function SettingsPage() {
           </div>
 
           <div>
-            <label className="block text-slate-400 mb-1">Worker Concurrency (1–5)</label>
+            <label className="block text-slate-400 mb-1">Worker Concurrency (1–10)</label>
             <input
               type="number"
               min={1}
-              max={5}
+              max={10}
               value={researchConcurrency}
-              onChange={(e) => setResearchConcurrency(Math.max(1, Math.min(5, Number(e.target.value) || 1)))}
+              onChange={(e) => setResearchConcurrency(Math.max(1, Math.min(10, Number(e.target.value) || 1)))}
               className="w-full bg-[#060913] border border-slate-800 rounded-lg px-3 py-2 text-white font-mono"
             />
             <p className="text-[11px] text-slate-500 mt-1">
-              Recommended: 1 for free/tier-1 Groq accounts to avoid concurrent TPM spikes.
+              Recommended: 1 for single-key free Groq; 4–8 when pooling multiple rotated keys.
             </p>
           </div>
 

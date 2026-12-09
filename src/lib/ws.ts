@@ -9,13 +9,18 @@ export interface RealtimeEvent {
 export function useRealtimeSocket(
   token: string | null,
   onEvent: (evt: RealtimeEvent) => void,
-  enabled = Boolean(token)
+  enabled = Boolean(token),
+  onUnauthenticated?: () => void
 ): { status: 'connected' | 'connecting' | 'disconnected' } {
   const [status, setStatus] = useState<'connected' | 'connecting' | 'disconnected'>('disconnected');
   const handlerRef = useRef(onEvent);
   handlerRef.current = onEvent;
+  const unauthRef = useRef(onUnauthenticated);
+  unauthRef.current = onUnauthenticated;
+  const unauthNotifiedRef = useRef(false);
 
   useEffect(() => {
+    unauthNotifiedRef.current = false;
     if (!enabled && !token) {
       setStatus('disconnected');
       return;
@@ -38,7 +43,7 @@ export function useRealtimeSocket(
 
       ws.onopen = () => {
         attempt = 0;
-        setStatus('connected');
+        if (pingTimer) clearInterval(pingTimer);
         pingTimer = setInterval(() => {
           if (ws?.readyState === WebSocket.OPEN) {
             ws.send(JSON.stringify({ type: 'ping' }));
@@ -49,9 +54,25 @@ export function useRealtimeSocket(
       ws.onmessage = (msg) => {
         try {
           const parsed = JSON.parse(msg.data) as RealtimeEvent;
-          if (parsed.event && parsed.event !== 'pong') {
-            handlerRef.current(parsed);
+          if (!parsed.event || parsed.event === 'pong') return;
+
+          if (parsed.event === 'ws:connected') {
+            setStatus('connected');
+            unauthNotifiedRef.current = false;
+            return;
           }
+
+          if (parsed.event === 'ws:unauthenticated') {
+            setStatus('disconnected');
+            if (!unauthNotifiedRef.current) {
+              unauthNotifiedRef.current = true;
+              unauthRef.current?.();
+            }
+            ws?.close();
+            return;
+          }
+
+          handlerRef.current(parsed);
         } catch {
           // Ignore malformed message
         }

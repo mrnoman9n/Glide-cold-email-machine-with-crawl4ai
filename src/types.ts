@@ -85,6 +85,9 @@ export interface Lead {
   research_last_attempt_at?: string | null;
   research_provider_attempted?: string | null;
   research_model_attempted?: string | null;
+  research_key_name?: string | null;
+  research_crawl_endpoint?: string | null;
+  research_crawl_status?: string | null;
   research_status: 'pending' | 'researching' | 'completed' | 'failed' | 'skipped';
   outreach_status: 'new' | 'queued' | 'in_sequence' | 'replied' | 'interested' | 'bounced' | 'unsubscribed' | 'suppressed' | 'completed';
   created_at: string;
@@ -99,13 +102,45 @@ export interface PaginatedLeadsResponse {
   totalPages: number;
   counts: {
     all: number;
+    new: number;
+    queued: number;
+    researching: number;
     researched: number;
     pending_research: number;
     processing: number;
     failed: number;
+    draft_generated: number;
+    approved: number;
+    sent: number;
     interested: number;
   };
   availableTags: string[];
+}
+
+export interface LeadList {
+  id: string;
+  name: string;
+  description: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface LeadListWithStats extends LeadList {
+  total_leads: number;
+  researched_leads: number;
+  pending_research_leads: number;
+  failed_leads: number;
+  campaign_enrolled_count: number;
+}
+
+export interface LeadListCampaignEnrollResult {
+  added: number;
+  alreadyEnrolled: number;
+  duplicateProspects: number;
+  suppressed: number;
+  ineligible: number;
+  researchQueued: number;
+  totalTargeted: number;
 }
 
 export interface ResearchJobSummary {
@@ -129,6 +164,12 @@ export interface ResearchJobSummary {
   model_used: string;
   provider_attempted?: string;
   model_attempted?: string;
+  key_id_used?: string;
+  key_name_used?: string;
+  crawl_endpoint_used?: string;
+  crawl_status?: string;
+  crawl_error?: string;
+  updated_at?: string;
   lead_email?: string;
   company_name?: string;
   website?: string;
@@ -176,6 +217,12 @@ export interface ResearchDashboardStats {
     otpmLimit: number;
     activeKeysAvailable: number;
     totalConfiguredKeys: number;
+    undecryptableKeys?: number;
+  };
+  crawlHealth?: {
+    primaryUrl: string;
+    fallbackUrl: string;
+    recentSuccessRatePct?: number;
   };
   recentJobs: ResearchJobSummary[];
 }
@@ -281,9 +328,13 @@ export interface Campaign {
   ab_testing_guidelines: string;
   leads_count?: number;
   sent_count?: number;
+  pending_count?: number;
+  failed_count?: number;
+  completed_count?: number;
   replies_count?: number;
   positive_count?: number;
   created_at: string;
+  updated_at?: string;
 }
 
 export interface EmailSequenceStep {
@@ -354,18 +405,29 @@ export interface CampaignMetrics {
   total_leads: number;
   research_completed: number;
   research_pending: number;
+  research_failed?: number;
   waiting_for_eligibility: number;
+  waiting_email_generation?: number;
+  scheduled_leads?: number;
+  completed_leads?: number;
+  completion_pct?: number;
   needs_attention: number;
   emails_generated: number;
   ai_approved: number;
   pending_manual_review: number;
   scheduled_for_sending: number;
+  emails_sent?: number;
+  emails_pending?: number;
   sent_today: number;
   remaining_daily_capacity: number;
   queued_for_tomorrow: number;
   failed_emails: number;
+  bounced_emails?: number;
+  unsubscribed_emails?: number;
   replies: number;
   interested_prospects: number;
+  last_activity_at?: string | null;
+  daily_stats?: Array<{ date: string; sent: number; failed: number; replies: number }>;
 }
 
 export interface EmailHistoryItem extends ScheduledEmail {
@@ -379,6 +441,7 @@ export interface EmailHistoryItem extends ScheduledEmail {
 export interface LeadDetailResponse {
   lead: Lead;
   research: LeadResearch | null;
+  leadLists?: Array<{ id: string; name: string; description: string; added_at: string }>;
   campaignLeads: Array<{
     id: string;
     campaign_id: string;
@@ -633,6 +696,7 @@ export interface SafeGeminiApiKey {
   error_count: number;
   rate_limit_count: number;
   has_key: boolean;
+  is_decryptable?: boolean;
   project_scope: string;
   active_cooldowns: Array<{
     model: string;

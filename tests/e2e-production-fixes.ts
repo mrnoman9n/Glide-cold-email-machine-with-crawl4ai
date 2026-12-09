@@ -9,15 +9,37 @@ type MockTableRow = Record<string, unknown>;
 function startMockPostgrestServer() {
   const tables: Record<string, MockTableRow[]> = {
     organizations: [],
-    application_settings: [],
+    users: [],
+    user_sessions: [],
     leads: [],
+    lead_lists: [],
+    lead_list_members: [],
     lead_research: [],
-    research_jobs: [],
+    mailboxes: [],
+    campaigns: [],
+    email_sequences: [],
     campaign_leads: [],
+    email_variations: [],
     scheduled_emails: [],
     email_events: [],
     conversations: [],
+    messages: [],
     suppression_records: [],
+    knowledge_base: [],
+    knowledge_embeddings: [],
+    ai_agents: [],
+    agent_configurations: [],
+    prompt_versions: [],
+    background_jobs: [],
+    activity_logs: [],
+    notifications: [],
+    application_settings: [],
+    research_jobs: [],
+    crawl_cache: [],
+    learning_insights: [],
+    gemini_api_keys: [],
+    gemini_rate_limits: [],
+    gemini_usage_logs: [],
   };
 
   const applyFilter = (rows: MockTableRow[], key: string, rawVal: string): MockTableRow[] => {
@@ -32,6 +54,12 @@ function startMockPostgrestServer() {
           if (op === 'ilike') {
             const needle = pat.replace(/^%/, '').replace(/%$/, '').toLowerCase();
             return String(r[col] || '').toLowerCase().includes(needle);
+          }
+          if (op === 'eq') {
+            return String(r[col] ?? '') === pat;
+          }
+          if (op === 'is' && pat === 'null') {
+            return r[col] === null || r[col] === undefined;
           }
           return false;
         })
@@ -49,11 +77,24 @@ function startMockPostgrestServer() {
     if (op === 'neq') {
       return rows.filter((r) => String(r[key] ?? '') !== val);
     }
+    if (op === 'gt') {
+      return rows.filter((r) => String(r[key] ?? '') > val);
+    }
     if (op === 'gte') {
       return rows.filter((r) => String(r[key] ?? '') >= val);
     }
+    if (op === 'lt') {
+      return rows.filter((r) => String(r[key] ?? '') < val);
+    }
     if (op === 'lte') {
       return rows.filter((r) => String(r[key] ?? '') <= val);
+    }
+    if (op === 'ilike') {
+      const needle = val.replace(/^%/, '').replace(/%$/, '').toLowerCase();
+      return rows.filter((r) => String(r[key] || '').toLowerCase().includes(needle));
+    }
+    if (op === 'is' && val === 'null') {
+      return rows.filter((r) => r[key] === null || r[key] === undefined);
     }
     if (op === 'not' && val === 'is.null') {
       return rows.filter((r) => r[key] !== null && r[key] !== undefined);

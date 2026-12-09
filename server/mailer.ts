@@ -6,6 +6,7 @@ import { decryptSecret } from './crypto.ts';
 import { db } from './db.ts';
 import { sendDiscordNotification } from './discord.ts';
 import type { Mailbox } from './types.ts';
+import { checkCampaignCompletion } from './worker.ts';
 import { broadcastToOrg } from './ws.ts';
 
 function getAppBaseUrl(): string {
@@ -435,6 +436,10 @@ export async function pollMailboxImap(organizationId: string, mailbox: Mailbox):
             if (isHot || ['Objection', 'Not interested'].includes(classificationResult.classification)) {
               runAutoLearnCycle(organizationId).catch(() => {});
             }
+          }
+          const affectedEnrollments = await db.listCampaignLeadsByLead(organizationId, lead.id);
+          for (const cl of affectedEnrollments) {
+            await checkCampaignCompletion(organizationId, cl.campaign_id);
           }
         } else {
           // Direct reply not yet linked to a lead record — still notify Discord

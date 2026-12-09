@@ -104,6 +104,12 @@ export function normalizeBaseUrl(provider: AIProvider, rawBaseUrl?: string): str
   return PROVIDER_DEFAULT_BASE_URLS[provider] || '';
 }
 
+export function isNonChatModel(modelId: string): boolean {
+  const m = (modelId || '').trim().toLowerCase();
+  if (!m) return false;
+  return /whisper|orpheus|prompt-guard|llama-guard|playai-tts|\btts\b|embedding|rerank|moderation|dall-e|imagen|veo|lyria|distil-whisper/.test(m);
+}
+
 export function inferProviderFromModel(model: string): AIProvider | null {
   const m = model.trim().toLowerCase();
   if (!m) return null;
@@ -194,6 +200,7 @@ export function toSafeGeminiKey(
       ? 'Stored API key could not be decrypted under the current ENCRYPTION_KEY. Re-enter the key or restore ENCRYPTION_KEY.'
       : rest.last_error,
     has_key: hasEncryptedPayload && decryptOk,
+    is_decryptable: decryptOk,
     project_scope: projectScope,
     active_cooldowns: activeCooldowns,
   };
@@ -385,9 +392,33 @@ interface ActiveTokenReservation {
 
 const ORG_FALLBACK_SCOPE = '__org__';
 const orgRateStates = new Map<string, OrgRateState>();
+const keyCooldownUntilMs = new Map<string, number>();
 const activeTokenReservations = new Map<string, ActiveTokenReservation>();
 const currentResearchReservation = new AsyncLocalStorage<string>();
 let reservationSeq = 0;
+
+function setKeyInMemoryCooldown(keyId: string, model: string, cooldownMs: number): void {
+  if (!keyId || cooldownMs <= 0) return;
+  const k = `${keyId}:${model.toLowerCase()}`;
+  const until = Date.now() + cooldownMs;
+  if (until > (keyCooldownUntilMs.get(k) || 0)) {
+    keyCooldownUntilMs.set(k, until);
+  }
+}
+
+function isKeyInMemoryCooldown(keyId: string, model: string): boolean {
+  const k = `${keyId}:${model.toLowerCase()}`;
+  const until = keyCooldownUntilMs.get(k) || 0;
+  if (until <= Date.now()) {
+    if (until > 0) keyCooldownUntilMs.delete(k);
+    return false;
+  }
+  return true;
+}
+
+function clearKeyInMemoryCooldown(keyId: string, model: string): void {
+  keyCooldownUntilMs.delete(`${keyId}:${model.toLowerCase()}`);
+}
 
 export function runWithResearchReservation<T>(
   reservationId: string | undefined,
@@ -551,12 +582,26 @@ export async function checkResearchRateBudget(
   const runtime = await getAgentRuntime(organizationId, 'research').catch(() => null);
   const now = Date.now();
 
-  const concurrency = Math.max(1, Math.min(5, Number(settings.research_concurrency ?? 1)));
-  const resolvedProvider = runtime
-    ? runtime.provider && runtime.provider !== 'auto'
-      ? runtime.provider
-      : inferProviderFromModel(runtime.model) || 'gemini'
-    : 'groq';
+  const concurrency = Math.max(1, Math.min(10, Number(settings.research_concurrency ?? 1)));
+  let resolvedPrimaryPool: Awaited<ReturnType<typeof resolveCandidates>> | null = null;
+  if (runtime) {
+    resolvedPrimaryPool = await resolveCandidates(organizationId, {
+      provider: runtime.provider,
+      model: runtime.model,
+      keyPoolMode: runtime.keyPoolMode,
+      assignedKeyIds: runtime.assignedKeyIds,
+    });
+  }
+
+  const resolvedProvider =
+    resolvedPrimaryPool?.resolvedProvider ||
+    (runtime
+      ? runtime.provider && runtime.provider !== 'auto'
+        ? runtime.provider
+        : inferProviderFromModel(runtime.model) || 'groq'
+      : 'groq');
+  const eligibleKeyCount = Math.max(1, resolvedPrimaryPool?.eligible.length || 1);
+  const multiKeyCapacityFactor = Math.min(15, eligibleKeyCount);
   const scopeKey = runtime ? makeProviderScopeKey(resolvedProvider, runtime.model) : ORG_FALLBACK_SCOPE;
   const state = getCombinedRateWindow(organizationId, scopeKey, concurrency);
 
@@ -566,15 +611,15 @@ export async function checkResearchRateBudget(
   const configuredTpm = Math.max(1000, settings.research_tpm_limit || 8000);
   const configuredOtpm = Math.max(500, settings.research_otpm_limit || 2000);
 
-  // Groq free tier has tight TPM/OTPM limits; Gemini/OpenAI/Anthropic/DeepSeek tolerate higher parallel throughput
-  const tpmLimit = isGroqProvider
+  // Groq free tier has tight TPM/OTPM limits per key; aggregate pool scales across distinct eligible keys
+  const baseTpmLimit = isGroqProvider
     ? isGptOss
       ? Math.min(8000, configuredTpm)
       : configuredTpm
     : configuredTpm <= 10_000
     ? Math.max(configuredTpm, 120_000)
     : configuredTpm;
-  const otpmLimit = isGroqProvider
+  const baseOtpmLimit = isGroqProvider
     ? isGptOss
       ? Math.min(2000, configuredOtpm)
       : configuredOtpm
@@ -582,20 +627,29 @@ export async function checkResearchRateBudget(
     ? Math.max(configuredOtpm, 40_000)
     : configuredOtpm;
 
+  const tpmLimit = baseTpmLimit * multiKeyCapacityFactor;
+  const otpmLimit = baseOtpmLimit * multiKeyCapacityFactor;
+
   const rawDelayMs = Math.max(0, settings.research_request_delay_ms ?? 4000);
+  const perKeyAdjustedDelay =
+    multiKeyCapacityFactor > 1 && rawDelayMs > 0
+      ? Math.max(120, Math.round(rawDelayMs / multiKeyCapacityFactor))
+      : rawDelayMs;
   const pacingDelayMs =
     concurrency > 1
       ? isGroqProvider
-        ? Math.min(rawDelayMs, 500)
-        : Math.min(rawDelayMs, 150)
+        ? Math.min(perKeyAdjustedDelay, multiKeyCapacityFactor >= 3 ? 250 : 500)
+        : Math.min(perKeyAdjustedDelay, 120)
       : isGroqProvider
-      ? rawDelayMs
-      : Math.min(rawDelayMs, 600);
+      ? multiKeyCapacityFactor >= 3
+        ? Math.min(perKeyAdjustedDelay, 600)
+        : perKeyAdjustedDelay
+      : Math.min(perKeyAdjustedDelay, 400);
   const configuredOut = Math.max(250, settings.research_max_completion_tokens || 800);
   const reservedOutputTokens = estimatedOutputTokens !== undefined
     ? Math.max(50, estimatedOutputTokens)
     : isGptOss
-    ? Math.min(800, configuredOut)
+    ? Math.min(1150, Math.max(configuredOut, 950))
     : configuredOut;
 
   const { tpmUsed60s, otpmUsed60s } = state;
@@ -604,18 +658,18 @@ export async function checkResearchRateBudget(
   let dbEarliestRecoveryMs = 0;
   let hasAlternateAvailable = false;
 
-  if (runtime) {
-    const resolved = await resolveCandidates(organizationId, {
-      provider: runtime.provider,
-      model: runtime.model,
-      keyPoolMode: runtime.keyPoolMode,
-      assignedKeyIds: runtime.assignedKeyIds,
-    });
+  if (runtime && resolvedPrimaryPool) {
+    const resolved = resolvedPrimaryPool;
     const primaryInMemoryCooldown = state.cooldownUntilMs > now;
-    if ((resolved.allConfiguredCount > 0 && resolved.eligible.length === 0) || primaryInMemoryCooldown) {
+    const approachingBudget =
+      (state.entries.length > 0 || tpmUsed60s > 0) &&
+      (tpmUsed60s + estimatedInputTokens + reservedOutputTokens > tpmLimit ||
+        otpmUsed60s + reservedOutputTokens > otpmLimit);
+
+    if ((resolved.allConfiguredCount > 0 && resolved.eligible.length === 0) || primaryInMemoryCooldown || approachingBudget) {
       // Check if an explicit fallback or another enabled provider key can take over before declaring cooldown
       const fbModel = (runtime.fallbackModel || '').trim();
-      if (fbModel && fbModel !== 'none') {
+      if (fbModel && fbModel !== 'none' && fbModel !== runtime.model) {
         const fbResolved = await resolveCandidates(organizationId, {
           provider: runtime.fallbackProvider,
           model: fbModel,
@@ -623,9 +677,10 @@ export async function checkResearchRateBudget(
           assignedKeyIds: runtime.assignedKeyIds,
         });
         const fbProvider =
-          runtime.fallbackProvider && runtime.fallbackProvider !== 'auto'
+          fbResolved.resolvedProvider ||
+          (runtime.fallbackProvider && runtime.fallbackProvider !== 'auto'
             ? runtime.fallbackProvider
-            : inferProviderFromModel(fbModel) || 'gemini';
+            : inferProviderFromModel(fbModel) || 'groq');
         const fbState = getRateStateForKey(organizationId, makeProviderScopeKey(fbProvider, fbModel));
         hasAlternateAvailable = fbResolved.eligible.length > 0 && fbState.cooldownUntilMs <= now;
       }
@@ -678,8 +733,12 @@ export async function checkResearchRateBudget(
     };
   }
 
-  // Rolling 60s TPM / OTPM budget check (includes active in-flight worker reservations!)
-  if ((state.entries.length > 0 || tpmUsed60s > 0) && tpmUsed60s + estimatedInputTokens + reservedOutputTokens > tpmLimit) {
+  // Rolling 60s TPM / OTPM budget check (skip blocking if alternate model/provider has free capacity)
+  if (
+    !hasAlternateAvailable &&
+    (state.entries.length > 0 || tpmUsed60s > 0) &&
+    tpmUsed60s + estimatedInputTokens + reservedOutputTokens > tpmLimit
+  ) {
     const oldest = state.entries[0];
     const waitMs = oldest ? Math.max(500, oldest.ts + 60_500 - now) : 5_000;
     return {
@@ -695,7 +754,11 @@ export async function checkResearchRateBudget(
     };
   }
 
-  if ((state.entries.length > 0 || otpmUsed60s > 0) && otpmUsed60s + reservedOutputTokens > otpmLimit) {
+  if (
+    !hasAlternateAvailable &&
+    (state.entries.length > 0 || otpmUsed60s > 0) &&
+    otpmUsed60s + reservedOutputTokens > otpmLimit
+  ) {
     const oldest = state.entries[0];
     const waitMs = oldest ? Math.max(500, oldest.ts + 60_500 - now) : 5_000;
     return {
@@ -711,7 +774,7 @@ export async function checkResearchRateBudget(
     };
   }
 
-  // Request pacing check (skipped for parallel slots up to concurrency limit)
+  // Request pacing check (skipped when multiple distinct keys or parallel concurrency slots are free)
   if (
     pacingDelayMs > 0 &&
     state.lastRequestAt > 0 &&
@@ -895,8 +958,10 @@ export async function getProviderRateStatuses(organizationId: string): Promise<
   }
   for (const k of dbKeys) {
     if (!k.is_enabled) continue;
+    if (!canDecryptSecret(k.key_enc)) continue;
     const p = k.provider || 'gemini';
-    const m = k.default_model || k.supported_models?.[0] || SUGGESTED_MODELS_BY_PROVIDER[p]?.[0] || 'default';
+    const validSupported = (k.supported_models || []).find((sm) => sm.trim() && !isNonChatModel(sm));
+    const m = k.default_model || validSupported || SUGGESTED_MODELS_BY_PROVIDER[p]?.[0] || 'default';
     addEntry(p, m);
   }
   for (const envEntry of getEnvProviderKeys()) {
@@ -916,11 +981,13 @@ export async function getResearchRateLimitStatus(organizationId: string): Promis
   otpmLimit: number;
   activeKeysAvailable: number;
   totalConfiguredKeys: number;
+  undecryptableKeys: number;
 }> {
   const budget = await checkResearchRateBudget(organizationId, 0);
   const runtime = await getAgentRuntime(organizationId, 'research').catch(() => null);
   let activeKeysAvailable = 0;
   let totalConfiguredKeys = 0;
+  let undecryptableKeys = 0;
   if (runtime) {
     const resolved = await resolveCandidates(organizationId, {
       provider: runtime.provider,
@@ -929,7 +996,13 @@ export async function getResearchRateLimitStatus(organizationId: string): Promis
       assignedKeyIds: runtime.assignedKeyIds,
     });
     activeKeysAvailable = resolved.eligible.length;
-    totalConfiguredKeys = resolved.allConfiguredCount;
+    totalConfiguredKeys = resolved.allConfiguredCount + resolved.undecryptableCount;
+    undecryptableKeys = resolved.undecryptableCount;
+  } else {
+    const keys = await db.listGeminiKeys(organizationId);
+    undecryptableKeys = keys.filter((k) => k.is_enabled && k.key_enc && !canDecryptSecret(k.key_enc)).length;
+    totalConfiguredKeys = keys.filter((k) => k.is_enabled).length + getEnvProviderKeys().length;
+    activeKeysAvailable = Math.max(0, totalConfiguredKeys - undecryptableKeys);
   }
   return {
     inCooldown: budget.inCooldown,
@@ -941,6 +1014,7 @@ export async function getResearchRateLimitStatus(organizationId: string): Promis
     otpmLimit: budget.otpmLimit,
     activeKeysAvailable,
     totalConfiguredKeys,
+    undecryptableKeys,
   };
 }
 
@@ -1116,6 +1190,7 @@ async function resolveCandidates(
 ): Promise<{
   eligible: KeyCandidate[];
   allConfiguredCount: number;
+  undecryptableCount: number;
   rateLimits: GeminiRateLimit[];
   resolvedProvider: AIProvider | null;
 }> {
@@ -1128,12 +1203,16 @@ async function resolveCandidates(
   const assignedSet = new Set(options.assignedKeyIds || []);
 
   const allCandidates: KeyCandidate[] = [];
+  let undecryptableCount = 0;
 
   for (const k of dbKeys) {
     if (!k.is_enabled) continue;
     if (poolMode === 'specific_keys' && assignedSet.size > 0 && !assignedSet.has(k.id)) continue;
     const rawKey = decryptSecret(k.key_enc);
-    if (!rawKey) continue;
+    if (!rawKey) {
+      if (k.key_enc) undecryptableCount++;
+      continue;
+    }
     const provider = k.provider || 'gemini';
     const baseUrl = normalizeBaseUrl(provider, k.base_url);
     allCandidates.push({
@@ -1183,7 +1262,7 @@ async function resolveCandidates(
   }
 
   if (allCandidates.length === 0) {
-    return { eligible: [], allConfiguredCount: 0, rateLimits, resolvedProvider: null };
+    return { eligible: [], allConfiguredCount: 0, undecryptableCount, rateLimits, resolvedProvider: null };
   }
 
   // Determine target provider
@@ -1198,7 +1277,7 @@ async function resolveCandidates(
     if (matchingKey) {
       targetProvider = matchingKey.provider;
     } else {
-      // 2. Infer from model name
+      // 2. Infer from model name ONLY if at least one candidate belongs to that provider
       const inferred = inferProviderFromModel(options.model);
       if (inferred && allCandidates.some((c) => c.provider === inferred)) {
         targetProvider = inferred;
@@ -1206,13 +1285,9 @@ async function resolveCandidates(
         // OpenRouter or Custom proxy can serve models with standard names too
         targetProvider = allCandidates.find((c) => c.provider === 'openrouter')?.provider || 'custom';
       } else {
-        // 3. Fall back to the provider of the first configured workspace key
-        const distinctProviders = Array.from(new Set(allCandidates.map((c) => c.provider)));
-        if (distinctProviders.length === 1) {
-          targetProvider = distinctProviders[0];
-        } else {
-          targetProvider = inferred;
-        }
+        // 3. Fall back to the provider of configured workspace keys (never lock onto an unconfigured provider!)
+        const nonEnvPreferred = allCandidates.find((c) => !c.isEnv);
+        targetProvider = (nonEnvPreferred || allCandidates[0]).provider;
       }
     }
   }
@@ -1226,19 +1301,21 @@ async function resolveCandidates(
     return {
       eligible: [],
       allConfiguredCount: allCandidates.length,
+      undecryptableCount,
       rateLimits,
       resolvedProvider: targetProvider,
     };
   }
 
   const nowMs = Date.now();
-  const isInCooldown = (scope: string, model: string): boolean => {
-    const rl = rateLimits.find((r) => r.project_scope === scope && r.model === model);
+  const isInCooldown = (c: KeyCandidate, model: string): boolean => {
+    if (isKeyInMemoryCooldown(c.id, model)) return true;
+    const rl = rateLimits.find((r) => r.project_scope === c.projectScope && r.model === model);
     if (!rl || !rl.cooldown_until) return false;
     return new Date(rl.cooldown_until).getTime() > nowMs;
   };
 
-  const nonCooling = effectivePool.filter((c) => !isInCooldown(c.projectScope, options.model));
+  const nonCooling = effectivePool.filter((c) => !isInCooldown(c, options.model));
 
   const supportsModelScore = (c: KeyCandidate): number => {
     if (c.defaultModel && c.defaultModel === options.model) return 3;
@@ -1263,13 +1340,19 @@ async function resolveCandidates(
   return {
     eligible: sorted,
     allConfiguredCount: allCandidates.length,
+    undecryptableCount,
     rateLimits,
     resolvedProvider: targetProvider,
   };
 }
 
 export function parseAndRepairTruncatedJson(raw: string): Record<string, unknown> {
-  const trimmed = raw.trim();
+  // Strip <think>...</think> reasoning blocks emitted by Qwen3 / DeepSeek / OSS reasoning models
+  const withoutThink = raw
+    .replace(/<think>[\s\S]*?<\/think>/gi, ' ')
+    .replace(/<\/think>/gi, ' ')
+    .trim();
+  const trimmed = withoutThink || raw.trim();
   if (!trimmed) {
     throw new JsonValidationError('json_validate_failed: Model returned empty output', { rawOutput: raw });
   }
@@ -1446,18 +1529,24 @@ export function validateResearchPayload(
   const opportunities = reqStrArray('opportunities', 0);
   const personalization_angles = reqStrArray('personalization_angles', 0);
 
-  const fwRaw = typeof obj.recommended_framework === 'string' ? obj.recommended_framework.trim().toUpperCase() : '';
-  if (fwRaw !== 'A' && fwRaw !== 'B' && fwRaw !== 'C') {
-    errors.push("recommended_framework must be 'A', 'B', or 'C'");
-  }
-  const recommended_reason = reqStr('recommended_reason', 5);
+  const fwRaw = typeof obj.recommended_framework === 'string' ? obj.recommended_framework.trim().toUpperCase() : 'A';
+  const fwMatch = fwRaw.match(/\b([ABC])\b/)?.[1];
+  const recommended_framework: VariantCode =
+    fwRaw === 'A' || fwRaw === 'B' || fwRaw === 'C'
+      ? (fwRaw as VariantCode)
+      : fwMatch
+      ? (fwMatch as VariantCode)
+      : 'A';
+  const recommended_reason =
+    typeof obj.recommended_reason === 'string' && obj.recommended_reason.trim().length >= 3
+      ? obj.recommended_reason.trim()
+      : `Recommended framework ${recommended_framework} based on observed business profile and inbound channels.`;
   const verified_facts = reqStrArray('verified_facts', 0);
   const unknown_fields = reqStrArray('unknown_fields', 0);
 
   const rawScore = typeof obj.confidence_score === 'string' ? Number(obj.confidence_score) : obj.confidence_score;
-  if (typeof rawScore !== 'number' || !Number.isFinite(rawScore) || rawScore < 0 || rawScore > 100) {
-    errors.push('confidence_score must be a number between 0 and 100');
-  }
+  const confidence_score =
+    typeof rawScore === 'number' && Number.isFinite(rawScore) ? Math.max(0, Math.min(100, rawScore)) : 50;
 
   if (errors.length > 0) {
     return { valid: false, errors };
@@ -1620,10 +1709,18 @@ async function invokeOpenAICompatibleModel(
     ? Math.max(150, Math.min(4096, params.maxCompletionTokens))
     : 2048;
 
+  const modelLower = params.model.trim().toLowerCase();
   const isGroqGptOss =
-    candidate.provider === 'groq' && params.model.trim().toLowerCase().includes('gpt-oss');
+    candidate.provider === 'groq' && modelLower.includes('gpt-oss');
+  const isGroqReasoning =
+    isGroqGptOss || (candidate.provider === 'groq' && (modelLower.includes('qwen') || modelLower.includes('deepseek')));
+  // Reasoning models consume completion tokens on internal thinking before emitting JSON
+  const effectiveMaxTokens =
+    params.responseFormat === 'json' && isGroqReasoning
+      ? Math.min(4096, Math.max(configuredMaxTokens, 2400))
+      : configuredMaxTokens;
 
-  const sendOnce = async (useResponseFormat: boolean, currentPrompt = params.prompt, maxTokens = configuredMaxTokens) => {
+  const sendOnce = async (useResponseFormat: boolean, currentPrompt = params.prompt, maxTokens = effectiveMaxTokens) => {
     const body: Record<string, unknown> = {
       model: params.model,
       max_completion_tokens: maxTokens,
@@ -1747,15 +1844,29 @@ async function invokeOpenAICompatibleModel(
   };
 
   try {
-    return await sendOnce(params.responseFormat === 'json', params.prompt, configuredMaxTokens);
+    return await sendOnce(params.responseFormat === 'json', params.prompt, effectiveMaxTokens);
   } catch (err) {
+    if (params.responseFormat === 'json' && err instanceof JsonValidationError) {
+      if (err.rawOutput) {
+        try {
+          const repaired = parseAndRepairTruncatedJson(err.rawOutput);
+          if (Object.keys(repaired).length >= 3) {
+            return JSON.stringify(repaired);
+          }
+        } catch {
+          // Raw failed_generation could not be repaired directly; retry once without strict json_object validator
+        }
+      }
+      const retryTokens = Math.min(4096, Math.max(effectiveMaxTokens + 600, 1800));
+      return await sendOnce(false, params.prompt, retryTokens);
+    }
     if (
       params.responseFormat === 'json' &&
       err instanceof HttpStatusError &&
       err.status === 400 &&
       /response_format|json_object/i.test(err.message)
     ) {
-      return await sendOnce(false, params.prompt, configuredMaxTokens);
+      return await sendOnce(false, params.prompt, effectiveMaxTokens);
     }
     throw err;
   }
@@ -1841,9 +1952,10 @@ async function runSingleAttemptWithModel<T>(input: {
   assignedKeyIds?: string[];
   maxRetries: number;
   retryBackoffMs: number;
+  onAttempt?: (info: { provider: AIProvider; model: string; keyId: string; keyName: string }) => Promise<void> | void;
   fn: (candidate: KeyCandidate, activeModel: string) => Promise<T>;
-}): Promise<{ result: T; usedKeyName: string; usedModel: string; usedProvider: AIProvider }> {
-  const { eligible, allConfiguredCount, rateLimits, resolvedProvider } = await resolveCandidates(
+}): Promise<{ result: T; usedKeyId: string; usedKeyName: string; usedModel: string; usedProvider: AIProvider }> {
+  const { eligible, allConfiguredCount, undecryptableCount, rateLimits, resolvedProvider } = await resolveCandidates(
     input.organizationId,
     {
       provider: input.provider,
@@ -1854,6 +1966,11 @@ async function runSingleAttemptWithModel<T>(input: {
   );
 
   if (allConfiguredCount === 0) {
+    if (undecryptableCount > 0) {
+      throw new Error(
+        `${undecryptableCount} stored AI API key(s) could not be decrypted under the current ENCRYPTION_KEY. Restore ENCRYPTION_KEY or re-save the keys in Settings → AI Provider & API Key Management.`
+      );
+    }
     throw new Error(
       'No enabled AI API keys found. Add an API key in Settings → AI Provider & API Key Management.'
     );
@@ -1870,29 +1987,37 @@ async function runSingleAttemptWithModel<T>(input: {
     );
   }
 
-  const distinctProjectCandidates: KeyCandidate[] = [];
-  const seenScopes = new Set<string>();
+  // Group by distinct key/project scope so every configured key (e.g. glide..glide6) can participate in rotation
+  const distinctCandidates: KeyCandidate[] = [];
+  const seenKeys = new Set<string>();
   for (const c of eligible) {
-    if (!seenScopes.has(c.projectScope)) {
-      seenScopes.add(c.projectScope);
-      distinctProjectCandidates.push(c);
+    if (!seenKeys.has(c.id)) {
+      seenKeys.add(c.id);
+      distinctCandidates.push(c);
     }
   }
 
-  const maxAttempts = Math.min(Math.max(1, distinctProjectCandidates.length), Math.max(1, input.maxRetries + 1));
+  const maxAttempts = Math.min(10, Math.max(distinctCandidates.length, Math.max(1, input.maxRetries + 1)));
   let lastError: unknown;
 
-  const canRetrySameProjectOn503 = distinctProjectCandidates.length === 1 && input.maxRetries > 0;
-  const loopLimit = canRetrySameProjectOn503 ? Math.min(4, input.maxRetries + 1) : maxAttempts;
+  const canRetrySameKeyOn503 = distinctCandidates.length === 1 && input.maxRetries > 0;
+  const loopLimit = canRetrySameKeyOn503 ? Math.min(4, input.maxRetries + 1) : maxAttempts;
 
   for (let attempt = 0; attempt < loopLimit; attempt++) {
-    const candidate = distinctProjectCandidates[attempt % distinctProjectCandidates.length];
+    const candidate = distinctCandidates[attempt % distinctCandidates.length];
     const startedAt = Date.now();
+    await input.onAttempt?.({
+      provider: candidate.provider,
+      model: input.model,
+      keyId: candidate.id,
+      keyName: candidate.name,
+    });
 
     try {
       const result = await input.fn(candidate, input.model);
       const latencyMs = Date.now() - startedAt;
 
+      clearKeyInMemoryCooldown(candidate.id, input.model);
       await db.clearRateLimit(input.organizationId, candidate.projectScope, input.model);
       if (!candidate.isEnv) {
         await db.incrementGeminiKeyStats(input.organizationId, candidate.id, 'success');
@@ -1914,6 +2039,7 @@ async function runSingleAttemptWithModel<T>(input: {
 
       return {
         result,
+        usedKeyId: candidate.id,
         usedKeyName: candidate.name,
         usedModel: input.model,
         usedProvider: candidate.provider,
@@ -1963,6 +2089,7 @@ async function runSingleAttemptWithModel<T>(input: {
             ? Math.min(10_000, Math.max(classified.retryAfterMs || 0, baseMs) + jitterMs)
             : Math.min(10 * 60_000, Math.max(classified.retryAfterMs || 0, baseMs) + jitterMs);
 
+          setKeyInMemoryCooldown(candidate.id, input.model, cooldownMs);
           if (!is413Payload) {
             await db.upsertRateLimit({
               organization_id: input.organizationId,
@@ -1974,13 +2101,16 @@ async function runSingleAttemptWithModel<T>(input: {
               last_error: classified.message,
             });
           }
-          setOrganizationRateCooldown(
-            input.organizationId,
-            cooldownMs,
-            classified.message,
-            candidate.provider,
-            input.model
-          );
+          // Only put the entire organization model scope into cooldown when all distinct keys are exhausted
+          if (distinctCandidates.length === 1 || attempt + 1 >= loopLimit) {
+            setOrganizationRateCooldown(
+              input.organizationId,
+              cooldownMs,
+              classified.message,
+              candidate.provider,
+              input.model
+            );
+          }
           if (lastError instanceof HttpStatusError) {
             lastError.retryAfterMs = cooldownMs;
             lastError.isRateLimit = true;
@@ -1988,10 +2118,11 @@ async function runSingleAttemptWithModel<T>(input: {
             (lastError as { retryAfterMs?: number; isRateLimit?: boolean }).retryAfterMs = cooldownMs;
             (lastError as { retryAfterMs?: number; isRateLimit?: boolean }).isRateLimit = true;
           }
-          if (distinctProjectCandidates.length === 1) break;
+          if (distinctCandidates.length === 1) break;
         } else {
-          if (distinctProjectCandidates.length > 1) {
-            const cooldownMs = Math.min(120_000, 15_000 * nextErrCount);
+          const cooldownMs = Math.min(120_000, 15_000 * nextErrCount);
+          setKeyInMemoryCooldown(candidate.id, input.model, cooldownMs);
+          if (distinctCandidates.length > 1) {
             await db.upsertRateLimit({
               organization_id: input.organizationId,
               project_scope: candidate.projectScope,
@@ -2009,8 +2140,12 @@ async function runSingleAttemptWithModel<T>(input: {
         continue;
       }
 
-      if (classified.isAuthError && attempt + 1 < loopLimit) {
-        continue;
+      if (classified.isAuthError) {
+        // Immediately cool down bad key for 2 minutes so it isn't hammered across consecutive leads
+        setKeyInMemoryCooldown(candidate.id, input.model, 120_000);
+        if (attempt + 1 < loopLimit) {
+          continue;
+        }
       }
 
       break;
@@ -2041,18 +2176,21 @@ async function discoverAlternateProviderTargets(
   const seenProvider = new Set<string>();
 
   const consider = (
+    keyId: string,
     provider: AIProvider,
     projectScope: string,
     defaultModel: string,
     supportedModels: string[]
   ) => {
     if (excluded.has(provider) || seenProvider.has(provider)) return;
+    const validSupported = (supportedModels || []).find((sm) => sm.trim() && !isNonChatModel(sm))?.trim();
     const model =
-      (defaultModel || '').trim() ||
-      (supportedModels || [])[0]?.trim() ||
+      ((defaultModel || '').trim() && !isNonChatModel(defaultModel) ? defaultModel.trim() : '') ||
+      validSupported ||
       SUGGESTED_MODELS_BY_PROVIDER[provider]?.[0] ||
       '';
     if (!model) return;
+    if (isKeyInMemoryCooldown(keyId, model)) return;
     const cooling = rateLimits.some(
       (rl) =>
         rl.project_scope === projectScope &&
@@ -2079,7 +2217,7 @@ async function discoverAlternateProviderTargets(
       base_url: baseUrl,
       google_cloud_project: k.google_cloud_project,
     });
-    consider(provider, scope, k.default_model || '', k.supported_models || []);
+    consider(k.id, provider, scope, k.default_model || '', k.supported_models || []);
   }
 
   for (const envEntry of getEnvProviderKeys()) {
@@ -2089,7 +2227,7 @@ async function discoverAlternateProviderTargets(
       google_cloud_project: 'env-default',
       isEnv: true,
     });
-    consider(envEntry.provider, scope, '', []);
+    consider(envEntry.id, envEntry.provider, scope, '', []);
   }
 
   return targets;
@@ -2106,8 +2244,10 @@ async function executeAiWithRotation<T>(input: {
   assignedKeyIds?: string[];
   maxRetries?: number;
   retryBackoffMs?: number;
+  disableCrossProviderFailover?: boolean;
   operation: string;
   testPayload?: { prompt: string; systemInstruction: string };
+  onAttempt?: (info: { provider: AIProvider; model: string; keyId: string; keyName: string }) => Promise<void> | void;
   fn: (candidate: KeyCandidate, activeModel: string, isFallback: boolean) => Promise<T>;
 }): Promise<T> {
   const out = await executeAiWithRotationMeta(input);
@@ -2125,10 +2265,12 @@ async function executeAiWithRotationMeta<T>(input: {
   assignedKeyIds?: string[];
   maxRetries?: number;
   retryBackoffMs?: number;
+  disableCrossProviderFailover?: boolean;
   operation: string;
   testPayload?: { prompt: string; systemInstruction: string };
+  onAttempt?: (info: { provider: AIProvider; model: string; keyId: string; keyName: string }) => Promise<void> | void;
   fn: (candidate: KeyCandidate, activeModel: string, isFallback: boolean) => Promise<T>;
-}): Promise<{ result: T; usedKeyName: string; usedModel: string; usedProvider: AIProvider }> {
+}): Promise<{ result: T; usedKeyId: string; usedKeyName: string; usedModel: string; usedProvider: AIProvider }> {
   if (process.env.GLIDE_TEST_MODE === '1' && testAiProvider && input.testPayload) {
     try {
       const mocked = await testAiProvider({
@@ -2144,6 +2286,7 @@ async function executeAiWithRotationMeta<T>(input: {
       }
       return {
         result: mocked as unknown as T,
+        usedKeyId: 'test-mock-key',
         usedKeyName: 'test-mock-key',
         usedModel: input.primaryModel,
         usedProvider: (input.primaryProvider && input.primaryProvider !== 'auto'
@@ -2164,7 +2307,7 @@ async function executeAiWithRotationMeta<T>(input: {
     }
   }
 
-  const maxRetries = Math.min(5, Math.max(0, input.maxRetries ?? 2));
+  const maxRetries = Math.min(8, Math.max(0, input.maxRetries ?? 2));
   const retryBackoffMs = Math.min(10000, Math.max(250, input.retryBackoffMs ?? 1200));
 
   const triedProviders = new Set<string>();
@@ -2187,6 +2330,7 @@ async function executeAiWithRotationMeta<T>(input: {
       assignedKeyIds: input.assignedKeyIds,
       maxRetries,
       retryBackoffMs,
+      onAttempt: input.onAttempt,
       fn: (candidate, m) => input.fn(candidate, m, false),
     });
   } catch (primaryErr) {
@@ -2199,6 +2343,9 @@ async function executeAiWithRotationMeta<T>(input: {
     const isFailoverEligible =
       classified.isTransient ||
       classified.isAuthError ||
+      classified.isJsonValidation ||
+      classified.httpStatus === 400 ||
+      classified.httpStatus === 404 ||
       /cooldown|no eligible enabled/i.test(classified.message);
 
     if (Boolean(fbModel && fbModel !== 'none') && !sameTarget && isFailoverEligible) {
@@ -2214,8 +2361,9 @@ async function executeAiWithRotationMeta<T>(input: {
           operation: `${input.operation}:fallback`,
           keyPoolMode: input.keyPoolMode,
           assignedKeyIds: input.assignedKeyIds,
-          maxRetries: Math.min(2, maxRetries),
+          maxRetries: Math.max(2, maxRetries),
           retryBackoffMs,
+          onAttempt: input.onAttempt,
           fn: (candidate, m) => input.fn(candidate, m, true),
         });
       } catch (fbErr) {
@@ -2228,9 +2376,12 @@ async function executeAiWithRotationMeta<T>(input: {
     const allowCrossProvider =
       lastClassified.isTransient ||
       lastClassified.isAuthError ||
+      lastClassified.isJsonValidation ||
+      lastClassified.httpStatus === 400 ||
+      lastClassified.httpStatus === 404 ||
       /cooldown|no eligible enabled/i.test(lastClassified.message);
 
-    if (allowCrossProvider) {
+    if (allowCrossProvider && !input.disableCrossProviderFailover) {
       const alternateTargets = await discoverAlternateProviderTargets(input.organizationId, {
         excludeProviders: Array.from(triedProviders),
         keyPoolMode: input.keyPoolMode,
@@ -2247,8 +2398,9 @@ async function executeAiWithRotationMeta<T>(input: {
             operation: `${input.operation}:autofailover:${alt.provider}`,
             keyPoolMode: input.keyPoolMode,
             assignedKeyIds: input.assignedKeyIds,
-            maxRetries: 1,
+            maxRetries: 2,
             retryBackoffMs,
+            onAttempt: input.onAttempt,
             fn: (candidate, m) => input.fn(candidate, m, true),
           });
         } catch (altErr) {
@@ -2810,6 +2962,7 @@ export async function embedText(
           fallbackModel: '',
           maxRetries: 1,
           retryBackoffMs: 1000,
+          disableCrossProviderFailover: true,
           operation: 'embedContent',
           fn: async (candidate, activeModel) => {
             const ai = createGenAiClient(candidate.apiKey);
@@ -2843,6 +2996,7 @@ export async function embedText(
           fallbackModel: '',
           maxRetries: 1,
           retryBackoffMs: 1000,
+          disableCrossProviderFailover: true,
           operation: 'embedContent',
           fn: async (candidate, activeModel) => {
             const res = await fetch(buildOpenAIEmbeddingsUrl(candidate.baseUrl), {
@@ -2992,21 +3146,11 @@ function compactResearchSystemInstruction(raw: string): string {
 }
 
 function resolveResearchTierModel(
-  provider: AIProvider,
+  _provider: AIProvider,
   primaryModel: string,
-  tier: 'fast' | 'deep'
+  _tier: 'fast' | 'deep'
 ): string {
-  if (tier === 'deep') return primaryModel;
-  const lower = primaryModel.trim().toLowerCase();
-  if (provider === 'gemini') return 'gemini-3.1-flash-lite';
-  if (provider === 'groq') {
-    if (lower.includes('70b') || lower.includes('120b') || lower.includes('mixtral')) {
-      return 'llama-3.1-8b-instant';
-    }
-    return primaryModel;
-  }
-  if (provider === 'openai') return 'gpt-4o-mini';
-  if (provider === 'anthropic') return 'claude-3-5-haiku-latest';
+  // Always honor the exact model configured in Settings / Agent Studio (never override with hardcoded models)
   return primaryModel;
 }
 
@@ -3373,7 +3517,7 @@ export async function runResearchAnalysisWithMeta(
   extractedMarkdown: string,
   options?: {
     contextBudgetOverride?: number;
-    onProviderAttempt?: (provider: string, model: string) => Promise<void> | void;
+    onProviderAttempt?: (provider: string, model: string, keyId?: string, keyName?: string) => Promise<void> | void;
     allowPartialFallback?: boolean;
     researchDepth?: ResearchDepth;
     rawContentForSignals?: string;
@@ -3382,6 +3526,8 @@ export async function runResearchAnalysisWithMeta(
   research: Omit<LeadResearch, 'id' | 'organization_id' | 'lead_id' | 'created_at' | 'updated_at'>;
   providerUsed: string;
   modelUsed: string;
+  keyIdUsed: string;
+  keyNameUsed: string;
 }> {
   const [runtime, settings] = await Promise.all([
     getAgentRuntime(organizationId, 'research'),
@@ -3389,11 +3535,19 @@ export async function runResearchAnalysisWithMeta(
   ]);
 
   const researchDepth: ResearchDepth = options?.researchDepth || settings.research_depth || 'standard';
-  const effectiveProvider =
-    runtime.provider && runtime.provider !== 'auto'
-      ? runtime.provider
-      : inferProviderFromModel(runtime.model) || 'gemini';
+  const resolvedPrimary = await resolveCandidates(organizationId, {
+    provider: runtime.provider,
+    model: runtime.model,
+    keyPoolMode: runtime.keyPoolMode,
+    assignedKeyIds: runtime.assignedKeyIds,
+  });
+  const effectiveProvider: AIProvider =
+    resolvedPrimary.resolvedProvider ||
+    (runtime.provider && runtime.provider !== 'auto'
+      ? normalizeProvider(runtime.provider)
+      : inferProviderFromModel(runtime.model) || 'groq');
   const isGroq = effectiveProvider === 'groq';
+  const isGptOss = isGroq && runtime.model.toLowerCase().includes('gpt-oss');
 
   const signals = extractDeterministicWebsiteSignals(
     options?.rawContentForSignals || extractedMarkdown,
@@ -3410,8 +3564,10 @@ export async function runResearchAnalysisWithMeta(
   const inputTokenBudget = isGroq
     ? Math.min(2800, Math.max(750, Math.round(configuredBudget * (researchDepth === 'fast' ? 0.8 : 1))))
     : Math.max(750, Math.min(14000, Math.round(configuredBudget * depthMultiplier)));
-  const maxCompletionTokens = isGroq
-    ? Math.min(950, Math.max(300, settings.research_max_completion_tokens || 850))
+  const maxCompletionTokens = isGptOss
+    ? Math.min(1150, Math.max(950, settings.research_max_completion_tokens || 1050))
+    : isGroq
+    ? Math.min(2800, Math.max(950, settings.research_max_completion_tokens || 1100))
     : Math.max(400, Math.min(4096, Math.round((settings.research_max_completion_tokens || 1100) * (researchDepth === 'deep' ? 1.4 : 1))));
 
   const fastTierModel = resolveResearchTierModel(effectiveProvider, runtime.model, 'fast');
@@ -3447,16 +3603,21 @@ export async function runResearchAnalysisWithMeta(
   const fullSanitized = sanitizeAndChunkWebsiteMarkdown(extractedMarkdown, contentCharBudget * 3 + 500);
   let analysisInputContent = fullSanitized.cleanedText;
 
-  // Stage 1: Fast Discovery & Chunk Distillation when multi-page content exceeds budget OR in explicit 2-stage deep mode
+  // Stage 1: Run chunk distillation ONLY in explicit deep mode or on unusually huge websites (> 2.2x budget)
   let stage1Notes = '';
   const shouldRunStage1Distill =
     !options?.contextBudgetOverride &&
-    ((researchDepth !== 'fast' && fullSanitized.cleanedText.length > contentCharBudget) ||
-      (!testAiProvider && researchDepth === 'deep' && signals.cleanWordCount >= 180));
+    ((researchDepth === 'standard' && fullSanitized.cleanedText.length > Math.max(14000, contentCharBudget * 2.2)) ||
+      (!testAiProvider &&
+        researchDepth === 'deep' &&
+        (signals.cleanWordCount >= 180 || fullSanitized.cleanedText.length > Math.round(contentCharBudget * 1.4))));
 
   if (shouldRunStage1Distill) {
     const chunkCharLimit = Math.min(contentCharBudget, Math.max(1200, contentCharBudget - 200));
-    const chunks = splitMarkdownIntoResearchChunks(extractedMarkdown, chunkCharLimit, researchDepth === 'deep' ? 4 : 3);
+    const ratePreview = isGptOss ? await checkResearchRateBudget(organizationId, 0, 0).catch(() => null) : null;
+    const tightTpm = Boolean(isGptOss && (!ratePreview || ratePreview.tpmLimit <= 8000));
+    const maxStageChunks = tightTpm ? 2 : researchDepth === 'deep' ? 4 : 3;
+    const chunks = splitMarkdownIntoResearchChunks(extractedMarkdown, chunkCharLimit, maxStageChunks);
     if (chunks.length > 0) {
       await options?.onProviderAttempt?.(effectiveProvider, fastTierModel);
       console.log(
@@ -3478,10 +3639,13 @@ export async function runResearchAnalysisWithMeta(
             fallbackModel: runtime.fallbackModel,
             keyPoolMode: runtime.keyPoolMode,
             assignedKeyIds: runtime.assignedKeyIds,
-            maxRetries: 0,
+            maxRetries: Math.max(1, runtime.maxRetries ?? 2),
             retryBackoffMs: runtime.retryBackoffMs,
             operation: 'research_stage_extract',
             testPayload: { prompt: stagePrompt, systemInstruction },
+            onAttempt: async (info) => {
+              await options?.onProviderAttempt?.(info.provider, info.model, info.keyId, info.keyName);
+            },
             fn: (candidate, activeModel) =>
               dispatchProviderModel(candidate, {
                 organizationId,
@@ -3515,7 +3679,7 @@ export async function runResearchAnalysisWithMeta(
     analysisInputContent = sanitizeAndChunkWebsiteMarkdown(fullSanitized.cleanedText, contentCharBudget).cleanedText;
   }
 
-  // Model selection: 'fast' depth uses fastTierModel directly; 'standard' uses fastTierModel when site is tiny & signals already rich, else deepTierModel; 'deep' always uses deepTierModel
+  // Model selection: always honor configured synthesis model without hardcoded model overrides
   const useFastForSynthesis =
     !testAiProvider &&
     (researchDepth === 'fast' ||
@@ -3532,8 +3696,10 @@ export async function runResearchAnalysisWithMeta(
   await waitForResearchRateBudget(organizationId, mainInputTokens, maxCompletionTokens);
 
   let rawResultText = '';
-  let finalProviderUsed = effectiveProvider;
+  let finalProviderUsed: string = effectiveProvider;
   let finalModelUsed = synthesisModel;
+  let finalKeyIdUsed = '';
+  let finalKeyNameUsed = '';
   let initialValidationErr: string | null = null;
 
   try {
@@ -3546,10 +3712,17 @@ export async function runResearchAnalysisWithMeta(
       fallbackModel: runtime.fallbackModel,
       keyPoolMode: runtime.keyPoolMode,
       assignedKeyIds: runtime.assignedKeyIds,
-      maxRetries: 0,
+      maxRetries: Math.max(1, runtime.maxRetries ?? 2),
       retryBackoffMs: runtime.retryBackoffMs,
       operation: 'research_analysis',
       testPayload: { prompt, systemInstruction },
+      onAttempt: async (info) => {
+        finalProviderUsed = info.provider;
+        finalModelUsed = info.model;
+        finalKeyIdUsed = info.keyId;
+        finalKeyNameUsed = info.keyName;
+        await options?.onProviderAttempt?.(info.provider, info.model, info.keyId, info.keyName);
+      },
       fn: (candidate, activeModel) =>
         dispatchProviderModel(candidate, {
           organizationId,
@@ -3604,6 +3777,8 @@ export async function runResearchAnalysisWithMeta(
     rawResultText = out.result;
     finalProviderUsed = out.usedProvider;
     finalModelUsed = out.usedModel;
+    finalKeyIdUsed = out.usedKeyId;
+    finalKeyNameUsed = out.usedKeyName;
   } catch (err) {
     if (err instanceof JsonValidationError) {
       rawResultText = err.rawOutput || '';
@@ -3647,10 +3822,17 @@ export async function runResearchAnalysisWithMeta(
         fallbackModel: runtime.fallbackModel,
         keyPoolMode: runtime.keyPoolMode,
         assignedKeyIds: runtime.assignedKeyIds,
-        maxRetries: 0,
+        maxRetries: Math.max(1, runtime.maxRetries ?? 2),
         retryBackoffMs: runtime.retryBackoffMs,
         operation: 'research_analysis_repair',
         testPayload: { prompt: repairPrompt, systemInstruction },
+        onAttempt: async (info) => {
+          finalProviderUsed = info.provider;
+          finalModelUsed = info.model;
+          finalKeyIdUsed = info.keyId;
+          finalKeyNameUsed = info.keyName;
+          await options?.onProviderAttempt?.(info.provider, info.model, info.keyId, info.keyName);
+        },
         fn: (candidate, activeModel) =>
           dispatchProviderModel(candidate, {
             organizationId,
@@ -3667,6 +3849,8 @@ export async function runResearchAnalysisWithMeta(
       });
       finalProviderUsed = repairOut.usedProvider;
       finalModelUsed = repairOut.usedModel;
+      finalKeyIdUsed = repairOut.usedKeyId;
+      finalKeyNameUsed = repairOut.usedKeyName;
       const repairedObj = parseAndRepairTruncatedJson(repairOut.result);
       const recheck = validateResearchPayload(repairedObj);
       if (!recheck.valid) {
@@ -3694,6 +3878,8 @@ export async function runResearchAnalysisWithMeta(
             return {
               providerUsed: finalProviderUsed,
               modelUsed: finalModelUsed,
+              keyIdUsed: finalKeyIdUsed,
+              keyNameUsed: finalKeyNameUsed,
               research: buildPartialResearchFallback(
                 lead,
                 sourceUrls,
@@ -3711,6 +3897,8 @@ export async function runResearchAnalysisWithMeta(
             return {
               providerUsed: finalProviderUsed,
               modelUsed: finalModelUsed,
+              keyIdUsed: finalKeyIdUsed,
+              keyNameUsed: finalKeyNameUsed,
               research: buildPartialResearchFallback(
                 lead,
                 sourceUrls,
@@ -3730,6 +3918,8 @@ export async function runResearchAnalysisWithMeta(
           return {
             providerUsed: finalProviderUsed,
             modelUsed: finalModelUsed,
+            keyIdUsed: finalKeyIdUsed,
+            keyNameUsed: finalKeyNameUsed,
             research: buildPartialResearchFallback(
               lead,
               sourceUrls,
@@ -3745,7 +3935,7 @@ export async function runResearchAnalysisWithMeta(
     }
   }
 
-  await options?.onProviderAttempt?.(finalProviderUsed, finalModelUsed);
+  await options?.onProviderAttempt?.(finalProviderUsed, finalModelUsed, finalKeyIdUsed, finalKeyNameUsed);
 
   const isLegacyFlatMock =
     Boolean(testAiProvider) &&
@@ -3769,6 +3959,8 @@ export async function runResearchAnalysisWithMeta(
   return {
     providerUsed: finalProviderUsed,
     modelUsed: finalModelUsed,
+    keyIdUsed: finalKeyIdUsed,
+    keyNameUsed: finalKeyNameUsed,
     research: calibratedResearch,
   };
 }

@@ -42,10 +42,14 @@ export function attachWebSocketServer(httpServer: HttpServer): void {
           meta.organizationId = user.organization_id;
           meta.userId = user.id;
           ws.send(JSON.stringify({ event: 'ws:connected', payload: { organizationId: user.organization_id } }));
+        } else {
+          ws.send(JSON.stringify({ event: 'ws:unauthenticated', payload: { reason: 'Invalid or expired session' } }));
         }
+      } else {
+        ws.send(JSON.stringify({ event: 'ws:unauthenticated', payload: { reason: 'Authentication token required' } }));
       }
     } catch {
-      // Wait for auth frame if query/cookie token absent
+      ws.send(JSON.stringify({ event: 'ws:unauthenticated', payload: { reason: 'WebSocket auth error' } }));
     }
 
     ws.on('message', async (raw) => {
@@ -58,6 +62,7 @@ export function attachWebSocketServer(httpServer: HttpServer): void {
             meta.userId = user.id;
             ws.send(JSON.stringify({ event: 'ws:connected', payload: { organizationId: user.organization_id } }));
           } else {
+            ws.send(JSON.stringify({ event: 'ws:unauthenticated', payload: { reason: 'Invalid session token' } }));
             ws.send(JSON.stringify({ event: 'ws:error', payload: { message: 'Invalid session token' } }));
           }
         } else if (msg.type === 'ping') {

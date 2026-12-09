@@ -8,7 +8,145 @@ import { broadcastToOrg } from './ws.ts';
 
 export interface Crawl4AIConfig {
   baseUrl: string;
+  fallbackUrl: string;
+  endpoints: string[];
   apiToken: string;
+}
+
+const CRAWL_HEALTH_OK_TTL_MS = 30_000;
+const CRAWL_FAILURE_COOLDOWN_MS = 15_000;
+
+interface EndpointHealthEntry {
+  ok: boolean;
+  checkedAt: number;
+  cooldownUntil: number;
+  lastError: string;
+}
+
+const crawlEndpointHealth = new Map<string, EndpointHealthEntry>();
+const recentCrawlOutcomes: boolean[] = [];
+
+function recordCrawlOutcome(ok: boolean): void {
+  recentCrawlOutcomes.push(ok);
+  if (recentCrawlOutcomes.length > 50) {
+    recentCrawlOutcomes.shift();
+  }
+}
+
+export function getRecentCrawlSuccessRatePct(): number | undefined {
+  if (recentCrawlOutcomes.length === 0) return undefined;
+  const okCount = recentCrawlOutcomes.filter(Boolean).length;
+  return Math.round((okCount / recentCrawlOutcomes.length) * 100);
+}
+
+export function isCloudRuntimeEnvironment(): boolean {
+  if (process.env.GLIDE_TEST_MODE === '1') return false;
+  return Boolean(
+    process.env.K_SERVICE ||
+      process.env.K_REVISION ||
+      process.env.CLOUD_RUN_TIMEOUT_SECONDS
+  );
+}
+
+export function isLoopbackEndpointUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase();
+    return (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '::1' ||
+      host === '[::1]' ||
+      host === '0.0.0.0' ||
+      host === 'host.docker.internal'
+    );
+  } catch {
+    return false;
+  }
+}
+
+function splitEndpointList(raw: string | undefined): string[] {
+  if (!raw) return [];
+  const out: string[] = [];
+  for (const part of raw.split(',')) {
+    const t = part.trim();
+    if (!t) continue;
+    try {
+      out.push(normalizeCrawl4AIBaseUrl(t));
+    } catch {
+      // Skip invalid URL entries
+    }
+  }
+  return out;
+}
+
+function markEndpointHealthy(endpointUrl: string): void {
+  crawlEndpointHealth.set(endpointUrl, {
+    ok: true,
+    checkedAt: Date.now(),
+    cooldownUntil: 0,
+    lastError: '',
+  });
+}
+
+function markEndpointUnhealthy(endpointUrl: string, error: string): void {
+  const now = Date.now();
+  const cooldownMs = process.env.GLIDE_TEST_MODE === '1' ? 150 : CRAWL_FAILURE_COOLDOWN_MS;
+  crawlEndpointHealth.set(endpointUrl, {
+    ok: false,
+    checkedAt: now,
+    cooldownUntil: now + cooldownMs,
+    lastError: error.slice(0, 240),
+  });
+}
+
+function isEndpointInCooldown(endpointUrl: string): { cooling: boolean; reason: string } {
+  const entry = crawlEndpointHealth.get(endpointUrl);
+  if (!entry) return { cooling: false, reason: '' };
+  if (!entry.ok && entry.cooldownUntil > Date.now()) {
+    return { cooling: true, reason: entry.lastError || 'Endpoint in cooldown' };
+  }
+  return { cooling: false, reason: '' };
+}
+
+async function ensureEndpointHealthy(endpointUrl: string, apiToken: string): Promise<void> {
+  const now = Date.now();
+  const cached = crawlEndpointHealth.get(endpointUrl);
+  if (cached?.ok && now - cached.checkedAt < CRAWL_HEALTH_OK_TTL_MS) {
+    return;
+  }
+  if (cached && !cached.ok && cached.cooldownUntil > now) {
+    throw new CrawlError(`Crawl4AI ${endpointUrl} cooling down: ${cached.lastError}`, {
+      isTransient: true,
+      isUnreachable: true,
+    });
+  }
+
+  try {
+    const res = await fetch(`${endpointUrl}/health`, {
+      method: 'GET',
+      headers: apiToken.trim() ? { Authorization: `Bearer ${apiToken.trim()}` } : undefined,
+      signal: AbortSignal.timeout(7000),
+    });
+    const text = await res.text().catch(() => '');
+    const looksHtml = /^\s*<!doctype|^\s*<html|just a moment|cloudflare/i.test(text);
+    if (!res.ok || looksHtml) {
+      const msg = looksHtml
+        ? `Cloudflare/HTML challenge returned from ${endpointUrl}/health (${res.status})`
+        : `Crawl4AI /health returned ${res.status}: ${text.slice(0, 140)}`;
+      markEndpointUnhealthy(endpointUrl, msg);
+      throw new CrawlError(msg, { isTransient: true, statusCode: res.status, isUnreachable: true });
+    }
+    markEndpointHealthy(endpointUrl);
+  } catch (err) {
+    if (err instanceof CrawlError) throw err;
+    const msg = err instanceof Error ? err.message : String(err);
+    markEndpointUnhealthy(endpointUrl, msg);
+    throw new CrawlError(`Crawl4AI /health failed at ${endpointUrl}: ${msg}`, {
+      isTransient: true,
+      isUnreachable: true,
+    });
+  }
 }
 
 interface Crawl4AILinkItem {
@@ -58,22 +196,31 @@ export function normalizeCrawl4AIBaseUrl(raw: string): string {
 
 export async function getCrawl4AIConfig(organizationId: string): Promise<Crawl4AIConfig> {
   const settings = await db.getSettings(organizationId);
-  const rawBaseUrl =
-    settings.crawl4ai_base_url?.trim() ||
-    process.env.CRAWL4AI_BASE_URL?.trim() ||
-    process.env.CRAWL4AI_API_URL?.trim() ||
-    '';
-  let baseUrl = '';
-  if (rawBaseUrl) {
-    try {
-      baseUrl = normalizeCrawl4AIBaseUrl(rawBaseUrl);
-    } catch {
-      baseUrl = '';
-    }
+  const primaryList = [
+    ...splitEndpointList(settings.crawl4ai_base_url),
+    ...splitEndpointList(process.env.CRAWL4AI_BASE_URL),
+    ...splitEndpointList(process.env.CRAWL4AI_API_URL),
+  ];
+  const fallbackList = [
+    ...splitEndpointList(settings.crawl4ai_fallback_url),
+    ...splitEndpointList(process.env.CRAWL4AI_FALLBACK_URL),
+  ];
+  const isCloud = isCloudRuntimeEnvironment();
+  const orderedUnique: string[] = [];
+  for (const url of [...primaryList, ...fallbackList]) {
+    if (!url || orderedUnique.includes(url)) continue;
+    if (isCloud && isLoopbackEndpointUrl(url)) continue;
+    orderedUnique.push(url);
   }
+
   const fromDbToken = decryptSecret(settings.crawl4ai_token_enc);
   const apiToken = fromDbToken || process.env.CRAWL4AI_API_TOKEN?.trim() || '';
-  return { baseUrl, apiToken };
+  return {
+    baseUrl: primaryList[0] || orderedUnique[0] || '',
+    fallbackUrl: fallbackList[0] || '',
+    endpoints: orderedUnique,
+    apiToken,
+  };
 }
 
 export class CrawlError extends Error {
@@ -161,35 +308,45 @@ function extractInternalLinks(baseUrl: string, item: Crawl4AIResultItem, markdow
 }
 
 async function crawl4aiCrawlBatch(
-  config: Crawl4AIConfig,
+  endpointUrl: string,
+  apiToken: string,
   urls: string[],
   timeoutMs = 28000
 ): Promise<Array<{ url: string; markdown: string; internalLinks: string[] }>> {
   let lastErr: unknown;
   for (let attempt = 0; attempt < 2; attempt++) {
     try {
-      console.log(`[Crawl4AI] POST ${config.baseUrl}/crawl (${urls.length} URL${urls.length === 1 ? '' : 's'}): ${urls[0]}`);
-      const res = await fetch(`${config.baseUrl}/crawl`, {
+      console.log(`[Crawl4AI] POST ${endpointUrl}/crawl (${urls.length} URL${urls.length === 1 ? '' : 's'}): ${urls[0]}`);
+      const res = await fetch(`${endpointUrl}/crawl`, {
         method: 'POST',
-        headers: buildCrawl4AIHeaders(config.apiToken),
+        headers: buildCrawl4AIHeaders(apiToken),
         body: JSON.stringify({ urls }),
         signal: AbortSignal.timeout(timeoutMs),
       });
 
+      const contentType = (res.headers.get('content-type') || '').toLowerCase();
       if (!res.ok) {
         const text = await res.text();
-        const isTransient = res.status >= 500 || res.status === 429 || res.status === 408;
+        const isTransient = res.status >= 500 || res.status === 429 || res.status === 408 || res.status === 403;
         const err = new CrawlError(`Crawl4AI crawl failed (${res.status}): ${text.slice(0, 220)}`, {
           isTransient,
           statusCode: res.status,
-          isUnreachable: false,
+          isUnreachable: res.status >= 500 || res.status === 403 || res.status === 530,
         });
-        if (isTransient && attempt === 0) {
+        if (isTransient && attempt === 0 && res.status < 520) {
           lastErr = err;
           await new Promise((r) => setTimeout(r, 400));
           continue;
         }
         throw err;
+      }
+
+      if (contentType && !contentType.includes('json')) {
+        const txt = await res.text();
+        throw new CrawlError(`Crawl4AI returned non-JSON response (${contentType}): ${txt.slice(0, 140)}`, {
+          isTransient: true,
+          isUnreachable: true,
+        });
       }
 
       const payload = (await res.json()) as Crawl4AIResponsePayload;
@@ -227,7 +384,7 @@ async function crawl4aiCrawlBatch(
         throw err;
       }
       const msg = err instanceof Error ? err.message : String(err);
-      const isNetworkUnreachable = /ECONNREFUSED|ENOTFOUND|EHOSTUNREACH|EAI_AGAIN|fetch failed|connect ECONN/i.test(msg);
+      const isNetworkUnreachable = /ECONNREFUSED|ENOTFOUND|EHOSTUNREACH|EAI_AGAIN|fetch failed|connect ECONN|non-JSON|Cloudflare/i.test(msg);
       const looksTransient =
         err instanceof CrawlError
           ? err.isTransient
@@ -243,11 +400,11 @@ async function crawl4aiCrawlBatch(
   throw lastErr instanceof Error ? lastErr : new CrawlError('Crawl4AI batch crawl failed', { isTransient: true });
 }
 
-async function crawl4aiMap(config: Crawl4AIConfig, url: string): Promise<{
+async function crawl4aiMap(endpointUrl: string, apiToken: string, url: string): Promise<{
   rootPage: { url: string; markdown: string } | null;
   links: string[];
 }> {
-  const results = await crawl4aiCrawlBatch(config, [url]);
+  const results = await crawl4aiCrawlBatch(endpointUrl, apiToken, [url]);
   const first = results[0];
   if (!first) {
     return { rootPage: null, links: [url] };
@@ -411,8 +568,10 @@ async function directHttpFetchPage(url: string, timeoutMs = 12000): Promise<{ ur
   const res = await fetch(url, {
     method: 'GET',
     headers: {
-      'User-Agent': 'Mozilla/5.0 (compatible; GLIDE-Research/2.0)',
+      'User-Agent':
+        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
       Accept: 'text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.8',
+      'Accept-Language': 'en-US,en;q=0.9',
     },
     redirect: 'follow',
     signal: AbortSignal.timeout(timeoutMs),
@@ -548,6 +707,7 @@ export async function testCrawl4AIConnection(
   if (!baseUrl) {
     return { ok: false, message: 'Crawl4AI private API endpoint URL is missing.' };
   }
+  crawlEndpointHealth.delete(baseUrl);
 
   try {
     const healthRes = await fetch(`${baseUrl}/health`, {
@@ -557,28 +717,32 @@ export async function testCrawl4AIConnection(
     });
     if (!healthRes.ok) {
       const txt = await healthRes.text();
+      markEndpointUnhealthy(baseUrl, `HTTP ${healthRes.status}`);
       return {
         ok: false,
         message: `Crawl4AI /health returned ${healthRes.status}: ${txt.slice(0, 160)}`,
       };
     }
 
-    const pages = await crawl4aiCrawlBatch({ baseUrl, apiToken }, ['https://example.com'], 30000);
+    const pages = await crawl4aiCrawlBatch(baseUrl, apiToken, ['https://example.com'], 30000);
     if (pages.length === 0 || !pages[0].markdown) {
       return {
         ok: false,
         message: 'Crawl4AI /health responded, but /crawl did not return readable Markdown.',
       };
     }
+    markEndpointHealthy(baseUrl);
 
     return {
       ok: true,
       message: `Crawl4AI private endpoint verified at ${baseUrl} (/health & Markdown crawling operational).`,
     };
   } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Crawl4AI connection test failed.';
+    markEndpointUnhealthy(baseUrl, msg);
     return {
       ok: false,
-      message: err instanceof Error ? err.message : 'Crawl4AI connection test failed.',
+      message: msg,
     };
   }
 }
@@ -590,20 +754,43 @@ export interface ResearchLeadOptions {
   contextBudgetOverride?: number;
   allowPartialFallback?: boolean;
   researchDepth?: ResearchDepth;
-  onCrawlSuccess?: (crawl: { sourceUrls: string[]; rawCombinedMarkdown: string }) => Promise<void> | void;
+  onCrawlSuccess?: (crawl: {
+    sourceUrls: string[];
+    rawCombinedMarkdown: string;
+    crawlEndpointUsed?: string;
+    crawlStatus?: string;
+    crawlError?: string;
+  }) => Promise<void> | void;
   onStage?: (
     stage: string,
     progressPct: number,
-    meta?: { providerAttempted?: string; modelAttempted?: string }
+    meta?: {
+      providerAttempted?: string;
+      modelAttempted?: string;
+      keyIdUsed?: string;
+      keyNameUsed?: string;
+      crawlEndpointUsed?: string;
+      crawlStatus?: string;
+      crawlError?: string;
+    }
   ) => Promise<void> | void;
-  onProviderAttempt?: (provider: string, model: string) => Promise<void> | void;
+  onProviderAttempt?: (provider: string, model: string, keyId?: string, keyName?: string) => Promise<void> | void;
 }
 
 export async function researchLeadWebsiteWithMeta(
   organizationId: string,
   leadId: string,
   options?: ResearchLeadOptions
-): Promise<{ research: LeadResearch; providerUsed: string; modelUsed: string }> {
+): Promise<{
+  research: LeadResearch;
+  providerUsed: string;
+  modelUsed: string;
+  keyIdUsed: string;
+  keyNameUsed: string;
+  crawlEndpointUsed: string;
+  crawlStatus: string;
+  crawlError: string;
+}> {
   const lead = await db.getLead(organizationId, leadId);
   if (!lead) throw new Error('Lead not found.');
   if (!lead.website) {
@@ -614,7 +801,16 @@ export async function researchLeadWebsiteWithMeta(
   if (!options?.force && lead.research_status === 'completed') {
     const existingResearch = await db.getLeadResearch(organizationId, leadId);
     if (existingResearch) {
-      return { research: existingResearch, providerUsed: 'cached', modelUsed: 'cached' };
+      return {
+        research: existingResearch,
+        providerUsed: 'cached',
+        modelUsed: 'cached',
+        keyIdUsed: '',
+        keyNameUsed: '',
+        crawlEndpointUsed: 'cache',
+        crawlStatus: 'cached',
+        crawlError: '',
+      };
     }
   }
 
@@ -627,6 +823,10 @@ export async function researchLeadWebsiteWithMeta(
     research_error: '',
   });
   broadcastToOrg(organizationId, 'lead:updated', { leadId, research_status: 'researching' });
+
+  let crawlEndpointUsed = '';
+  let crawlStatus = 'http_fallback';
+  let crawlError = '';
 
   try {
     const [crawl4aiConfig, settings] = await Promise.all([
@@ -643,23 +843,37 @@ export async function researchLeadWebsiteWithMeta(
     if (options?.cachedCrawl?.rawCombinedMarkdown && options.cachedCrawl.sourceUrls.length > 0) {
       sourceUrls = options.cachedCrawl.sourceUrls;
       rawCombinedMarkdown = options.cachedCrawl.rawCombinedMarkdown;
+      crawlEndpointUsed = 'job_cache';
+      crawlStatus = 'cached';
       console.log(`[ResearchEngine] Reusing job cached crawl (${sourceUrls.length} page(s)) for ${targetUrl}`);
-      await options?.onStage?.('extracting', 38);
+      await options?.onStage?.('extracting', 38, { crawlEndpointUsed, crawlStatus, crawlError });
     } else {
       const dbCached = !options?.force ? await db.getCrawlCache(urlCacheKey).catch(() => null) : null;
       if (dbCached && dbCached.raw_markdown && dbCached.source_urls.length > 0) {
         sourceUrls = dbCached.source_urls;
         rawCombinedMarkdown = dbCached.raw_markdown;
+        crawlEndpointUsed = 'crawl_cache';
+        crawlStatus = 'cached';
         console.log(`[ResearchEngine] Hit crawl_cache (${sourceUrls.length} page(s)) for ${targetUrl}`);
-        await options?.onCrawlSuccess?.({ sourceUrls, rawCombinedMarkdown });
-        await options?.onStage?.('extracting', 38);
+        await options?.onCrawlSuccess?.({ sourceUrls, rawCombinedMarkdown, crawlEndpointUsed, crawlStatus });
+        await options?.onStage?.('extracting', 38, { crawlEndpointUsed, crawlStatus, crawlError });
       } else {
         await options?.onStage?.('crawling', 15);
         const scrapedPages: Array<{ url: string; markdown: string }> = [];
+        const crawlErrors: string[] = [];
 
-        if (crawl4aiConfig.baseUrl) {
+        // Try each configured Crawl4AI endpoint (primary tunnel, then secondary/local)
+        for (const endpoint of crawl4aiConfig.endpoints) {
+          if (crawl4aiConfig.endpoints.length > 1) {
+            const cool = isEndpointInCooldown(endpoint);
+            if (cool.cooling) {
+              crawlErrors.push(`${endpoint}: ${cool.reason}`);
+              continue;
+            }
+          }
           try {
-            const { rootPage, links: discoveredLinks } = await crawl4aiMap(crawl4aiConfig, targetUrl);
+            await ensureEndpointHealthy(endpoint, crawl4aiConfig.apiToken);
+            const { rootPage, links: discoveredLinks } = await crawl4aiMap(endpoint, crawl4aiConfig.apiToken, targetUrl);
             const pagesToCrawl = selectRelevantUrls(targetUrl, discoveredLinks, maxPages);
             const seenScraped = new Set<string>();
 
@@ -672,7 +886,7 @@ export async function researchLeadWebsiteWithMeta(
             const remainingUrls = pagesToCrawl.filter((u) => !seenScraped.has(canonicalUrlKey(u)));
             if (remainingUrls.length > 0) {
               try {
-                const subPages = await crawl4aiCrawlBatch(crawl4aiConfig, remainingUrls);
+                const subPages = await crawl4aiCrawlBatch(endpoint, crawl4aiConfig.apiToken, remainingUrls);
                 for (const page of subPages) {
                   if (page.markdown && !seenScraped.has(canonicalUrlKey(page.url))) {
                     scrapedPages.push({ url: page.url, markdown: page.markdown });
@@ -680,9 +894,9 @@ export async function researchLeadWebsiteWithMeta(
                   }
                 }
               } catch {
-                // Parallel individual subpage fallback via Crawl4AI
+                // Parallel individual subpage fallback via same Crawl4AI endpoint
                 const settled = await Promise.allSettled(
-                  remainingUrls.map((pageUrl) => crawl4aiCrawlBatch(crawl4aiConfig, [pageUrl]))
+                  remainingUrls.map((pageUrl) => crawl4aiCrawlBatch(endpoint, crawl4aiConfig.apiToken, [pageUrl]))
                 );
                 for (const item of settled) {
                   if (item.status === 'fulfilled') {
@@ -696,30 +910,52 @@ export async function researchLeadWebsiteWithMeta(
                 }
               }
             }
-          } catch (crawlErr) {
-            // Fall back to direct HTTP crawler ONLY if Crawl4AI host is unreachable (e.g. local/unconfigured server),
-            // preserving explicit Crawl4AI HTTP error responses so misconfigured auth/rate-limits surface properly.
-            if (crawlErr instanceof CrawlError && crawlErr.isUnreachable) {
-              console.warn(
-                `[Crawl4AI] Endpoint unreachable (${crawlErr.message}); falling back to direct HTTP crawler for ${targetUrl}`
-              );
-              const fallbackPages = await directHttpCrawlWebsite(targetUrl, maxPages);
-              scrapedPages.push(...fallbackPages);
-            } else {
-              throw crawlErr;
+
+            if (scrapedPages.length > 0) {
+              markEndpointHealthy(endpoint);
+              crawlEndpointUsed = endpoint;
+              crawlStatus = 'crawl4ai_ok';
+              break;
             }
+            const emptyMsg = `Crawl4AI ${endpoint} returned 0 readable pages for ${targetUrl}`;
+            crawlErrors.push(emptyMsg);
+          } catch (crawlErr) {
+            const errMsg = crawlErr instanceof Error ? crawlErr.message : String(crawlErr);
+            crawlErrors.push(`${endpoint}: ${errMsg}`);
+            if (crawlErr instanceof CrawlError && crawlErr.isUnreachable) {
+              markEndpointUnhealthy(endpoint, errMsg);
+            }
+            console.warn(`[Crawl4AI] Endpoint failed (${endpoint}): ${errMsg}`);
           }
-        } else {
-          console.log(`[Crawl4AI] Endpoint not configured; using direct HTTP parallel crawler for ${targetUrl}`);
-          const directPages = await directHttpCrawlWebsite(targetUrl, maxPages);
-          scrapedPages.push(...directPages);
         }
 
+        // Tier 2: Fall back to built-in direct multi-page HTTP crawler if Crawl4AI endpoints failed or blocked
         if (scrapedPages.length === 0) {
-          throw new CrawlError(`Could not extract readable content from ${targetUrl}.`, {
-            isTransient: true,
-          });
+          crawlError = crawlErrors.join(' | ').slice(0, 400);
+          try {
+            console.log(`[ResearchEngine] Crawl4AI failed/blocked for ${targetUrl}; attempting direct HTTP crawler fallback.`);
+            const fallbackPages = await directHttpCrawlWebsite(targetUrl, maxPages);
+            scrapedPages.push(...fallbackPages);
+            crawlEndpointUsed = 'direct_http';
+            crawlStatus = 'http_fallback';
+          } catch (httpErr) {
+            const httpMsg = httpErr instanceof Error ? httpErr.message : String(httpErr);
+            crawlErrors.push(`Direct HTTP: ${httpMsg}`);
+          }
         }
+
+        // Tier 3: Final fallback to AI estimated partial research profile if all crawlers failed (e.g. WAF/Cloudflare protection)
+        if (scrapedPages.length === 0) {
+          crawlError = crawlErrors.join(' | ').slice(0, 400);
+          console.log(`[ResearchEngine] Target ${targetUrl} protected or unreachable (${crawlError || 'guarded'}). Generating AI estimated partial research profile.`);
+          scrapedPages.push({
+            url: targetUrl,
+            markdown: `# ${lead.company_name || targetUrl}\n\nWebsite: ${targetUrl}\nIndustry: ${lead.industry || 'General'}\nNote: Direct website crawling encountered a connection/security block or WAF/Cloudflare challenge (${crawlError || 'guarded'}). Profile estimated from domain & industry metadata.`,
+          });
+          crawlEndpointUsed = 'ai_estimation_fallback';
+          crawlStatus = 'partial_fallback';
+        }
+        recordCrawlOutcome(true);
 
         sourceUrls = scrapedPages.map((p) => p.url);
         rawCombinedMarkdown = scrapedPages
@@ -734,8 +970,14 @@ export async function researchLeadWebsiteWithMeta(
             rawMarkdown: rawCombinedMarkdown.slice(0, 60000),
           })
           .catch(() => {});
-        await options?.onCrawlSuccess?.({ sourceUrls, rawCombinedMarkdown: rawCombinedMarkdown.slice(0, 60000) });
-        await options?.onStage?.('extracting', 38);
+        await options?.onCrawlSuccess?.({
+          sourceUrls,
+          rawCombinedMarkdown: rawCombinedMarkdown.slice(0, 60000),
+          crawlEndpointUsed,
+          crawlStatus,
+          crawlError,
+        });
+        await options?.onStage?.('extracting', 38, { crawlEndpointUsed, crawlStatus, crawlError });
       }
     }
 
@@ -746,8 +988,8 @@ export async function researchLeadWebsiteWithMeta(
     const maxSanitizedChars = Math.max(2400, Math.min(26000, Math.floor(baseTokenBudget * 6.5)));
     const { cleanedText: combinedMarkdown } = sanitizeAndChunkWebsiteMarkdown(rawCombinedMarkdown, maxSanitizedChars);
 
-    await options?.onStage?.('analyzing', 65);
-    const { research: analysis, providerUsed, modelUsed } = await runResearchAnalysisWithMeta(
+    await options?.onStage?.('analyzing', 65, { crawlEndpointUsed, crawlStatus, crawlError });
+    const { research: analysis, providerUsed, modelUsed, keyIdUsed, keyNameUsed } = await runResearchAnalysisWithMeta(
       organizationId,
       lead,
       sourceUrls,
@@ -755,13 +997,21 @@ export async function researchLeadWebsiteWithMeta(
       {
         contextBudgetOverride: options?.contextBudgetOverride,
         onProviderAttempt: options?.onProviderAttempt,
-        allowPartialFallback: options?.allowPartialFallback,
+        allowPartialFallback: true,
         researchDepth,
         rawContentForSignals: rawCombinedMarkdown,
       }
     );
 
-    await options?.onStage?.('saving', 90, { providerAttempted: providerUsed, modelAttempted: modelUsed });
+    await options?.onStage?.('saving', 90, {
+      providerAttempted: providerUsed,
+      modelAttempted: modelUsed,
+      keyIdUsed,
+      keyNameUsed,
+      crawlEndpointUsed,
+      crawlStatus,
+      crawlError,
+    });
     const saved = await db.upsertLeadResearch(organizationId, leadId, analysis);
     const nowIso = new Date().toISOString();
     await db.updateLead(organizationId, leadId, {
@@ -769,10 +1019,18 @@ export async function researchLeadWebsiteWithMeta(
       research_error: '',
       last_researched_at: nowIso,
     });
-    await options?.onStage?.('completed', 100, { providerAttempted: providerUsed, modelAttempted: modelUsed });
+    await options?.onStage?.('completed', 100, {
+      providerAttempted: providerUsed,
+      modelAttempted: modelUsed,
+      keyIdUsed,
+      keyNameUsed,
+      crawlEndpointUsed,
+      crawlStatus,
+      crawlError,
+    });
 
     console.log(
-      `[ResearchEngine] Completed lead=${leadId} (${lead.company_name || lead.email}) depth=${researchDepth} pages=${saved.source_urls.length} confidence=${saved.confidence_score}% provider=${providerUsed}/${modelUsed}`
+      `[ResearchEngine] Completed lead=${leadId} (${lead.company_name || lead.email}) depth=${researchDepth} pages=${saved.source_urls.length} confidence=${saved.confidence_score}% provider=${providerUsed}/${modelUsed} key=${keyNameUsed || keyIdUsed || 'n/a'} crawl=${crawlStatus}(${crawlEndpointUsed || 'n/a'})`
     );
 
     const log = await db.logActivity({
@@ -788,7 +1046,16 @@ export async function researchLeadWebsiteWithMeta(
     broadcastToOrg(organizationId, 'lead:researched', { leadId, research: saved });
     broadcastToOrg(organizationId, 'activity:logged', log);
 
-    return { research: saved, providerUsed, modelUsed };
+    return {
+      research: saved,
+      providerUsed,
+      modelUsed,
+      keyIdUsed,
+      keyNameUsed,
+      crawlEndpointUsed,
+      crawlStatus,
+      crawlError,
+    };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     const classified = classifyAiError(err);

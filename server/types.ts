@@ -159,6 +159,9 @@ export interface Lead {
   research_last_attempt_at?: string | null;
   research_provider_attempted?: string | null;
   research_model_attempted?: string | null;
+  research_key_name?: string | null;
+  research_crawl_endpoint?: string | null;
+  research_crawl_status?: string | null;
   research_status: ResearchStatus;
   outreach_status: OutreachStatus;
   created_at: string;
@@ -189,6 +192,11 @@ export interface ResearchJob {
   model_used: string;
   provider_attempted?: string;
   model_attempted?: string;
+  key_id_used?: string;
+  key_name_used?: string;
+  crawl_endpoint_used?: string;
+  crawl_status?: string;
+  crawl_error?: string;
   context_budget_override?: number | null;
   cached_crawl_json?: string;
   updated_at: string;
@@ -538,6 +546,7 @@ export interface GeminiApiKey {
 
 export type SafeGeminiApiKey = Omit<GeminiApiKey, 'key_enc' | 'key_fingerprint'> & {
   has_key: boolean;
+  is_decryptable?: boolean;
   project_scope: string;
   active_cooldowns: Array<{
     model: string;
@@ -579,7 +588,7 @@ export interface GeminiUsageLog {
 export interface BackgroundJob {
   id: string;
   organization_id: string;
-  job_type: 'research_lead' | 'generate_sequence' | 'send_email' | 'poll_imap';
+  job_type: 'research_lead' | 'generate_sequence' | 'send_email' | 'poll_imap' | 'assign_leads_to_list';
   payload: Record<string, unknown>;
   status: 'pending' | 'running' | 'completed' | 'failed';
   attempts: number;
@@ -618,6 +627,7 @@ export interface ApplicationSettings {
   id: string;
   organization_id: string;
   crawl4ai_base_url: string;
+  crawl4ai_fallback_url?: string;
   crawl4ai_token_enc: string;
   discord_webhook_enc: string;
   default_timezone: string;
@@ -642,6 +652,7 @@ export interface PaginatedLeadsQuery {
   search?: string;
   statusFilter?: string;
   tag?: string;
+  listId?: string;
   sortBy?: 'created_at' | 'updated_at' | 'company_name' | 'email' | 'research_status' | 'outreach_status';
   sortDir?: 'asc' | 'desc';
 }
@@ -654,10 +665,16 @@ export interface PaginatedLeadsResult {
   totalPages: number;
   counts: {
     all: number;
+    new: number;
+    queued: number;
+    researching: number;
     researched: number;
     pending_research: number;
     processing: number;
     failed: number;
+    draft_generated: number;
+    approved: number;
+    sent: number;
     interested: number;
   };
   availableTags: string[];
@@ -705,6 +722,12 @@ export interface ResearchDashboardStats {
     otpmLimit: number;
     activeKeysAvailable: number;
     totalConfiguredKeys: number;
+    undecryptableKeys?: number;
+  };
+  crawlHealth?: {
+    primaryUrl: string;
+    fallbackUrl: string;
+    recentSuccessRatePct?: number;
   };
   recentJobs: Array<ResearchJob & { lead_email?: string; company_name?: string; website?: string }>;
 }
@@ -744,18 +767,29 @@ export interface CampaignMetrics {
   total_leads: number;
   research_completed: number;
   research_pending: number;
+  research_failed?: number;
   waiting_for_eligibility: number;
+  waiting_email_generation?: number;
+  scheduled_leads?: number;
+  completed_leads?: number;
+  completion_pct?: number;
   needs_attention: number;
   emails_generated: number;
   ai_approved: number;
   pending_manual_review: number;
   scheduled_for_sending: number;
+  emails_sent?: number;
+  emails_pending?: number;
   sent_today: number;
   remaining_daily_capacity: number;
   queued_for_tomorrow: number;
   failed_emails: number;
+  bounced_emails?: number;
+  unsubscribed_emails?: number;
   replies: number;
   interested_prospects: number;
+  last_activity_at?: string | null;
+  daily_stats?: Array<{ date: string; sent: number; failed: number; replies: number }>;
 }
 
 export interface EmailHistoryItem extends ScheduledEmail {
@@ -766,9 +800,45 @@ export interface EmailHistoryItem extends ScheduledEmail {
   mailbox_email: string;
 }
 
+export interface LeadList {
+  id: string;
+  organization_id: string;
+  name: string;
+  description: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface LeadListWithStats extends LeadList {
+  total_leads: number;
+  researched_leads: number;
+  pending_research_leads: number;
+  failed_leads: number;
+  campaign_enrolled_count: number;
+}
+
+export interface LeadListMember {
+  id: string;
+  organization_id: string;
+  list_id: string;
+  lead_id: string;
+  created_at: string;
+}
+
+export interface LeadListCampaignEnrollResult {
+  added: number;
+  alreadyEnrolled: number;
+  duplicateProspects: number;
+  suppressed: number;
+  ineligible: number;
+  researchQueued: number;
+  totalTargeted: number;
+}
+
 export interface LeadDetailResponse {
   lead: Lead;
   research: LeadResearch | null;
+  leadLists?: Array<{ id: string; name: string; description: string; added_at: string }>;
   campaignLeads: Array<CampaignLead & { campaign_name: string; campaign_status: CampaignStatus }>;
   variations: EmailVariation[];
   scheduledEmails: EmailHistoryItem[];

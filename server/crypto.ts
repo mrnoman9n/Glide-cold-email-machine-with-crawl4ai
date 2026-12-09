@@ -38,21 +38,46 @@ export function encryptSecret(plaintext: string): string {
   return `${iv.toString('hex')}:${tag.toString('hex')}:${encrypted.toString('hex')}`;
 }
 
+function getFallbackKeyBuffers(): Buffer[] {
+  const secretSuffix = process.env.SESSION_SECRET || 'dev';
+  const cwds = Array.from(new Set([process.cwd(), '/workspace', '/app', '/app/applet']));
+  const suffixes = Array.from(new Set([secretSuffix, 'dev']));
+  const buffers: Buffer[] = [];
+  for (const cwd of cwds) {
+    for (const s of suffixes) {
+      buffers.push(crypto.createHash('sha256').update(`glide-local-dev:${cwd}:${s}`).digest());
+    }
+  }
+  return buffers;
+}
+
 export function decryptSecret(ciphertext: string): string {
   if (!ciphertext) return '';
   const parts = ciphertext.split(':');
   if (parts.length !== 3) return '';
-  try {
-    const key = getEncryptionKeyBuffer();
-    const iv = Buffer.from(parts[0], 'hex');
-    const tag = Buffer.from(parts[1], 'hex');
-    const encrypted = Buffer.from(parts[2], 'hex');
-    const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
-    decipher.setAuthTag(tag);
-    return Buffer.concat([decipher.update(encrypted), decipher.final()]).toString('utf8');
-  } catch {
-    return '';
+  const iv = Buffer.from(parts[0], 'hex');
+  const tag = Buffer.from(parts[1], 'hex');
+  const encrypted = Buffer.from(parts[2], 'hex');
+
+  const keysToTry: Buffer[] = [getEncryptionKeyBuffer()];
+  if (!process.env.ENCRYPTION_KEY?.trim()) {
+    keysToTry.push(...getFallbackKeyBuffers());
+  } else {
+    // Also permit legacy /workspace dev key if an admin migrated DB from default setup
+    keysToTry.push(crypto.createHash('sha256').update('glide-local-dev:/workspace:dev').digest());
   }
+
+  for (const key of keysToTry) {
+    try {
+      const decipher = crypto.createDecipheriv('aes-256-gcm', key, iv);
+      decipher.setAuthTag(tag);
+      const out = Buffer.concat([decipher.update(encrypted), decipher.final()]).toString('utf8');
+      if (out.length > 0) return out;
+    } catch {
+      // Try next candidate key buffer
+    }
+  }
+  return '';
 }
 
 export function canDecryptSecret(ciphertext: string): boolean {

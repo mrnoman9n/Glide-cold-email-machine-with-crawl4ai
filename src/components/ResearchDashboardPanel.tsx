@@ -18,6 +18,7 @@ import type { ResearchDashboardStats } from '../types.ts';
 interface ResearchDashboardPanelProps {
   externalStats?: ResearchDashboardStats | null;
   onActionComplete?: () => void;
+  onStatsLoaded?: (stats: ResearchDashboardStats) => void;
 }
 
 function formatDurationMs(ms: number): string {
@@ -33,7 +34,7 @@ function formatDurationMs(ms: number): string {
   return `${hrs}h ${remMins}m`;
 }
 
-export function ResearchDashboardPanel({ externalStats, onActionComplete }: ResearchDashboardPanelProps) {
+export function ResearchDashboardPanel({ externalStats, onActionComplete, onStatsLoaded }: ResearchDashboardPanelProps) {
   const [stats, setStats] = useState<ResearchDashboardStats | null>(null);
   const [expanded, setExpanded] = useState(false);
   const [acting, setActing] = useState<string | null>(null);
@@ -43,10 +44,11 @@ export function ResearchDashboardPanel({ externalStats, onActionComplete }: Rese
     try {
       const res = await apiFetch<ResearchDashboardStats>('/api/research/dashboard');
       setStats(res);
+      onStatsLoaded?.(res);
     } catch {
       // Non-fatal
     }
-  }, []);
+  }, [onStatsLoaded]);
 
   useEffect(() => {
     loadStats();
@@ -69,8 +71,12 @@ export function ResearchDashboardPanel({ externalStats, onActionComplete }: Rese
           body: body ? JSON.stringify(body) : undefined,
         }
       );
-      if (res.stats) setStats(res.stats);
-      else await loadStats();
+      if (res.stats) {
+        setStats(res.stats);
+        onStatsLoaded?.(res.stats);
+      } else {
+        await loadStats();
+      }
       if (label) setActionMsg(label);
       onActionComplete?.();
     } catch (err) {

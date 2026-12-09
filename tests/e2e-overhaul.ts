@@ -290,6 +290,10 @@ async function main() {
       GLIDE_SMTP_DRY_RUN: '1',
       SESSION_SECRET: 'overhaul-test-session-secret-0123456789abcdef',
       ENCRYPTION_KEY: 'overhaul-test-encryption-secret-0123456789abcdef',
+      SUPABASE_URL: '',
+      SUPABASE_SECRET_KEY: '',
+      SUPABASE_SERVICE_ROLE_KEY: '',
+      SUPABASE_ANON_KEY: '',
     };
 
     // 1. BOOT SERVER #1 -> AUTH SETUP, COOKIE, CSRF, WS, FULL WORKSPACE CONFIG
@@ -721,6 +725,10 @@ async function main() {
     process.env.GLIDE_DB_PATH = scaleDbPath;
     process.env.GLIDE_TEST_MODE = '1';
     process.env.GLIDE_SMTP_DRY_RUN = '1';
+    process.env.SUPABASE_URL = '';
+    process.env.SUPABASE_SECRET_KEY = '';
+    process.env.SUPABASE_SERVICE_ROLE_KEY = '';
+    process.env.SUPABASE_ANON_KEY = '';
     primaryMode = 'normal';
     crawlMode = 'compact';
     crawlFailRemaining = 0;

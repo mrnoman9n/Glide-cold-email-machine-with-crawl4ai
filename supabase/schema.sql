@@ -63,6 +63,25 @@ CREATE TABLE IF NOT EXISTS leads (
   UNIQUE (organization_id, email)
 );
 
+-- 4b. Lead Lists & Junction Membership (Many-to-Many without duplicating leads)
+CREATE TABLE IF NOT EXISTS lead_lists (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  name TEXT NOT NULL,
+  description TEXT NOT NULL DEFAULT '',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+CREATE TABLE IF NOT EXISTS lead_list_members (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  list_id UUID NOT NULL REFERENCES lead_lists(id) ON DELETE CASCADE,
+  lead_id UUID NOT NULL REFERENCES leads(id) ON DELETE CASCADE,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  UNIQUE (list_id, lead_id)
+);
+
 -- 5. Lead Research Reports
 CREATE TABLE IF NOT EXISTS lead_research (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
@@ -410,6 +429,7 @@ CREATE TABLE IF NOT EXISTS application_settings (
   id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
   organization_id UUID NOT NULL UNIQUE REFERENCES organizations(id) ON DELETE CASCADE,
   crawl4ai_base_url TEXT NOT NULL DEFAULT '',
+  crawl4ai_fallback_url TEXT NOT NULL DEFAULT '',
   crawl4ai_token_enc TEXT NOT NULL DEFAULT '',
   discord_webhook_enc TEXT NOT NULL DEFAULT '',
   default_timezone TEXT NOT NULL DEFAULT 'America/New_York',
@@ -453,6 +473,11 @@ CREATE TABLE IF NOT EXISTS research_jobs (
   model_used TEXT NOT NULL DEFAULT '',
   provider_attempted TEXT NOT NULL DEFAULT '',
   model_attempted TEXT NOT NULL DEFAULT '',
+  key_id_used TEXT NOT NULL DEFAULT '',
+  key_name_used TEXT NOT NULL DEFAULT '',
+  crawl_endpoint_used TEXT NOT NULL DEFAULT '',
+  crawl_status TEXT NOT NULL DEFAULT '',
+  crawl_error TEXT NOT NULL DEFAULT '',
   context_budget_override INTEGER,
   cached_crawl_json TEXT NOT NULL DEFAULT '',
   updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
@@ -475,12 +500,18 @@ ALTER TABLE lead_research ADD COLUMN IF NOT EXISTS business_profile JSONB;
 ALTER TABLE lead_research ADD COLUMN IF NOT EXISTS supporting_evidence JSONB NOT NULL DEFAULT '[]'::jsonb;
 ALTER TABLE lead_research ADD COLUMN IF NOT EXISTS contradictions JSONB NOT NULL DEFAULT '[]'::jsonb;
 ALTER TABLE lead_research ADD COLUMN IF NOT EXISTS confidence_breakdown JSONB;
+ALTER TABLE application_settings ADD COLUMN IF NOT EXISTS crawl4ai_fallback_url TEXT NOT NULL DEFAULT '';
 ALTER TABLE application_settings ADD COLUMN IF NOT EXISTS research_depth TEXT NOT NULL DEFAULT 'standard';
 ALTER TABLE research_jobs ADD COLUMN IF NOT EXISTS stage TEXT NOT NULL DEFAULT 'queued';
 ALTER TABLE research_jobs ADD COLUMN IF NOT EXISTS progress_pct INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE research_jobs ADD COLUMN IF NOT EXISTS last_attempt_at TIMESTAMPTZ;
 ALTER TABLE research_jobs ADD COLUMN IF NOT EXISTS provider_attempted TEXT NOT NULL DEFAULT '';
 ALTER TABLE research_jobs ADD COLUMN IF NOT EXISTS model_attempted TEXT NOT NULL DEFAULT '';
+ALTER TABLE research_jobs ADD COLUMN IF NOT EXISTS key_id_used TEXT NOT NULL DEFAULT '';
+ALTER TABLE research_jobs ADD COLUMN IF NOT EXISTS key_name_used TEXT NOT NULL DEFAULT '';
+ALTER TABLE research_jobs ADD COLUMN IF NOT EXISTS crawl_endpoint_used TEXT NOT NULL DEFAULT '';
+ALTER TABLE research_jobs ADD COLUMN IF NOT EXISTS crawl_status TEXT NOT NULL DEFAULT '';
+ALTER TABLE research_jobs ADD COLUMN IF NOT EXISTS crawl_error TEXT NOT NULL DEFAULT '';
 ALTER TABLE research_jobs ADD COLUMN IF NOT EXISTS context_budget_override INTEGER;
 ALTER TABLE research_jobs ADD COLUMN IF NOT EXISTS cached_crawl_json TEXT NOT NULL DEFAULT '';
 
@@ -560,9 +591,13 @@ CREATE TABLE IF NOT EXISTS gemini_usage_logs (
 -- Indexes for high-throughput queries
 CREATE INDEX IF NOT EXISTS idx_leads_org_status ON leads (organization_id, outreach_status, research_status);
 CREATE INDEX IF NOT EXISTS idx_leads_org_created ON leads (organization_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_leads_org_research_created ON leads (organization_id, research_status, created_at DESC, id ASC);
 CREATE INDEX IF NOT EXISTS idx_research_jobs_claim ON research_jobs (organization_id, status, priority DESC, next_retry_at, created_at);
+CREATE INDEX IF NOT EXISTS idx_research_jobs_org_lead_status ON research_jobs (organization_id, lead_id, status, created_at DESC);
 CREATE UNIQUE INDEX IF NOT EXISTS idx_research_jobs_active_dedupe ON research_jobs (organization_id, lead_id, research_version) WHERE status IN ('waiting', 'processing', 'retrying', 'paused');
 CREATE INDEX IF NOT EXISTS idx_scheduled_emails_due ON scheduled_emails (status, scheduled_for_utc);
+CREATE INDEX IF NOT EXISTS idx_scheduled_emails_org_lead_approval ON scheduled_emails (organization_id, lead_id, status, approval_status);
+CREATE INDEX IF NOT EXISTS idx_email_variations_org_camplead ON email_variations (organization_id, campaign_lead_id);
 CREATE INDEX IF NOT EXISTS idx_email_events_org_type ON email_events (organization_id, event_type, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_conversations_org_last ON conversations (organization_id, last_message_at DESC);
 CREATE INDEX IF NOT EXISTS idx_suppression_org_email ON suppression_records (organization_id, email);
@@ -572,6 +607,9 @@ CREATE INDEX IF NOT EXISTS idx_learning_insights_org ON learning_insights (organ
 CREATE INDEX IF NOT EXISTS idx_gemini_keys_org ON gemini_api_keys (organization_id, is_enabled);
 CREATE INDEX IF NOT EXISTS idx_gemini_rate_limits_org ON gemini_rate_limits (organization_id, project_scope, model);
 CREATE INDEX IF NOT EXISTS idx_gemini_usage_logs_org_created ON gemini_usage_logs (organization_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_lead_lists_org ON lead_lists (organization_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_lead_list_members_org_list ON lead_list_members (organization_id, list_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_lead_list_members_org_lead ON lead_list_members (organization_id, lead_id);
 
 -- Vector similarity search helper for pgvector
 CREATE OR REPLACE FUNCTION match_knowledge_embeddings (
@@ -627,3 +665,5 @@ ALTER TABLE learning_insights ENABLE ROW LEVEL SECURITY;
 ALTER TABLE gemini_api_keys ENABLE ROW LEVEL SECURITY;
 ALTER TABLE gemini_rate_limits ENABLE ROW LEVEL SECURITY;
 ALTER TABLE gemini_usage_logs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE lead_lists ENABLE ROW LEVEL SECURITY;
+ALTER TABLE lead_list_members ENABLE ROW LEVEL SECURITY;

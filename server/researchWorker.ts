@@ -9,7 +9,7 @@ import {
   runWithResearchReservation,
 } from './ai.ts';
 import { db } from './db.ts';
-import { CrawlError, researchLeadWebsiteWithMeta } from './research.ts';
+import { CrawlError, getCrawl4AIConfig, getRecentCrawlSuccessRatePct, researchLeadWebsiteWithMeta } from './research.ts';
 import type { ResearchDashboardStats, ResearchJob } from './types.ts';
 import { broadcastToOrg } from './ws.ts';
 
@@ -51,13 +51,14 @@ function scheduleWakeAfter(delayMs: number): void {
 }
 
 export async function buildResearchDashboardData(organizationId: string): Promise<ResearchDashboardStats> {
-  const [snapshot, rateStatus, agentCfg, settings, errorCounts, providerStatuses] = await Promise.all([
+  const [snapshot, rateStatus, agentCfg, settings, errorCounts, providerStatuses, crawlCfg] = await Promise.all([
     db.getResearchQueueSnapshot(organizationId),
     getResearchRateLimitStatus(organizationId),
     getResearchAgentConfigSummary(organizationId),
     db.getSettings(organizationId),
     db.getRecentApiErrorCounts(organizationId),
     getProviderRateStatuses(organizationId),
+    getCrawl4AIConfig(organizationId),
   ]);
 
   const totalQueued = snapshot.waiting + snapshot.processing + snapshot.retrying + snapshot.paused;
@@ -78,7 +79,7 @@ export async function buildResearchDashboardData(organizationId: string): Promis
       ? Math.round(60_000 / leadsPerMinute)
       : 8_000;
 
-  const concurrency = Math.max(1, Math.min(5, settings.research_concurrency || 1));
+  const concurrency = Math.max(1, Math.min(10, settings.research_concurrency || 1));
   const remainingWork = snapshot.waiting + snapshot.processing + snapshot.retrying;
   const estimatedRemainingMs =
     remainingWork > 0 ? Math.round((remainingWork * perLeadMs) / Math.max(1, concurrency)) : 0;
@@ -109,6 +110,11 @@ export async function buildResearchDashboardData(organizationId: string): Promis
     rateLimitErrorCountToday: errorCounts.rateLimitsToday,
     providerStatuses,
     cooldown: rateStatus,
+    crawlHealth: {
+      primaryUrl: crawlCfg.baseUrl,
+      fallbackUrl: crawlCfg.fallbackUrl,
+      recentSuccessRatePct: getRecentCrawlSuccessRatePct(),
+    },
     recentJobs: snapshot.recentJobs,
   };
 }
@@ -126,6 +132,11 @@ async function processSingleResearchJob(job: ResearchJob, reservationId?: string
   const startedAtMs = Date.now();
   let lastAttemptedProvider = job.provider_attempted || '';
   let lastAttemptedModel = job.model_attempted || '';
+  let lastKeyIdUsed = job.key_id_used || '';
+  let lastKeyNameUsed = job.key_name_used || '';
+  let lastCrawlEndpointUsed = job.crawl_endpoint_used || '';
+  let lastCrawlStatus = job.crawl_status || '';
+  let lastCrawlError = job.crawl_error || '';
   const settings = await db.getSettings(job.organization_id);
   const researchDepth = settings.research_depth || 'standard';
 
@@ -171,7 +182,16 @@ async function processSingleResearchJob(job: ResearchJob, reservationId?: string
 
   try {
     const isFinalAttempt = job.attempts + 1 >= job.max_attempts;
-    const { research, providerUsed, modelUsed } = await researchLeadWebsiteWithMeta(
+    const {
+      research,
+      providerUsed,
+      modelUsed,
+      keyIdUsed,
+      keyNameUsed,
+      crawlEndpointUsed,
+      crawlStatus,
+      crawlError,
+    } = await researchLeadWebsiteWithMeta(
       job.organization_id,
       job.lead_id,
       {
@@ -181,34 +201,60 @@ async function processSingleResearchJob(job: ResearchJob, reservationId?: string
         researchDepth,
         allowPartialFallback: isFinalAttempt,
         onCrawlSuccess: async (crawl) => {
+          if (crawl.crawlEndpointUsed) lastCrawlEndpointUsed = crawl.crawlEndpointUsed;
+          if (crawl.crawlStatus) lastCrawlStatus = crawl.crawlStatus;
+          if (crawl.crawlError !== undefined) lastCrawlError = crawl.crawlError;
           await db
             .updateResearchJobProgress(job.id, {
-              cachedCrawlJson: JSON.stringify(crawl),
+              leadId: job.lead_id,
+              cachedCrawlJson: JSON.stringify({
+                sourceUrls: crawl.sourceUrls,
+                rawCombinedMarkdown: crawl.rawCombinedMarkdown,
+              }),
+              crawlEndpointUsed: crawl.crawlEndpointUsed,
+              crawlStatus: crawl.crawlStatus,
+              crawlError: crawl.crawlError,
             })
             .catch(() => {});
         },
-        onProviderAttempt: async (provider, model) => {
+        onProviderAttempt: async (provider, model, keyId, keyName) => {
           lastAttemptedProvider = provider;
           lastAttemptedModel = model;
+          if (keyId) lastKeyIdUsed = keyId;
+          if (keyName) lastKeyNameUsed = keyName;
           console.log(
-            `[ResearchWorker] AI provider selected job=${job.id} lead=${job.lead_id} provider=${provider} model=${model}`
+            `[ResearchWorker] AI provider selected job=${job.id} lead=${job.lead_id} provider=${provider} model=${model} key=${keyName || keyId || 'n/a'}`
           );
           await db
             .updateResearchJobProgress(job.id, {
+              leadId: job.lead_id,
               providerAttempted: provider,
               modelAttempted: model,
+              keyIdUsed: keyId,
+              keyNameUsed: keyName,
             })
             .catch(() => {});
         },
         onStage: async (stage, progressPct, meta) => {
           if (meta?.providerAttempted) lastAttemptedProvider = meta.providerAttempted;
           if (meta?.modelAttempted) lastAttemptedModel = meta.modelAttempted;
+          if (meta?.keyIdUsed) lastKeyIdUsed = meta.keyIdUsed;
+          if (meta?.keyNameUsed) lastKeyNameUsed = meta.keyNameUsed;
+          if (meta?.crawlEndpointUsed) lastCrawlEndpointUsed = meta.crawlEndpointUsed;
+          if (meta?.crawlStatus) lastCrawlStatus = meta.crawlStatus;
+          if (meta?.crawlError !== undefined) lastCrawlError = meta.crawlError;
           await db
             .updateResearchJobProgress(job.id, {
+              leadId: job.lead_id,
               stage,
               progressPct,
               providerAttempted: meta?.providerAttempted,
               modelAttempted: meta?.modelAttempted,
+              keyIdUsed: meta?.keyIdUsed,
+              keyNameUsed: meta?.keyNameUsed,
+              crawlEndpointUsed: meta?.crawlEndpointUsed,
+              crawlStatus: meta?.crawlStatus,
+              crawlError: meta?.crawlError,
             })
             .catch(() => {});
           broadcastToOrg(job.organization_id, 'research:job_updated', {
@@ -219,25 +265,45 @@ async function processSingleResearchJob(job: ResearchJob, reservationId?: string
             progress_pct: progressPct,
             provider_attempted: lastAttemptedProvider,
             model_attempted: lastAttemptedModel,
+            key_id_used: lastKeyIdUsed,
+            key_name_used: lastKeyNameUsed,
+            crawl_endpoint_used: lastCrawlEndpointUsed,
+            crawl_status: lastCrawlStatus,
+            crawl_error: lastCrawlError,
           });
         },
       }
     );
     const durationMs = Math.max(1, Date.now() - startedAtMs);
     const isPartial = Boolean(research.is_partial);
+    const finalKeyId = keyIdUsed || lastKeyIdUsed;
+    const finalKeyName = keyNameUsed || lastKeyNameUsed;
+    const finalCrawlEndpoint = crawlEndpointUsed || lastCrawlEndpointUsed;
+    const finalCrawlStatus = crawlStatus || lastCrawlStatus;
+
     await db.completeResearchJob(job.id, {
+      leadId: job.lead_id,
       durationMs,
       providerUsed,
       modelUsed,
+      keyIdUsed: finalKeyId,
+      keyNameUsed: finalKeyName,
+      crawlEndpointUsed: finalCrawlEndpoint,
+      crawlStatus: finalCrawlStatus,
       isPartial,
     });
     console.log(
-      `[ResearchWorker] Completed job=${job.id} lead=${job.lead_id} durationMs=${durationMs} confidence=${research.confidence_score}% partial=${isPartial} provider=${providerUsed}/${modelUsed}`
+      `[ResearchWorker] Completed job=${job.id} lead=${job.lead_id} durationMs=${durationMs} confidence=${research.confidence_score}% partial=${isPartial} provider=${providerUsed}/${modelUsed} key=${finalKeyName || finalKeyId || 'n/a'} crawl=${finalCrawlStatus}`
     );
     broadcastToOrg(job.organization_id, 'lead:updated', {
       leadId: job.lead_id,
       research_status: 'completed',
       research_error: '',
+      research_provider_attempted: providerUsed,
+      research_model_attempted: modelUsed,
+      research_key_name: finalKeyName,
+      research_crawl_endpoint: finalCrawlEndpoint,
+      research_crawl_status: finalCrawlStatus,
     });
     broadcastToOrg(job.organization_id, 'research:job_updated', {
       id: job.id,
@@ -250,6 +316,11 @@ async function processSingleResearchJob(job: ResearchJob, reservationId?: string
       model_used: modelUsed,
       provider_attempted: providerUsed,
       model_attempted: modelUsed,
+      key_id_used: finalKeyId,
+      key_name_used: finalKeyName,
+      crawl_endpoint_used: finalCrawlEndpoint,
+      crawl_status: finalCrawlStatus,
+      crawl_error: '',
     });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -257,7 +328,7 @@ async function processSingleResearchJob(job: ResearchJob, reservationId?: string
     const isCrawlTransient = err instanceof CrawlError ? err.isTransient : false;
     const isPermanentConfigOrUrlErr =
       (err instanceof CrawlError && !err.isTransient) ||
-      /no website URL|Lead not found|Invalid URL|Disallowed private/i.test(msg);
+      /no website URL|Lead not found|Invalid URL|Disallowed private|could not be decrypted|ENCRYPTION_KEY/i.test(msg);
     const isRetryable =
       !isPermanentConfigOrUrlErr &&
       (isCrawlTransient ||
@@ -294,6 +365,11 @@ async function processSingleResearchJob(job: ResearchJob, reservationId?: string
         progressPct: job.progress_pct || 25,
         providerAttempted: lastAttemptedProvider,
         modelAttempted: lastAttemptedModel,
+        keyIdUsed: lastKeyIdUsed,
+        keyNameUsed: lastKeyNameUsed,
+        crawlEndpointUsed: lastCrawlEndpointUsed,
+        crawlStatus: lastCrawlStatus,
+        crawlError: lastCrawlError,
         contextBudgetOverride: nextContextBudget,
       });
 
@@ -336,12 +412,23 @@ async function processSingleResearchJob(job: ResearchJob, reservationId?: string
         last_error: msg,
         provider_attempted: lastAttemptedProvider,
         model_attempted: lastAttemptedModel,
+        key_id_used: lastKeyIdUsed,
+        key_name_used: lastKeyNameUsed,
+        crawl_endpoint_used: lastCrawlEndpointUsed,
+        crawl_status: lastCrawlStatus,
+        crawl_error: lastCrawlError,
       });
     } else {
       console.warn(`[ResearchWorker] Permanent failure job=${job.id} lead=${job.lead_id} reason=${msg}`);
       await db.failResearchJob(job.id, msg, {
+        leadId: job.lead_id,
         providerAttempted: lastAttemptedProvider,
         modelAttempted: lastAttemptedModel,
+        keyIdUsed: lastKeyIdUsed,
+        keyNameUsed: lastKeyNameUsed,
+        crawlEndpointUsed: lastCrawlEndpointUsed,
+        crawlStatus: lastCrawlStatus,
+        crawlError: lastCrawlError,
       });
       await db.updateLead(job.organization_id, job.lead_id, {
         research_status: 'failed',
@@ -358,6 +445,13 @@ async function processSingleResearchJob(job: ResearchJob, reservationId?: string
         status: 'failed',
         stage: 'failed',
         last_error: msg,
+        provider_attempted: lastAttemptedProvider,
+        model_attempted: lastAttemptedModel,
+        key_id_used: lastKeyIdUsed,
+        key_name_used: lastKeyNameUsed,
+        crawl_endpoint_used: lastCrawlEndpointUsed,
+        crawl_status: lastCrawlStatus,
+        crawl_error: lastCrawlError,
       });
     }
   } finally {
@@ -409,7 +503,7 @@ async function executeResearchWorkerCycle(options?: {
     const settings = await db.getSettings(orgId);
     if (settings.research_worker_paused) continue;
 
-    const concurrency = Math.max(1, Math.min(5, settings.research_concurrency || 1));
+    const concurrency = Math.max(1, Math.min(10, settings.research_concurrency || 1));
     const snapshot = await db.getResearchQueueSnapshot(orgId);
     if (snapshot.waiting + snapshot.retrying === 0) continue;
 
