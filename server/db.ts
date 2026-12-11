@@ -716,9 +716,11 @@ CREATE INDEX IF NOT EXISTS idx_email_sequences_org_camp ON email_sequences (orga
 CREATE INDEX IF NOT EXISTS idx_campaign_leads_org_camp_status ON campaign_leads (organization_id, campaign_id, status, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_campaign_leads_org_lead ON campaign_leads (organization_id, lead_id);
 CREATE INDEX IF NOT EXISTS idx_scheduled_emails_org_camp_status ON scheduled_emails (organization_id, campaign_id, status, scheduled_for_utc);
+CREATE INDEX IF NOT EXISTS idx_scheduled_emails_org_camp_step ON scheduled_emails (organization_id, campaign_id, campaign_lead_id, step_number, status);
 CREATE INDEX IF NOT EXISTS idx_scheduled_emails_org_camplead ON scheduled_emails (organization_id, campaign_lead_id, step_number, status);
 CREATE INDEX IF NOT EXISTS idx_scheduled_emails_org_lead_approval ON scheduled_emails (organization_id, lead_id, status, approval_status);
 CREATE INDEX IF NOT EXISTS idx_email_variations_org_camplead ON email_variations (organization_id, campaign_lead_id);
+CREATE INDEX IF NOT EXISTS idx_email_variations_org_camplead_step ON email_variations (organization_id, campaign_lead_id, step_number);
 CREATE INDEX IF NOT EXISTS idx_email_events_org_type ON email_events (organization_id, event_type, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_conversations_org_camp ON conversations (organization_id, campaign_id);
 CREATE INDEX IF NOT EXISTS idx_messages_org_conv ON messages (organization_id, conversation_id, received_at ASC);
@@ -819,6 +821,34 @@ async function fetchAllSupabaseRows<T = Record<string, unknown>>(
     from += pageSize;
   }
   return all;
+}
+
+async function runInBatches<T, R>(
+  items: T[],
+  concurrency: number,
+  fn: (item: T, index: number) => Promise<R>
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const results = new Array<R>(items.length);
+  let cursor = 0;
+  const workerCount = Math.min(Math.max(1, concurrency), items.length);
+  await Promise.all(
+    Array.from({ length: workerCount }, async () => {
+      while (cursor < items.length) {
+        const idx = cursor++;
+        results[idx] = await fn(items[idx], idx);
+      }
+    })
+  );
+  return results;
+}
+
+function chunkArray<T>(items: T[], size: number): T[][] {
+  const out: T[][] = [];
+  for (let i = 0; i < items.length; i += size) {
+    out.push(items.slice(i, i + size));
+  }
+  return out;
 }
 
 interface LeadFilterSets {
@@ -2742,18 +2772,17 @@ export const db = {
     if (cleanIds.length === 0) return [];
     if (supabaseClient && activeDriver === 'supabase') {
       const client = supabaseClient!;
-      const results: Lead[] = [];
-      for (let i = 0; i < cleanIds.length; i += 100) {
-        const chunk = cleanIds.slice(i, i + 100);
+      const chunks = chunkArray(cleanIds, 200);
+      const batchRows = await runInBatches(chunks, 5, async (chunk) => {
         const { data, error } = await client
           .from('leads')
           .select('*')
           .eq('organization_id', organizationId)
           .in('id', chunk);
         if (error) throw new Error(error.message);
-        results.push(...((data || []) as Array<Record<string, unknown>>).map(mapLeadRow));
-      }
-      return results;
+        return ((data || []) as Array<Record<string, unknown>>).map(mapLeadRow);
+      });
+      return batchRows.flat();
     }
     const results: Lead[] = [];
     for (let i = 0; i < cleanIds.length; i += 400) {
@@ -2765,6 +2794,130 @@ export const db = {
       results.push(...rows.map(mapLeadRow));
     }
     return results;
+  },
+
+  async listLeadStatusesByIds(organizationId: string, leadIds: string[]): Promise<Map<string, Lead['research_status']>> {
+    const cleanIds = Array.from(new Set(leadIds.map(String).filter(Boolean)));
+    const map = new Map<string, Lead['research_status']>();
+    if (cleanIds.length === 0) return map;
+    if (supabaseClient && activeDriver === 'supabase') {
+      const client = supabaseClient!;
+      const chunks = chunkArray(cleanIds, 250);
+      const batches = await runInBatches(chunks, 5, async (chunk) => {
+        const { data, error } = await client
+          .from('leads')
+          .select('id, research_status')
+          .eq('organization_id', organizationId)
+          .in('id', chunk);
+        if (error) throw new Error(error.message);
+        return (data || []) as Array<{ id: string; research_status?: Lead['research_status'] }>;
+      });
+      for (const batch of batches) {
+        for (const r of batch) {
+          map.set(String(r.id), (r.research_status || 'pending') as Lead['research_status']);
+        }
+      }
+      return map;
+    }
+    for (let i = 0; i < cleanIds.length; i += 400) {
+      const chunk = cleanIds.slice(i, i + 400);
+      const placeholders = chunk.map(() => '?').join(',');
+      const rows = sqlite
+        .prepare(`SELECT id, research_status FROM leads WHERE organization_id = ? AND id IN (${placeholders})`)
+        .all(organizationId, ...chunk) as Array<{ id: string; research_status?: Lead['research_status'] }>;
+      for (const r of rows) {
+        map.set(String(r.id), (r.research_status || 'pending') as Lead['research_status']);
+      }
+    }
+    return map;
+  },
+
+  async listLeadsSlimByIds(
+    organizationId: string,
+    leadIds: string[]
+  ): Promise<
+    Map<
+      string,
+      {
+        id: string;
+        first_name: string;
+        last_name: string;
+        email: string;
+        company_name: string;
+        website: string;
+        research_status: Lead['research_status'];
+        outreach_status: Lead['outreach_status'];
+      }
+    >
+  > {
+    const cleanIds = Array.from(new Set(leadIds.map(String).filter(Boolean)));
+    const map = new Map<
+      string,
+      {
+        id: string;
+        first_name: string;
+        last_name: string;
+        email: string;
+        company_name: string;
+        website: string;
+        research_status: Lead['research_status'];
+        outreach_status: Lead['outreach_status'];
+      }
+    >();
+    if (cleanIds.length === 0) return map;
+    if (supabaseClient && activeDriver === 'supabase') {
+      const client = supabaseClient!;
+      const chunks = chunkArray(cleanIds, 250);
+      const batches = await runInBatches(chunks, 5, async (chunk) => {
+        const { data, error } = await client
+          .from('leads')
+          .select('id, first_name, last_name, email, company_name, website, research_status, outreach_status')
+          .eq('organization_id', organizationId)
+          .in('id', chunk);
+        if (error) throw new Error(error.message);
+        return (data || []) as Array<Record<string, unknown>>;
+      });
+      for (const batch of batches) {
+        for (const r of batch) {
+          const id = String(r.id);
+          map.set(id, {
+            id,
+            first_name: String(r.first_name || ''),
+            last_name: String(r.last_name || ''),
+            email: String(r.email || ''),
+            company_name: String(r.company_name || ''),
+            website: String(r.website || ''),
+            research_status: String(r.research_status || 'pending') as Lead['research_status'],
+            outreach_status: String(r.outreach_status || 'new') as Lead['outreach_status'],
+          });
+        }
+      }
+      return map;
+    }
+    for (let i = 0; i < cleanIds.length; i += 400) {
+      const chunk = cleanIds.slice(i, i + 400);
+      const placeholders = chunk.map(() => '?').join(',');
+      const rows = sqlite
+        .prepare(
+          `SELECT id, first_name, last_name, email, company_name, website, research_status, outreach_status
+           FROM leads WHERE organization_id = ? AND id IN (${placeholders})`
+        )
+        .all(organizationId, ...chunk) as Array<Record<string, unknown>>;
+      for (const r of rows) {
+        const id = String(r.id);
+        map.set(id, {
+          id,
+          first_name: String(r.first_name || ''),
+          last_name: String(r.last_name || ''),
+          email: String(r.email || ''),
+          company_name: String(r.company_name || ''),
+          website: String(r.website || ''),
+          research_status: String(r.research_status || 'pending') as Lead['research_status'],
+          outreach_status: String(r.outreach_status || 'new') as Lead['outreach_status'],
+        });
+      }
+    }
+    return map;
   },
 
   async bulkDeleteLeads(organizationId: string, leadIds: string[]): Promise<number> {
@@ -4196,6 +4349,88 @@ export const db = {
       );
   },
 
+  async bulkUpdateCampaignLeads(
+    organizationId: string,
+    campaignLeadIds: string[],
+    patch: Partial<Pick<CampaignLead, 'status' | 'current_step' | 'next_send_at' | 'assigned_mailbox_id' | 'attention_reason'>>
+  ): Promise<void> {
+    const cleanIds = Array.from(new Set(campaignLeadIds.map(String).filter(Boolean)));
+    if (cleanIds.length === 0) return;
+    const now = nowIso();
+    if (supabaseClient && activeDriver === 'supabase') {
+      const client = supabaseClient!;
+      const chunks = chunkArray(cleanIds, 200);
+      await runInBatches(chunks, 5, async (chunk) => {
+        const { error } = await client
+          .from('campaign_leads')
+          .update({ ...patch, updated_at: now })
+          .eq('organization_id', organizationId)
+          .in('id', chunk);
+        if (error) throw new Error(error.message);
+      });
+      return;
+    }
+
+    const setCols: string[] = [];
+    const vals: unknown[] = [];
+    if (patch.status !== undefined) {
+      setCols.push('status = ?');
+      vals.push(patch.status);
+    }
+    if (patch.current_step !== undefined) {
+      setCols.push('current_step = ?');
+      vals.push(patch.current_step);
+    }
+    if (patch.next_send_at !== undefined) {
+      setCols.push('next_send_at = ?');
+      vals.push(patch.next_send_at);
+    }
+    if (patch.assigned_mailbox_id !== undefined) {
+      setCols.push('assigned_mailbox_id = ?');
+      vals.push(patch.assigned_mailbox_id);
+    }
+    if (patch.attention_reason !== undefined) {
+      setCols.push('attention_reason = ?');
+      vals.push(patch.attention_reason);
+    }
+    if (setCols.length === 0) return;
+    setCols.push('updated_at = ?');
+    vals.push(now);
+
+    const tx = sqlite.transaction((batch: string[]) => {
+      const placeholders = batch.map(() => '?').join(',');
+      sqlite
+        .prepare(
+          `UPDATE campaign_leads SET ${setCols.join(', ')} WHERE organization_id = ? AND id IN (${placeholders})`
+        )
+        .run(...vals, organizationId, ...batch);
+    });
+    for (const chunk of chunkArray(cleanIds, 400)) {
+      tx(chunk);
+    }
+  },
+
+  async listCampaignLeadIds(organizationId: string, campaignId: string): Promise<string[]> {
+    if (supabaseClient && activeDriver === 'supabase') {
+      const client = supabaseClient!;
+      const rows = await fetchAllSupabaseRows<{ id: string }>((from, to) =>
+        client
+          .from('campaign_leads')
+          .select('id')
+          .eq('organization_id', organizationId)
+          .eq('campaign_id', campaignId)
+          .order('created_at', { ascending: false })
+          .order('id', { ascending: true })
+          .range(from, to)
+      );
+      return rows.map((r) => String(r.id));
+    }
+    const rows = sqlite
+      .prepare('SELECT id FROM campaign_leads WHERE organization_id = ? AND campaign_id = ? ORDER BY created_at DESC')
+      .all(organizationId, campaignId) as Array<{ id: string }>;
+    return rows.map((r) => String(r.id));
+  },
+
   async markLeadCampaignsStatusByLead(organizationId: string, leadId: string, status: CampaignLead['status']): Promise<void> {
     const now = nowIso();
     if (supabaseClient && activeDriver === 'supabase') {
@@ -4390,9 +4625,10 @@ export const db = {
     };
 
     if (supabaseClient && activeDriver === 'supabase') {
-      for (let i = 0; i < cleanIds.length; i += 150) {
-        const chunk = cleanIds.slice(i, i + 150);
-        const { data, error } = await supabaseClient
+      const client = supabaseClient!;
+      const chunks = chunkArray(cleanIds, 200);
+      const batches = await runInBatches(chunks, 5, async (chunk) => {
+        const { data, error } = await client
           .from('email_variations')
           .select('*')
           .eq('organization_id', organizationId)
@@ -4400,8 +4636,9 @@ export const db = {
           .order('step_number', { ascending: true })
           .order('variation_index', { ascending: true });
         if (error) throw new Error(error.message);
-        pushRows((data || []) as Array<Record<string, unknown>>);
-      }
+        return (data || []) as Array<Record<string, unknown>>;
+      });
+      for (const b of batches) pushRows(b);
       return map;
     }
 
@@ -4528,6 +4765,50 @@ export const db = {
           .prepare('SELECT * FROM scheduled_emails WHERE organization_id = ? ORDER BY scheduled_for_utc ASC')
           .all(organizationId)) as Array<Record<string, unknown>>;
     return rows.map(mapScheduledEmailRow);
+  },
+
+  async listScheduledEmailsForCampaignLead(organizationId: string, campaignLeadId: string): Promise<ScheduledEmail[]> {
+    if (supabaseClient && activeDriver === 'supabase') {
+      const { data, error } = await supabaseClient
+        .from('scheduled_emails')
+        .select('*')
+        .eq('organization_id', organizationId)
+        .eq('campaign_lead_id', campaignLeadId)
+        .order('step_number', { ascending: true });
+      if (error) throw new Error(error.message);
+      return ((data || []) as Array<Record<string, unknown>>).map(mapScheduledEmailRow);
+    }
+    const rows = sqlite
+      .prepare('SELECT * FROM scheduled_emails WHERE organization_id = ? AND campaign_lead_id = ? ORDER BY step_number ASC')
+      .all(organizationId, campaignLeadId) as Array<Record<string, unknown>>;
+    return rows.map(mapScheduledEmailRow);
+  },
+
+  async listScheduledEmailsByIds(organizationId: string, ids: string[]): Promise<ScheduledEmail[]> {
+    const cleanIds = Array.from(new Set(ids.map(String).filter(Boolean)));
+    if (cleanIds.length === 0) return [];
+    if (supabaseClient && activeDriver === 'supabase') {
+      const client = supabaseClient!;
+      const batches = await runInBatches(chunkArray(cleanIds, 200), 5, async (chunk) => {
+        const { data, error } = await client
+          .from('scheduled_emails')
+          .select('*')
+          .eq('organization_id', organizationId)
+          .in('id', chunk);
+        if (error) throw new Error(error.message);
+        return ((data || []) as Array<Record<string, unknown>>).map(mapScheduledEmailRow);
+      });
+      return batches.flat();
+    }
+    const results: ScheduledEmail[] = [];
+    for (const chunk of chunkArray(cleanIds, 400)) {
+      const placeholders = chunk.map(() => '?').join(',');
+      const rows = sqlite
+        .prepare(`SELECT * FROM scheduled_emails WHERE organization_id = ? AND id IN (${placeholders})`)
+        .all(organizationId, ...chunk) as Array<Record<string, unknown>>;
+      results.push(...rows.map(mapScheduledEmailRow));
+    }
+    return results;
   },
 
   async createScheduledEmail(
@@ -4914,57 +5195,222 @@ export const db = {
       replyFilter?: string;
     }
   ): Promise<PaginatedCampaignLeadsResponse> {
-    const campaignLeads = await this.listCampaignLeads(organizationId, campaignId);
-    const neededLeadIds = Array.from(new Set(campaignLeads.map((cl) => cl.lead_id).filter(Boolean)));
-    const leadRows = await this.listLeadsByIds(organizationId, neededLeadIds);
-    const leadMap = new Map(leadRows.map((l) => [l.id, l]));
-
     const q = (options?.search || '').trim().toLowerCase();
     const stageFilter = (options?.stageFilter || 'all').trim();
     const researchFilter = (options?.researchFilter || 'all').trim();
     const replyFilter = (options?.replyFilter || 'all').trim();
+    const pageSize = Math.max(1, Math.min(200, Number(options?.pageSize || 25)));
+    const requestedPage = Math.max(1, Number(options?.page || 1));
 
-    const filtered = campaignLeads.filter((cl) => {
-      const lead = leadMap.get(cl.lead_id) || null;
-      if (q) {
-        const haystack = [
-          lead?.first_name || '',
-          lead?.last_name || '',
-          lead?.email || '',
-          lead?.company_name || '',
-          lead?.website || '',
-          cl.status,
-          cl.attention_reason || '',
-        ]
-          .join(' ')
-          .toLowerCase();
-        if (!haystack.includes(q)) return false;
+    // Fast DB-level path when we do not need cross-table search or research status filtering
+    if (supabaseClient && activeDriver === 'supabase') {
+      const client = supabaseClient!;
+      if (!q && researchFilter === 'all') {
+        const buildQuery = (withCount: boolean) => {
+          let query = client
+            .from('campaign_leads')
+            .select('*', withCount ? { count: 'exact' } : undefined)
+            .eq('organization_id', organizationId)
+            .eq('campaign_id', campaignId);
+
+          if (stageFilter !== 'all') {
+            if (stageFilter === 'queued_or_waiting') {
+              query = query.in('status', ['queued', 'waiting_eligibility', 'copy_generating']);
+            } else {
+              query = query.eq('status', stageFilter);
+            }
+          }
+          if (replyFilter === 'replied') {
+            query = query.eq('status', 'replied');
+          } else if (replyFilter === 'not_replied') {
+            query = query.neq('status', 'replied');
+          }
+          return query.order('created_at', { ascending: false }).order('id', { ascending: true });
+        };
+
+        const offset = (requestedPage - 1) * pageSize;
+        let { data, count, error } = await buildQuery(true).range(offset, offset + pageSize - 1);
+        if (error) throw new Error(error.message);
+
+        const total = Number(count || 0);
+        const totalPages = Math.max(1, Math.ceil(total / pageSize));
+        let page = Math.min(totalPages, requestedPage);
+
+        if (total > 0 && (!data || data.length === 0) && requestedPage > totalPages) {
+          page = totalPages;
+          const clampedOffset = (page - 1) * pageSize;
+          const retry = await buildQuery(false).range(clampedOffset, clampedOffset + pageSize - 1);
+          if (retry.error) throw new Error(retry.error.message);
+          data = retry.data;
+        }
+
+        const pageItems = ((data || []) as Array<Record<string, unknown>>).map(mapCampaignLeadRow);
+        const pageLeadIds = Array.from(new Set(pageItems.map((cl) => cl.lead_id).filter(Boolean)));
+        const [pageLeadRows, varMap] = await Promise.all([
+          this.listLeadsByIds(organizationId, pageLeadIds),
+          this.listEmailVariationsByCampaignLeadIds(
+            organizationId,
+            pageItems.map((cl) => cl.id)
+          ),
+        ]);
+        const leadMap = new Map(pageLeadRows.map((l) => [l.id, l]));
+
+        return {
+          campaignLeads: pageItems.map((cl) => ({
+            ...cl,
+            lead: leadMap.get(cl.lead_id) || null,
+            variations: varMap.get(cl.id) || [],
+          })),
+          total,
+          page,
+          pageSize,
+          totalPages,
+        };
       }
-      if (researchFilter !== 'all') {
-        if ((lead?.research_status || 'pending') !== researchFilter) return false;
-      }
-      if (stageFilter !== 'all') {
-        if (stageFilter === 'queued_or_waiting') {
-          if (!['queued', 'waiting_eligibility', 'copy_generating'].includes(cl.status)) return false;
-        } else if (cl.status !== stageFilter) {
+
+      // Filtered path (search or research_status): fetch only matching campaign_leads & slim lead columns, slice to 25, then hydrate full objects
+      const clRowsRaw = await fetchAllSupabaseRows<Record<string, unknown>>((from, to) => {
+        let query = client
+          .from('campaign_leads')
+          .select('*')
+          .eq('organization_id', organizationId)
+          .eq('campaign_id', campaignId);
+        if (stageFilter !== 'all') {
+          if (stageFilter === 'queued_or_waiting') {
+            query = query.in('status', ['queued', 'waiting_eligibility', 'copy_generating']);
+          } else {
+            query = query.eq('status', stageFilter);
+          }
+        }
+        if (replyFilter === 'replied') {
+          query = query.eq('status', 'replied');
+        } else if (replyFilter === 'not_replied') {
+          query = query.neq('status', 'replied');
+        }
+        return query.order('created_at', { ascending: false }).order('id', { ascending: true }).range(from, to);
+      });
+      const campaignLeads = clRowsRaw.map(mapCampaignLeadRow);
+      const neededLeadIds = Array.from(new Set(campaignLeads.map((cl) => cl.lead_id).filter(Boolean)));
+      const slimLeadMap = await this.listLeadsSlimByIds(organizationId, neededLeadIds);
+
+      const filtered = campaignLeads.filter((cl) => {
+        const lead = slimLeadMap.get(cl.lead_id) || null;
+        if (researchFilter !== 'all' && (lead?.research_status || 'pending') !== researchFilter) {
           return false;
         }
+        if (q) {
+          const haystack = [
+            lead?.first_name || '',
+            lead?.last_name || '',
+            lead?.email || '',
+            lead?.company_name || '',
+            lead?.website || '',
+            cl.status,
+            cl.attention_reason || '',
+          ]
+            .join(' ')
+            .toLowerCase();
+          if (!haystack.includes(q)) return false;
+        }
+        return true;
+      });
+
+      const total = filtered.length;
+      const totalPages = Math.max(1, Math.ceil(total / pageSize));
+      const page = Math.max(1, Math.min(totalPages, requestedPage));
+      const pageItems = filtered.slice((page - 1) * pageSize, page * pageSize);
+
+      const [pageLeads, varMap] = await Promise.all([
+        this.listLeadsByIds(
+          organizationId,
+          Array.from(new Set(pageItems.map((cl) => cl.lead_id).filter(Boolean)))
+        ),
+        this.listEmailVariationsByCampaignLeadIds(
+          organizationId,
+          pageItems.map((cl) => cl.id)
+        ),
+      ]);
+      const fullLeadMap = new Map(pageLeads.map((l) => [l.id, l]));
+
+      return {
+        campaignLeads: pageItems.map((cl) => ({
+          ...cl,
+          lead: fullLeadMap.get(cl.lead_id) || null,
+          variations: varMap.get(cl.id) || [],
+        })),
+        total,
+        page,
+        pageSize,
+        totalPages,
+      };
+    }
+
+    // SQLite indexed JOIN path
+    const whereClauses: string[] = ['cl.organization_id = ?', 'cl.campaign_id = ?'];
+    const params: unknown[] = [organizationId, campaignId];
+    if (stageFilter !== 'all') {
+      if (stageFilter === 'queued_or_waiting') {
+        whereClauses.push("cl.status IN ('queued', 'waiting_eligibility', 'copy_generating')");
+      } else {
+        whereClauses.push('cl.status = ?');
+        params.push(stageFilter);
       }
-      if (replyFilter === 'replied' && cl.status !== 'replied') return false;
-      if (replyFilter === 'not_replied' && cl.status === 'replied') return false;
-      return true;
-    });
+    }
+    if (replyFilter === 'replied') {
+      whereClauses.push("cl.status = 'replied'");
+    } else if (replyFilter === 'not_replied') {
+      whereClauses.push("cl.status != 'replied'");
+    }
+    if (researchFilter !== 'all') {
+      whereClauses.push("COALESCE(l.research_status, 'pending') = ?");
+      params.push(researchFilter);
+    }
+    if (q) {
+      const like = `%${q}%`;
+      whereClauses.push(
+        `(LOWER(COALESCE(l.first_name, '')) LIKE ? OR LOWER(COALESCE(l.last_name, '')) LIKE ? OR LOWER(COALESCE(l.email, '')) LIKE ? OR LOWER(COALESCE(l.company_name, '')) LIKE ? OR LOWER(COALESCE(l.website, '')) LIKE ? OR LOWER(cl.status) LIKE ? OR LOWER(COALESCE(cl.attention_reason, '')) LIKE ?)`
+      );
+      params.push(like, like, like, like, like, like, like);
+    }
 
-    const total = filtered.length;
-    const pageSize = Math.max(1, Math.min(200, Number(options?.pageSize || 25)));
+    const whereSql = whereClauses.join(' AND ');
+    const countRow = sqlite
+      .prepare(
+        `SELECT COUNT(*) AS cnt
+         FROM campaign_leads cl
+         LEFT JOIN leads l ON l.id = cl.lead_id AND l.organization_id = cl.organization_id
+         WHERE ${whereSql}`
+      )
+      .get(...params) as { cnt?: number } | undefined;
+
+    const total = Number(countRow?.cnt || 0);
     const totalPages = Math.max(1, Math.ceil(total / pageSize));
-    const page = Math.max(1, Math.min(totalPages, Number(options?.page || 1)));
-    const pageItems = filtered.slice((page - 1) * pageSize, page * pageSize);
+    const page = Math.max(1, Math.min(totalPages, requestedPage));
+    const offset = (page - 1) * pageSize;
 
-    const varMap = await this.listEmailVariationsByCampaignLeadIds(
-      organizationId,
-      pageItems.map((cl) => cl.id)
-    );
+    const rawPageRows = sqlite
+      .prepare(
+        `SELECT cl.*
+         FROM campaign_leads cl
+         LEFT JOIN leads l ON l.id = cl.lead_id AND l.organization_id = cl.organization_id
+         WHERE ${whereSql}
+         ORDER BY cl.created_at DESC, cl.id ASC
+         LIMIT ? OFFSET ?`
+      )
+      .all(...params, pageSize, offset) as Array<Record<string, unknown>>;
+
+    const pageItems = rawPageRows.map(mapCampaignLeadRow);
+    const [pageLeads, varMap] = await Promise.all([
+      this.listLeadsByIds(
+        organizationId,
+        Array.from(new Set(pageItems.map((cl) => cl.lead_id).filter(Boolean)))
+      ),
+      this.listEmailVariationsByCampaignLeadIds(
+        organizationId,
+        pageItems.map((cl) => cl.id)
+      ),
+    ]);
+    const leadMap = new Map(pageLeads.map((l) => [l.id, l]));
 
     return {
       campaignLeads: pageItems.map((cl) => ({
@@ -4989,20 +5435,56 @@ export const db = {
       search?: string;
     }
   ): Promise<PaginatedCampaignQueueResponse> {
-    const [scheduled, mailboxes] = await Promise.all([
-      this.listScheduledEmails(organizationId, campaignId),
+    const q = (options?.search || '').trim().toLowerCase();
+    const sf = (options?.statusFilter || 'all').trim();
+    const pageSize = Math.max(1, Math.min(200, Number(options?.pageSize || 25)));
+
+    type SlimQueueRow = {
+      id: string;
+      lead_id: string;
+      mailbox_id: string | null;
+      status: string;
+      approval_status: string;
+      scheduled_for_utc: string;
+      sent_at: string | null;
+      subject: string;
+      variant_code: string;
+      last_error: string;
+    };
+
+    const [slimRows, mailboxes] = await Promise.all([
+      supabaseClient && activeDriver === 'supabase'
+        ? fetchAllSupabaseRows<SlimQueueRow>((from, to) =>
+            supabaseClient!
+              .from('scheduled_emails')
+              .select('id, lead_id, mailbox_id, status, approval_status, scheduled_for_utc, sent_at, subject, variant_code, last_error')
+              .eq('organization_id', organizationId)
+              .eq('campaign_id', campaignId)
+              .order('scheduled_for_utc', { ascending: true })
+              .order('id', { ascending: true })
+              .range(from, to)
+          )
+        : Promise.resolve(
+            sqlite
+              .prepare(
+                `SELECT id, lead_id, mailbox_id, status, approval_status, scheduled_for_utc, sent_at, subject, variant_code, last_error
+                 FROM scheduled_emails WHERE organization_id = ? AND campaign_id = ?`
+              )
+              .all(organizationId, campaignId) as SlimQueueRow[]
+          ),
       this.listMailboxes(organizationId),
     ]);
+
     const mbMap = new Map(mailboxes.map((m) => [m.id, m.email]));
     const statusCounts = {
-      all: scheduled.length,
+      all: slimRows.length,
       pending: 0,
       pending_review: 0,
       sent: 0,
       failed: 0,
       cancelled: 0,
     };
-    for (const s of scheduled) {
+    for (const s of slimRows) {
       if (s.status === 'pending' && s.approval_status === 'pending_review') statusCounts.pending_review += 1;
       else if (s.status === 'pending' || s.status === 'processing') statusCounts.pending += 1;
       else if (s.status === 'sent') statusCounts.sent += 1;
@@ -5010,17 +5492,22 @@ export const db = {
       else if (s.status === 'cancelled') statusCounts.cancelled += 1;
     }
 
-    const q = (options?.search || '').trim().toLowerCase();
-    const sf = (options?.statusFilter || 'all').trim();
-
-    let leadMap = new Map<string, Lead>();
+    let slimLeadMap = new Map<
+      string,
+      {
+        id: string;
+        first_name: string;
+        last_name: string;
+        email: string;
+        company_name: string;
+      }
+    >();
     if (q) {
-      const allLeadIds = Array.from(new Set(scheduled.map((s) => s.lead_id).filter(Boolean)));
-      const leadRows = await this.listLeadsByIds(organizationId, allLeadIds);
-      leadMap = new Map(leadRows.map((l) => [l.id, l]));
+      const allLeadIds = Array.from(new Set(slimRows.map((s) => s.lead_id).filter(Boolean)));
+      slimLeadMap = await this.listLeadsSlimByIds(organizationId, allLeadIds);
     }
 
-    const filtered = scheduled
+    const filtered = slimRows
       .filter((s) => {
         if (sf === 'pending_review') {
           if (!(s.status === 'pending' && s.approval_status === 'pending_review')) return false;
@@ -5030,7 +5517,7 @@ export const db = {
           return false;
         }
         if (q) {
-          const l = leadMap.get(s.lead_id);
+          const l = slimLeadMap.get(s.lead_id);
           const hay = [
             s.subject,
             s.last_error,
@@ -5050,29 +5537,35 @@ export const db = {
       .sort((a, b) => (b.sent_at || b.scheduled_for_utc).localeCompare(a.sent_at || a.scheduled_for_utc));
 
     const total = filtered.length;
-    const pageSize = Math.max(1, Math.min(200, Number(options?.pageSize || 25)));
     const totalPages = Math.max(1, Math.ceil(total / pageSize));
     const page = Math.max(1, Math.min(totalPages, Number(options?.page || 1)));
-    const pageItems = filtered.slice((page - 1) * pageSize, page * pageSize);
+    const pageSlim = filtered.slice((page - 1) * pageSize, page * pageSize);
 
-    if (!q && pageItems.length > 0) {
-      const pageLeadIds = Array.from(new Set(pageItems.map((s) => s.lead_id).filter(Boolean)));
-      const pageLeads = await this.listLeadsByIds(organizationId, pageLeadIds);
-      leadMap = new Map(pageLeads.map((l) => [l.id, l]));
-    }
+    const pageIds = pageSlim.map((s) => s.id);
+    const pageLeadIds = Array.from(new Set(pageSlim.map((s) => s.lead_id).filter(Boolean)));
+
+    const [fullEmailRows, pageLeads] = await Promise.all([
+      this.listScheduledEmailsByIds(organizationId, pageIds),
+      q ? Promise.resolve([] as Lead[]) : this.listLeadsByIds(organizationId, pageLeadIds),
+    ]);
+    const emailById = new Map(fullEmailRows.map((e) => [e.id, e]));
+    const fullLeadMap = new Map(pageLeads.map((l) => [l.id, l]));
 
     return {
-      scheduledEmails: pageItems.map((s) => {
-        const l = leadMap.get(s.lead_id);
-        const leadName = l ? `${l.first_name} ${l.last_name}`.trim() || l.email : '';
-        return {
-          ...s,
-          lead_name: leadName,
-          lead_email: l?.email || '',
-          company_name: l?.company_name || '',
-          mailbox_email: s.sent_snapshot?.mailbox_email || (s.mailbox_id ? mbMap.get(s.mailbox_id) || '' : ''),
-        };
-      }),
+      scheduledEmails: pageSlim
+        .map((slim) => emailById.get(slim.id))
+        .filter((s): s is ScheduledEmail => Boolean(s))
+        .map((s) => {
+          const l = fullLeadMap.get(s.lead_id) || slimLeadMap.get(s.lead_id);
+          const leadName = l ? `${l.first_name} ${l.last_name}`.trim() || l.email : '';
+          return {
+            ...s,
+            lead_name: leadName,
+            lead_email: l?.email || '',
+            company_name: l?.company_name || '',
+            mailbox_email: s.sent_snapshot?.mailbox_email || (s.mailbox_id ? mbMap.get(s.mailbox_id) || '' : ''),
+          };
+        }),
       total,
       page,
       pageSize,
@@ -5137,33 +5630,90 @@ export const db = {
     limit = 80,
     preloaded?: { campaignLeads?: CampaignLead[]; scheduledEmails?: ScheduledEmail[] }
   ): Promise<ActivityLog[]> {
-    const [campaignLeads, scheduled] = await Promise.all([
-      preloaded?.campaignLeads ? Promise.resolve(preloaded.campaignLeads) : this.listCampaignLeads(organizationId, campaignId),
-      preloaded?.scheduledEmails ? Promise.resolve(preloaded.scheduledEmails) : this.listScheduledEmails(organizationId, campaignId),
-    ]);
-    const entityIds = new Set<string>([campaignId]);
-    for (const cl of campaignLeads) {
-      entityIds.add(cl.id);
-      entityIds.add(cl.lead_id);
-    }
-    for (const se of scheduled) {
-      entityIds.add(se.id);
+    if (!supabaseClient || activeDriver !== 'supabase') {
+      const rows = sqlite
+        .prepare(
+          `SELECT * FROM activity_logs
+           WHERE organization_id = ?
+             AND (
+               entity_id = ?
+               OR entity_id IN (SELECT id FROM campaign_leads WHERE organization_id = ? AND campaign_id = ?)
+               OR entity_id IN (SELECT id FROM scheduled_emails WHERE organization_id = ? AND campaign_id = ?)
+             )
+           ORDER BY created_at DESC
+           LIMIT ?`
+        )
+        .all(organizationId, campaignId, organizationId, campaignId, organizationId, campaignId, limit) as ActivityLog[];
+      return rows;
     }
 
-    const idList = Array.from(entityIds);
-    if (!supabaseClient || activeDriver !== 'supabase') {
-      if (idList.length <= 500) {
-        const placeholders = idList.map(() => '?').join(',');
-        return sqlite
-          .prepare(
-            `SELECT * FROM activity_logs WHERE organization_id = ? AND entity_id IN (${placeholders}) ORDER BY created_at DESC LIMIT ?`
-          )
-          .all(organizationId, ...idList, limit) as ActivityLog[];
+    const client = supabaseClient!;
+    const [campaignRes, clIds, emailIds, recentSubRes] = await Promise.all([
+      client
+        .from('activity_logs')
+        .select('*')
+        .eq('organization_id', organizationId)
+        .eq('entity_id', campaignId)
+        .order('created_at', { ascending: false })
+        .limit(limit),
+      preloaded?.campaignLeads
+        ? Promise.resolve(preloaded.campaignLeads.map((cl) => cl.id))
+        : this.listCampaignLeadIds(organizationId, campaignId),
+      preloaded?.scheduledEmails
+        ? Promise.resolve(preloaded.scheduledEmails.map((se) => se.id))
+        : fetchAllSupabaseRows<{ id: string }>((from, to) =>
+            client
+              .from('scheduled_emails')
+              .select('id')
+              .eq('organization_id', organizationId)
+              .eq('campaign_id', campaignId)
+              .order('created_at', { ascending: false })
+              .range(from, to)
+          ).then((rows) => rows.map((r) => String(r.id))),
+      client
+        .from('activity_logs')
+        .select('*')
+        .eq('organization_id', organizationId)
+        .in('entity_type', ['campaign_lead', 'email'])
+        .order('created_at', { ascending: false })
+        .limit(Math.max(limit * 4, 240)),
+    ]);
+
+    if (campaignRes.error) throw new Error(campaignRes.error.message);
+
+    const clIdSet = new Set(clIds);
+    const seIdSet = new Set(emailIds);
+    const combined = new Map<string, ActivityLog>();
+    for (const row of (campaignRes.data || []) as ActivityLog[]) {
+      combined.set(row.id, row);
+    }
+    for (const row of (recentSubRes.data || []) as ActivityLog[]) {
+      if (clIdSet.has(row.entity_id) || seIdSet.has(row.entity_id)) {
+        combined.set(row.id, row);
       }
     }
 
-    const logs = await this.listActivityLogs(organizationId, 400);
-    return logs.filter((l) => entityIds.has(l.entity_id)).slice(0, limit);
+    // If recent window did not yield enough sub-entity logs and scheduled emails exist, query recent email IDs directly
+    if (combined.size < limit && emailIds.length > 0 && emailIds.length <= 600) {
+      const chunks = chunkArray(emailIds, 200);
+      const emailLogs = await runInBatches(chunks, 3, async (chunk) => {
+        const { data } = await client
+          .from('activity_logs')
+          .select('*')
+          .eq('organization_id', organizationId)
+          .in('entity_id', chunk)
+          .order('created_at', { ascending: false })
+          .limit(limit);
+        return (data || []) as ActivityLog[];
+      });
+      for (const batch of emailLogs) {
+        for (const row of batch) combined.set(row.id, row);
+      }
+    }
+
+    return Array.from(combined.values())
+      .sort((a, b) => b.created_at.localeCompare(a.created_at))
+      .slice(0, limit);
   },
 
   async getCampaignDashboardMetrics(
@@ -5172,19 +5722,74 @@ export const db = {
     nowDate: Date = new Date(),
     preloaded?: {
       campaign?: Campaign;
-      campaignLeads?: CampaignLead[];
-      scheduled?: ScheduledEmail[];
+      campaignLeads?: Array<{ id: string; lead_id: string; status: string; updated_at?: string }>;
+      scheduled?: Array<{
+        id?: string;
+        status: string;
+        approval_status: string;
+        scheduled_for_utc: string;
+        sent_at: string | null;
+        created_at?: string;
+        updated_at?: string;
+      }>;
       mailboxes?: Mailbox[];
-      conversations?: Conversation[];
+      conversations?: Array<{ campaign_id: string | null; classification: string; last_message_at?: string; created_at?: string }>;
+      leadStatusMap?: Map<string, Lead['research_status']>;
       leads?: Lead[];
       emailsGeneratedCount?: number;
     }
   ): Promise<CampaignMetrics | null> {
     const campaign = preloaded?.campaign || (await this.getCampaign(organizationId, campaignId));
     if (!campaign) return null;
+
+    type SlimCampLead = { id: string; lead_id: string; status: string; updated_at?: string };
+    type SlimScheduled = {
+      id?: string;
+      status: string;
+      approval_status: string;
+      scheduled_for_utc: string;
+      sent_at: string | null;
+      created_at?: string;
+      updated_at?: string;
+    };
+
     const [campaignLeads, scheduled, mailboxes, conversations] = await Promise.all([
-      preloaded?.campaignLeads ? Promise.resolve(preloaded.campaignLeads) : this.listCampaignLeads(organizationId, campaignId),
-      preloaded?.scheduled ? Promise.resolve(preloaded.scheduled) : this.listScheduledEmails(organizationId, campaignId),
+      preloaded?.campaignLeads
+        ? Promise.resolve(preloaded.campaignLeads)
+        : supabaseClient && activeDriver === 'supabase'
+        ? fetchAllSupabaseRows<SlimCampLead>((from, to) =>
+            supabaseClient!
+              .from('campaign_leads')
+              .select('id, lead_id, status, updated_at')
+              .eq('organization_id', organizationId)
+              .eq('campaign_id', campaignId)
+              .order('id', { ascending: true })
+              .range(from, to)
+          )
+        : Promise.resolve(
+            sqlite
+              .prepare('SELECT id, lead_id, status, updated_at FROM campaign_leads WHERE organization_id = ? AND campaign_id = ?')
+              .all(organizationId, campaignId) as SlimCampLead[]
+          ),
+      preloaded?.scheduled
+        ? Promise.resolve(preloaded.scheduled)
+        : supabaseClient && activeDriver === 'supabase'
+        ? fetchAllSupabaseRows<SlimScheduled>((from, to) =>
+            supabaseClient!
+              .from('scheduled_emails')
+              .select('id, status, approval_status, scheduled_for_utc, sent_at, created_at, updated_at')
+              .eq('organization_id', organizationId)
+              .eq('campaign_id', campaignId)
+              .order('id', { ascending: true })
+              .range(from, to)
+          )
+        : Promise.resolve(
+            sqlite
+              .prepare(
+                'SELECT id, status, approval_status, scheduled_for_utc, sent_at, created_at, updated_at FROM scheduled_emails WHERE organization_id = ? AND campaign_id = ?'
+              )
+              .all(organizationId, campaignId) as SlimScheduled[]
+          ),
       preloaded?.mailboxes ? Promise.resolve(preloaded.mailboxes) : this.listMailboxes(organizationId),
       preloaded?.conversations
         ? Promise.resolve(preloaded.conversations)
@@ -5206,40 +5811,48 @@ export const db = {
               .all(organizationId, campaignId) as Conversation[]
           ),
     ]);
-    const neededLeadIds = Array.from(new Set(campaignLeads.map((cl) => cl.lead_id).filter(Boolean)));
-    const campaignLeadRows = preloaded?.leads
-      ? preloaded.leads
-      : await this.listLeadsByIds(organizationId, neededLeadIds);
-    const leadMap = new Map(campaignLeadRows.map((l) => [l.id, l]));
 
-    let emailsGeneratedCount = preloaded?.emailsGeneratedCount;
-    if (emailsGeneratedCount === undefined) {
+    const neededLeadIds = Array.from(new Set(campaignLeads.map((cl) => cl.lead_id).filter(Boolean)));
+    const clIds = campaignLeads.map((cl) => cl.id);
+
+    const resolveLeadStatusMap = async (): Promise<Map<string, Lead['research_status']>> => {
+      if (preloaded?.leadStatusMap) return preloaded.leadStatusMap;
+      if (preloaded?.leads) {
+        return new Map(preloaded.leads.map((l) => [l.id, l.research_status]));
+      }
+      return this.listLeadStatusesByIds(organizationId, neededLeadIds);
+    };
+
+    const resolveEmailsGeneratedCount = async (): Promise<number> => {
+      if (preloaded?.emailsGeneratedCount !== undefined) return preloaded.emailsGeneratedCount;
       if (supabaseClient && activeDriver === 'supabase') {
-        const clIds = campaignLeads.map((cl) => cl.id);
-        let totalVars = 0;
-        for (let i = 0; i < clIds.length; i += 200) {
-          const chunk = clIds.slice(i, i + 200);
-          const { count, error } = await supabaseClient
+        const chunks = chunkArray(clIds, 250);
+        const counts = await runInBatches(chunks, 5, async (chunk) => {
+          const { count, error } = await supabaseClient!
             .from('email_variations')
             .select('id', { count: 'exact', head: true })
             .eq('organization_id', organizationId)
             .in('campaign_lead_id', chunk);
           if (error) throw new Error(error.message);
-          totalVars += count || 0;
-        }
-        emailsGeneratedCount = totalVars;
-      } else {
-        const row = sqlite
-          .prepare(
-            `SELECT COUNT(*) AS cnt
-             FROM email_variations ev
-             INNER JOIN campaign_leads cl ON cl.id = ev.campaign_lead_id
-             WHERE ev.organization_id = ? AND cl.campaign_id = ?`
-          )
-          .get(organizationId, campaignId) as { cnt?: number } | undefined;
-        emailsGeneratedCount = Number(row?.cnt || 0);
+          return count || 0;
+        });
+        return counts.reduce((sum, n) => sum + n, 0);
       }
-    }
+      const row = sqlite
+        .prepare(
+          `SELECT COUNT(*) AS cnt
+           FROM email_variations ev
+           INNER JOIN campaign_leads cl ON cl.id = ev.campaign_lead_id
+           WHERE ev.organization_id = ? AND cl.campaign_id = ?`
+        )
+        .get(organizationId, campaignId) as { cnt?: number } | undefined;
+      return Number(row?.cnt || 0);
+    };
+
+    const [leadStatusMap, emailsGeneratedCount] = await Promise.all([
+      resolveLeadStatusMap(),
+      resolveEmailsGeneratedCount(),
+    ]);
 
     let researchCompleted = 0;
     let researchPending = 0;
@@ -5257,10 +5870,10 @@ export const db = {
     for (const cl of campaignLeads) {
       const clUpdatedMs = cl.updated_at ? Date.parse(cl.updated_at) || 0 : 0;
       if (clUpdatedMs > latestActivityMs) latestActivityMs = clUpdatedMs;
-      const lead = leadMap.get(cl.lead_id);
-      if (lead?.research_status === 'completed') researchCompleted += 1;
-      else if (lead?.research_status === 'failed') researchFailed += 1;
-      else if (lead && (lead.research_status === 'pending' || lead.research_status === 'researching')) {
+      const rs = leadStatusMap.get(cl.lead_id);
+      if (rs === 'completed') researchCompleted += 1;
+      else if (rs === 'failed') researchFailed += 1;
+      else if (rs === 'pending' || rs === 'researching') {
         researchPending += 1;
       }
 
@@ -6534,7 +7147,7 @@ export const db = {
       const rows = await fetchAllSupabaseRows<BackgroundJob>((from, to) =>
         supabaseClient!
           .from('background_jobs')
-          .select('*')
+          .select('id, organization_id, job_type, payload, status, attempts, max_attempts, run_at, locked_at, last_error, created_at, updated_at')
           .eq('organization_id', organizationId)
           .in('status', ['pending', 'running'])
           .order('created_at', { ascending: true })
@@ -6551,6 +7164,39 @@ export const db = {
         payload: parseJson<Record<string, unknown>>(r.payload, {}),
       }))
       .filter((j) => String(j.payload.campaignId || '') === campaignId);
+  },
+
+  async listAllActiveGenerateSequenceKeys(): Promise<Set<string>> {
+    const keys = new Set<string>();
+    if (supabaseClient && activeDriver === 'supabase') {
+      const rows = await fetchAllSupabaseRows<{ payload: Record<string, unknown> }>((from, to) =>
+        supabaseClient!
+          .from('background_jobs')
+          .select('payload')
+          .eq('job_type', 'generate_sequence')
+          .in('status', ['pending', 'running'])
+          .order('id', { ascending: true })
+          .range(from, to)
+      );
+      for (const r of rows) {
+        const cid = String(r.payload?.campaignId || '');
+        const clId = String(r.payload?.campaignLeadId || '');
+        const step = Number(r.payload?.stepNumber || 1);
+        if (cid && clId) keys.add(`${cid}:${clId}:${step}`);
+      }
+      return keys;
+    }
+    const rows = sqlite
+      .prepare("SELECT payload FROM background_jobs WHERE job_type = 'generate_sequence' AND status IN ('pending', 'running')")
+      .all() as Array<{ payload: unknown }>;
+    for (const r of rows) {
+      const p = parseJson<Record<string, unknown>>(r.payload, {});
+      const cid = String(p.campaignId || '');
+      const clId = String(p.campaignLeadId || '');
+      const step = Number(p.stepNumber || 1);
+      if (cid && clId) keys.add(`${cid}:${clId}:${step}`);
+    }
+    return keys;
   },
 
   async hasPendingJobForCampaignLead(

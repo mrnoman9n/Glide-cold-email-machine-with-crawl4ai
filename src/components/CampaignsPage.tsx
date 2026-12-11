@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Activity,
   AlertTriangle,
@@ -25,6 +25,7 @@ import {
   Zap,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
+import { formatDateTime12h, formatSendingWindow12h, normalizeTime24h } from '../lib/datetime.ts';
 import type {
   Campaign,
   CampaignLeadDetail,
@@ -40,6 +41,7 @@ import type {
   PaginatedLeadsResponse,
   SafeMailbox,
 } from '../types.ts';
+import { TimePicker12h } from './TimePicker12h.tsx';
 import { CampaignInspectorDrawer } from './campaigns/CampaignInspectorDrawer.tsx';
 import {
   COMMON_TIMEZONES,
@@ -150,6 +152,7 @@ export function CampaignsPage({ refreshSignal }: CampaignsPageProps) {
   const [selectedCampaignId, setSelectedCampaignId] = useState<string | null>(null);
   const [detailSummary, setDetailSummary] = useState<CampaignSummaryPayload | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
+  const [detailError, setDetailError] = useState<string | null>(null);
   const [detailTab, setDetailTab] = useState<'leads' | 'queue' | 'sequence' | 'activity'>('leads');
 
   // Detail — Paginated Enrolled Leads
@@ -161,6 +164,7 @@ export function CampaignsPage({ refreshSignal }: CampaignsPageProps) {
     totalPages: 1,
   });
   const [leadsLoading, setLeadsLoading] = useState(false);
+  const [leadsError, setLeadsError] = useState<string | null>(null);
   const [leadsPage, setLeadsPage] = useState(1);
   const [leadsSearchInput, setLeadsSearchInput] = useState('');
   const [leadsSearchDebounced, setLeadsSearchDebounced] = useState('');
@@ -179,10 +183,12 @@ export function CampaignsPage({ refreshSignal }: CampaignsPageProps) {
     statusCounts: { all: 0, pending: 0, pending_review: 0, sent: 0, failed: 0, cancelled: 0 },
   });
   const [queueLoading, setQueueLoading] = useState(false);
+  const [queueError, setQueueError] = useState<string | null>(null);
   const [queuePage, setQueuePage] = useState(1);
   const [queueStatusFilter, setQueueStatusFilter] = useState('all');
   const [queueSearchInput, setQueueSearchInput] = useState('');
   const [queueSearchDebounced, setQueueSearchDebounced] = useState('');
+  const [previewQueueEmail, setPreviewQueueEmail] = useState<PaginatedCampaignQueueResponse['scheduledEmails'][number] | null>(null);
 
   // ===== Modals & Drawers =====
   const [banner, setBanner] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -236,6 +242,8 @@ export function CampaignsPage({ refreshSignal }: CampaignsPageProps) {
 
   // AI Copy Inspector Drawer
   const [inspectLead, setInspectLead] = useState<CampaignLeadDetail | null>(null);
+  const inspectLeadRef = useRef<CampaignLeadDetail | null>(null);
+  inspectLeadRef.current = inspectLead;
   const [inspectStep, setInspectStep] = useState(1);
   const [generatingCopy, setGeneratingCopy] = useState(false);
 
@@ -272,7 +280,7 @@ export function CampaignsPage({ refreshSignal }: CampaignsPageProps) {
     return () => window.clearTimeout(t);
   }, [enrollSearchInput]);
 
-  // Load reference data once / on refresh
+  // Load reference data on mount / explicit open (never on high-frequency worker refresh ticks)
   const loadReferenceData = useCallback(async () => {
     try {
       const [mbRes, listRes] = await Promise.all([
@@ -281,17 +289,17 @@ export function CampaignsPage({ refreshSignal }: CampaignsPageProps) {
       ]);
       setMailboxes(mbRes.mailboxes || []);
       setLeadLists(listRes.lists || []);
-      if (!enrollSelectedListId && listRes.lists?.length > 0) {
-        setEnrollSelectedListId(listRes.lists[0].id);
+      if (listRes.lists?.length > 0) {
+        setEnrollSelectedListId((prev) => prev || listRes.lists[0].id);
       }
     } catch {
       // Non-fatal background reference fetch; explicit errors handled on main lists
     }
-  }, [enrollSelectedListId]);
+  }, []);
 
   useEffect(() => {
     loadReferenceData();
-  }, [refreshSignal]);
+  }, [loadReferenceData]);
 
   // Load paginated campaign list
   const loadCampaignList = useCallback(async () => {
@@ -340,12 +348,15 @@ export function CampaignsPage({ refreshSignal }: CampaignsPageProps) {
   // Load campaign detail summary (?summary=1)
   const loadCampaignSummary = useCallback(async (id: string) => {
     setDetailLoading((prev) => (detailSummary?.campaign.id === id ? prev : true));
+    setDetailError(null);
     try {
       const res = await apiFetch<CampaignSummaryPayload>(`/api/campaigns/${id}?summary=1`);
       setDetailSummary(res);
       setEditableSteps(res.sequences || []);
     } catch (err) {
-      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Failed to load campaign details.' });
+      const msg = err instanceof Error ? err.message : 'Failed to load campaign details.';
+      setDetailError(msg);
+      setBanner({ type: 'err', text: msg });
     } finally {
       setDetailLoading(false);
     }
@@ -354,6 +365,7 @@ export function CampaignsPage({ refreshSignal }: CampaignsPageProps) {
   // Load paginated leads tab
   const loadCampaignLeads = useCallback(async (id: string) => {
     setLeadsLoading(true);
+    setLeadsError(null);
     try {
       const params = new URLSearchParams({
         page: String(leadsPage),
@@ -365,20 +377,24 @@ export function CampaignsPage({ refreshSignal }: CampaignsPageProps) {
       if (leadsSearchDebounced) params.set('search', leadsSearchDebounced);
       const res = await apiFetch<PaginatedCampaignLeadsResponse>(`/api/campaigns/${id}/leads?${params.toString()}`);
       setLeadsPageData(res);
-      if (inspectLead) {
-        const refreshedInspect = res.campaignLeads.find((cl) => cl.id === inspectLead.id);
+      const currentInspect = inspectLeadRef.current;
+      if (currentInspect) {
+        const refreshedInspect = res.campaignLeads.find((cl) => cl.id === currentInspect.id);
         if (refreshedInspect) setInspectLead(refreshedInspect);
       }
     } catch (err) {
-      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Failed to load enrolled leads.' });
+      const msg = err instanceof Error ? err.message : 'Failed to load enrolled leads.';
+      setLeadsError(msg);
+      setBanner({ type: 'err', text: msg });
     } finally {
       setLeadsLoading(false);
     }
-  }, [leadsPage, stageFilter, researchFilter, replyFilter, leadsSearchDebounced, inspectLead]);
+  }, [leadsPage, stageFilter, researchFilter, replyFilter, leadsSearchDebounced]);
 
   // Load paginated queue tab
   const loadCampaignQueue = useCallback(async (id: string) => {
     setQueueLoading(true);
+    setQueueError(null);
     try {
       const params = new URLSearchParams({
         page: String(queuePage),
@@ -389,7 +405,9 @@ export function CampaignsPage({ refreshSignal }: CampaignsPageProps) {
       const res = await apiFetch<PaginatedCampaignQueueResponse>(`/api/campaigns/${id}/queue?${params.toString()}`);
       setQueueData(res);
     } catch (err) {
-      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Failed to load sending queue.' });
+      const msg = err instanceof Error ? err.message : 'Failed to load sending queue.';
+      setQueueError(msg);
+      setBanner({ type: 'err', text: msg });
     } finally {
       setQueueLoading(false);
     }
@@ -439,6 +457,10 @@ export function CampaignsPage({ refreshSignal }: CampaignsPageProps) {
   const openCampaignDetail = (id: string) => {
     setSelectedCampaignId(id);
     setDetailTab('leads');
+    setDetailError(null);
+    setLeadsError(null);
+    setQueueError(null);
+    setPreviewQueueEmail(null);
     setLeadsPage(1);
     setQueuePage(1);
     setSelectedClIds(new Set());
@@ -471,6 +493,7 @@ export function CampaignsPage({ refreshSignal }: CampaignsPageProps) {
         body: JSON.stringify(payload),
       });
       setShowCreate(false);
+      openCampaignDetail(res.campaign.id);
       const addedTxt = res.enrollmentResult
         ? ` · ${res.enrollmentResult.added} lead(s) enrolled`
         : '';
@@ -478,9 +501,6 @@ export function CampaignsPage({ refreshSignal }: CampaignsPageProps) {
         type: 'ok',
         text: `${res.campaign.campaign_mode === 'fast' ? 'Fast Campaign' : 'Campaign'} "${res.campaign.name}" created${addedTxt}.`,
       });
-      openCampaignDetail(res.campaign.id);
-      await loadCampaignSummary(res.campaign.id);
-      await loadCampaignLeads(res.campaign.id);
     } catch (err) {
       setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Failed to create campaign.' });
     } finally {
@@ -495,8 +515,8 @@ export function CampaignsPage({ refreshSignal }: CampaignsPageProps) {
     setEditServices(c.selected_services || []);
     setEditDailyLimit(c.daily_limit || 50);
     setEditTimezone(c.timezone || 'America/New_York');
-    setEditStartTime(c.start_time || '08:30');
-    setEditEndTime(c.end_time || '17:00');
+    setEditStartTime(normalizeTime24h(c.start_time, '08:30'));
+    setEditEndTime(normalizeTime24h(c.end_time, '17:00'));
     setEditSendingDays(c.sending_days?.length ? c.sending_days : ['Mon', 'Tue', 'Wed', 'Thu', 'Fri']);
     setEditMailboxIds(c.mailbox_ids || []);
     setEditTrackOpens(Boolean(c.track_opens));
@@ -932,9 +952,11 @@ export function CampaignsPage({ refreshSignal }: CampaignsPageProps) {
                   </span>
                 </div>
                 <p className="text-xs text-slate-400 truncate mt-0.5">
-                  {camp.target_audience || 'General Outreach'} · {camp.start_time}–{camp.end_time} ({camp.timezone}) · {camp.daily_limit}/day
+                  {camp.target_audience || 'General Outreach'} · {formatSendingWindow12h(camp.start_time, camp.end_time)} ({camp.timezone}) · {camp.daily_limit}/day
                 </p>
               </div>
+            ) : detailError ? (
+              <div className="text-xs text-rose-300">Unable to load campaign header</div>
             ) : (
               <div className="h-6 w-48 bg-slate-800/80 rounded animate-pulse" />
             )}
@@ -1084,6 +1106,16 @@ export function CampaignsPage({ refreshSignal }: CampaignsPageProps) {
             {Array.from({ length: 7 }).map((_, i) => (
               <div key={i} className="h-16 bg-[#0B101E] border border-slate-800/80 rounded-lg animate-pulse" />
             ))}
+          </div>
+        ) : detailError && !metrics ? (
+          <div className="text-xs px-4 py-3 rounded-lg border border-rose-500/40 bg-rose-950/30 text-rose-200 flex items-center justify-between gap-3">
+            <span>Failed to load campaign metrics: {detailError}</span>
+            <button
+              onClick={() => selectedCampaignId && loadCampaignSummary(selectedCampaignId)}
+              className="px-3 py-1 bg-rose-600 hover:bg-rose-500 text-white rounded font-medium"
+            >
+              Retry
+            </button>
           </div>
         ) : metrics ? (
           <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-3 text-xs">
@@ -1239,7 +1271,17 @@ export function CampaignsPage({ refreshSignal }: CampaignsPageProps) {
               )}
             </div>
 
-            {leadsLoading ? (
+            {leadsError ? (
+              <div className="m-4 text-xs px-4 py-3 rounded-lg border border-rose-500/40 bg-rose-950/30 text-rose-200 flex items-center justify-between gap-3">
+                <span>Failed to load enrolled leads: {leadsError}</span>
+                <button
+                  onClick={() => selectedCampaignId && loadCampaignLeads(selectedCampaignId)}
+                  className="px-3 py-1 bg-rose-600 hover:bg-rose-500 text-white rounded font-medium"
+                >
+                  Retry
+                </button>
+              </div>
+            ) : leadsLoading ? (
               <div className="p-5 space-y-2.5">
                 {Array.from({ length: 5 }).map((_, i) => (
                   <div key={i} className="h-10 bg-slate-900/70 rounded animate-pulse" />
@@ -1323,7 +1365,7 @@ export function CampaignsPage({ refreshSignal }: CampaignsPageProps) {
                             <div className="text-slate-500 font-mono text-[11px]">Step {cl.current_step} / 4</div>
                           </td>
                           <td className="py-3 px-3 font-mono tabular-nums text-[11px] text-slate-400 whitespace-nowrap">
-                            {cl.next_send_at ? new Date(cl.next_send_at).toLocaleString() : '—'}
+                            {cl.next_send_at ? formatDateTime12h(cl.next_send_at) : '—'}
                           </td>
                           <td className="py-3 px-4 text-right whitespace-nowrap">
                             <div className="inline-flex items-center gap-2">
@@ -1427,7 +1469,17 @@ export function CampaignsPage({ refreshSignal }: CampaignsPageProps) {
               </div>
             </div>
 
-            {queueLoading ? (
+            {queueError ? (
+              <div className="m-4 text-xs px-4 py-3 rounded-lg border border-rose-500/40 bg-rose-950/30 text-rose-200 flex items-center justify-between gap-3">
+                <span>Failed to load sending queue: {queueError}</span>
+                <button
+                  onClick={() => selectedCampaignId && loadCampaignQueue(selectedCampaignId)}
+                  className="px-3 py-1 bg-rose-600 hover:bg-rose-500 text-white rounded font-medium"
+                >
+                  Retry
+                </button>
+              </div>
+            ) : queueLoading ? (
               <div className="p-5 space-y-2.5">
                 {Array.from({ length: 5 }).map((_, i) => (
                   <div key={i} className="h-10 bg-slate-900/70 rounded animate-pulse" />
@@ -1451,9 +1503,13 @@ export function CampaignsPage({ refreshSignal }: CampaignsPageProps) {
                   </thead>
                   <tbody className="divide-y divide-slate-800/60">
                     {queueData.scheduledEmails.map((em) => (
-                      <tr key={em.id} className="hover:bg-slate-900/40">
+                      <tr
+                        key={em.id}
+                        onClick={() => setPreviewQueueEmail(em)}
+                        className="hover:bg-slate-900/40 cursor-pointer"
+                      >
                         <td className="py-3 px-4 font-mono tabular-nums text-[11px] text-slate-300 whitespace-nowrap">
-                          <div>{new Date(em.sent_at || em.scheduled_for_utc).toLocaleString()}</div>
+                          <div>{formatDateTime12h(em.sent_at || em.scheduled_for_utc)}</div>
                           <div className="text-slate-500">{em.mailbox_email || 'Auto-assigned'}</div>
                         </td>
                         <td className="py-3 px-3">
@@ -1486,8 +1542,16 @@ export function CampaignsPage({ refreshSignal }: CampaignsPageProps) {
                             <div className="text-rose-300 text-[11px] mt-0.5 max-w-sm break-words">{em.last_error}</div>
                           )}
                         </td>
-                        <td className="py-3 px-4 text-right whitespace-nowrap">
+                        <td className="py-3 px-4 text-right whitespace-nowrap" onClick={(e) => e.stopPropagation()}>
                           <div className="inline-flex items-center gap-2">
+                            <button
+                              type="button"
+                              onClick={() => setPreviewQueueEmail(em)}
+                              className="px-2 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded inline-flex items-center gap-1"
+                            >
+                              <Eye className="w-3 h-3" />
+                              <span>Preview</span>
+                            </button>
                             {em.status === 'pending' && em.approval_status === 'pending_review' && (
                               <>
                                 <button
@@ -1651,7 +1715,7 @@ export function CampaignsPage({ refreshSignal }: CampaignsPageProps) {
                     <p className="text-slate-200">{log.summary}</p>
                   </div>
                   <span className="text-slate-500 font-mono text-[11px] whitespace-nowrap">
-                    {new Date(log.created_at).toLocaleString()}
+                    {formatDateTime12h(log.created_at)}
                   </span>
                 </div>
               ))
@@ -1872,6 +1936,65 @@ export function CampaignsPage({ refreshSignal }: CampaignsPageProps) {
           />
         )}
 
+        {previewQueueEmail && (
+          <div className="fixed inset-0 z-50 bg-black/75 flex items-center justify-center p-4">
+            <div className="bg-[#0B101E] border border-slate-800 rounded-xl w-full max-w-2xl p-6 space-y-4 text-xs max-h-[90vh] overflow-y-auto">
+              <div className="flex items-start justify-between gap-3 pb-3 border-b border-slate-800/80">
+                <div>
+                  <h3 className="text-sm font-semibold text-white">
+                    {previewQueueEmail.sent_snapshot ? 'Sent Email Snapshot' : 'Scheduled Email Preview'}
+                  </h3>
+                  <p className="text-slate-400 mt-0.5">
+                    {previewQueueEmail.company_name || previewQueueEmail.lead_name || previewQueueEmail.lead_email} · Step{' '}
+                    {previewQueueEmail.step_number} · Variant {previewQueueEmail.sent_snapshot?.variant_code || previewQueueEmail.variant_code}
+                  </p>
+                </div>
+                <button onClick={() => setPreviewQueueEmail(null)} className="text-slate-400 hover:text-white">
+                  <X className="w-4 h-4" />
+                </button>
+              </div>
+              <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 bg-[#060913] border border-slate-800 rounded-lg p-3">
+                <div>
+                  <div className="text-slate-500">Time</div>
+                  <div className="font-mono text-slate-200 mt-0.5">
+                    {formatDateTime12h(previewQueueEmail.sent_snapshot?.sent_at || previewQueueEmail.sent_at || previewQueueEmail.scheduled_for_utc)}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-500">Mailbox</div>
+                  <div className="font-mono text-slate-200 mt-0.5 truncate">
+                    {previewQueueEmail.sent_snapshot?.mailbox_email || previewQueueEmail.mailbox_email || 'Auto-assigned'}
+                  </div>
+                </div>
+                <div>
+                  <div className="text-slate-500">QC & Status</div>
+                  <div className="font-mono text-slate-200 mt-0.5 capitalize">
+                    {previewQueueEmail.quality_score ?? 0}/100 · {previewQueueEmail.status}
+                  </div>
+                </div>
+              </div>
+              <div className="space-y-2 bg-[#060913] border border-slate-800 rounded-lg p-4">
+                <div className="text-white font-medium">
+                  Subject: {previewQueueEmail.sent_snapshot?.subject || previewQueueEmail.subject}
+                </div>
+                <div className="text-slate-300 whitespace-pre-wrap leading-relaxed">
+                  {previewQueueEmail.sent_snapshot?.body || previewQueueEmail.body}
+                </div>
+              </div>
+              {previewQueueEmail.selection_reason && (
+                <div className="text-slate-400 bg-[#060913] border border-slate-800 rounded-lg p-3">
+                  Selection Rationale: {previewQueueEmail.selection_reason}
+                </div>
+              )}
+              {previewQueueEmail.last_error && (
+                <div className="text-rose-300 bg-rose-950/20 border border-rose-500/30 rounded-lg p-3">
+                  Last Error: {previewQueueEmail.last_error}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
         {editTarget && renderEditModal()}
         {deleteTarget && (
           <DeleteCampaignModal
@@ -1986,21 +2109,19 @@ export function CampaignsPage({ refreshSignal }: CampaignsPageProps) {
                 />
               </div>
               <div>
-                <label className="block text-slate-400 mb-1">Start (Local)</label>
-                <input
-                  type="time"
+                <label className="block text-slate-400 mb-1">Start (Local AM/PM)</label>
+                <TimePicker12h
+                  ariaLabel="Campaign start time"
                   value={editStartTime}
-                  onChange={(e) => setEditStartTime(e.target.value)}
-                  className="w-full bg-[#060913] border border-slate-800 rounded-lg px-3 py-2 text-white font-mono"
+                  onChange={setEditStartTime}
                 />
               </div>
               <div>
-                <label className="block text-slate-400 mb-1">End (Local)</label>
-                <input
-                  type="time"
+                <label className="block text-slate-400 mb-1">End (Local AM/PM)</label>
+                <TimePicker12h
+                  ariaLabel="Campaign end time"
                   value={editEndTime}
-                  onChange={(e) => setEditEndTime(e.target.value)}
-                  className="w-full bg-[#060913] border border-slate-800 rounded-lg px-3 py-2 text-white font-mono"
+                  onChange={setEditEndTime}
                 />
               </div>
               <div>
@@ -2404,7 +2525,7 @@ export function CampaignsPage({ refreshSignal }: CampaignsPageProps) {
                       </td>
                       <td className="py-3.5 px-3 text-right font-mono tabular-nums text-emerald-300">{c.replies_count ?? 0}</td>
                       <td className="py-3.5 px-3 whitespace-nowrap text-[11px] text-slate-400 font-mono">
-                        <div>{c.start_time}–{c.end_time}</div>
+                        <div>{formatSendingWindow12h(c.start_time, c.end_time)}</div>
                         <div className="text-slate-500">P{c.priority} · {c.daily_limit}/d</div>
                       </td>
                       <td className="py-3.5 px-4 text-right whitespace-nowrap" onClick={(e) => e.stopPropagation()}>

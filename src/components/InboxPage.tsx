@@ -1,6 +1,7 @@
 import React, { useDeferredValue, useEffect, useMemo, useState } from 'react';
 import { Archive, Bell, MailOpen, RefreshCw, Search, Send } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
+import { formatDateTime12h } from '../lib/datetime.ts';
 import type { Conversation, Lead, LeadResearch, Message } from '../types.ts';
 
 interface InboxPageProps {
@@ -358,7 +359,7 @@ export function InboxPage({ refreshSignal }: InboxPageProps) {
                       <span className="font-mono">
                         {m.direction === 'outbound' ? `Sent from ${m.from_email}` : `From ${m.from_email}`}
                       </span>
-                      <span className="font-mono">{new Date(m.received_at).toLocaleString()}</span>
+                      <span className="font-mono">{formatDateTime12h(m.received_at)}</span>
                     </div>
                     <div className="text-slate-200 whitespace-pre-wrap leading-relaxed">{m.body_text}</div>
                   </div>

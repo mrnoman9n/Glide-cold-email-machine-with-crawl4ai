@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useState } from 'react';
 import { CheckCircle2, History, Play, RotateCcw, Save, ShieldAlert } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
+import { formatDateTime12h } from '../lib/datetime.ts';
 import type { AgentProviderSetting, AgentWithConfig, AIProvider, SafeGeminiApiKey } from '../types.ts';
 
 const PROVIDER_LABELS: Array<{ id: AgentProviderSetting; label: string }> = [
@@ -556,7 +557,7 @@ export function AgentStudioPage() {
                       {currentAgent.config.last_model_check_status || 'unverified'}
                     </span>
                     {currentAgent.config.last_model_checked_at &&
-                      ` · ${new Date(currentAgent.config.last_model_checked_at).toLocaleString()}`}
+                      ` · ${formatDateTime12h(currentAgent.config.last_model_checked_at)}`}
                   </div>
                   <button
                     type="button"

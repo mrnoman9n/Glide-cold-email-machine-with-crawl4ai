@@ -621,9 +621,11 @@ CREATE INDEX IF NOT EXISTS idx_campaign_leads_org_camp_status ON campaign_leads 
 CREATE INDEX IF NOT EXISTS idx_campaign_leads_org_lead ON campaign_leads (organization_id, lead_id);
 CREATE INDEX IF NOT EXISTS idx_scheduled_emails_due ON scheduled_emails (status, scheduled_for_utc);
 CREATE INDEX IF NOT EXISTS idx_scheduled_emails_org_camp_status ON scheduled_emails (organization_id, campaign_id, status, scheduled_for_utc);
+CREATE INDEX IF NOT EXISTS idx_scheduled_emails_org_camp_step ON scheduled_emails (organization_id, campaign_id, campaign_lead_id, step_number, status);
 CREATE INDEX IF NOT EXISTS idx_scheduled_emails_org_camplead ON scheduled_emails (organization_id, campaign_lead_id, step_number, status);
 CREATE INDEX IF NOT EXISTS idx_scheduled_emails_org_lead_approval ON scheduled_emails (organization_id, lead_id, status, approval_status);
 CREATE INDEX IF NOT EXISTS idx_email_variations_org_camplead ON email_variations (organization_id, campaign_lead_id);
+CREATE INDEX IF NOT EXISTS idx_email_variations_org_camplead_step ON email_variations (organization_id, campaign_lead_id, step_number);
 CREATE INDEX IF NOT EXISTS idx_email_events_org_type ON email_events (organization_id, event_type, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_conversations_org_last ON conversations (organization_id, last_message_at DESC);
 CREATE INDEX IF NOT EXISTS idx_conversations_org_camp ON conversations (organization_id, campaign_id);

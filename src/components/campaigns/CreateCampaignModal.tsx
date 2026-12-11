@@ -1,6 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import { Rocket, Settings2, X, Zap } from 'lucide-react';
 import type { LeadListWithStats, SafeMailbox } from '../../types.ts';
+import { TimePicker12h } from '../TimePicker12h.tsx';
 
 export const GLIDE_SERVICES = [
   'AI Receptionist',
@@ -262,21 +263,19 @@ export function CreateCampaignModal({
               />
             </div>
             <div>
-              <label className="block text-slate-400 mb-1">Start (Local)</label>
-              <input
-                type="time"
+              <label className="block text-slate-400 mb-1">Start (Local AM/PM)</label>
+              <TimePicker12h
+                ariaLabel="Campaign start time"
                 value={startTime}
-                onChange={(e) => setStartTime(e.target.value)}
-                className="w-full bg-[#060913] border border-slate-800 rounded-lg px-3 py-2 text-white font-mono"
+                onChange={setStartTime}
               />
             </div>
             <div>
-              <label className="block text-slate-400 mb-1">End (Local)</label>
-              <input
-                type="time"
+              <label className="block text-slate-400 mb-1">End (Local AM/PM)</label>
+              <TimePicker12h
+                ariaLabel="Campaign end time"
                 value={endTime}
-                onChange={(e) => setEndTime(e.target.value)}
-                className="w-full bg-[#060913] border border-slate-800 rounded-lg px-3 py-2 text-white font-mono"
+                onChange={setEndTime}
               />
             </div>
             <div>

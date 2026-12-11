@@ -1,6 +1,7 @@
 import React, { useDeferredValue, useEffect, useMemo, useState } from 'react';
 import { Check, Eye, Filter, RefreshCw, ShieldCheck, X } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
+import { formatDateTime12h } from '../lib/datetime.ts';
 import type { Campaign, EmailHistoryItem } from '../types.ts';
 
 interface EmailHistoryPageProps {
@@ -232,7 +233,7 @@ export function EmailHistoryPage({ refreshSignal }: EmailHistoryPageProps) {
                       className="hover:bg-slate-900/40 cursor-pointer transition-colors"
                     >
                       <td className="py-3 px-4 font-mono tabular-nums text-[11px] text-slate-300 whitespace-nowrap">
-                        <div>{new Date(timestamp).toLocaleString()}</div>
+                        <div>{formatDateTime12h(timestamp)}</div>
                         <div className="text-slate-500">{displayMailbox || 'Auto-assigned'}</div>
                       </td>
                       <td className="py-3 px-3">
@@ -353,9 +354,9 @@ export function EmailHistoryPage({ refreshSignal }: EmailHistoryPageProps) {
                 </div>
               </div>
               <div>
-                <div className="text-slate-500">{selected.sent_snapshot ? 'Sent At' : 'Scheduled (UTC)'}</div>
+                <div className="text-slate-500">{selected.sent_snapshot ? 'Sent At' : 'Scheduled'}</div>
                 <div className="font-mono tabular-nums text-slate-200 mt-0.5">
-                  {new Date(selected.sent_snapshot?.sent_at || selected.scheduled_for_utc).toLocaleString()}
+                  {formatDateTime12h(selected.sent_snapshot?.sent_at || selected.scheduled_for_utc)}
                 </div>
               </div>
               <div>

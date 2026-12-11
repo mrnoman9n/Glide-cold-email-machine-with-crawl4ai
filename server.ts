@@ -58,7 +58,7 @@ import type {
   User,
 } from './server/types.ts';
 import { attachWebSocketServer, broadcastToOrg, getConnectedClientCount, registerBroadcastListener } from './server/ws.ts';
-import { isValidIanaTimezone } from './server/timezone.ts';
+import { isValidIanaTimezone, parseNormalizedTime24h } from './server/timezone.ts';
 import {
   checkCampaignCompletion,
   computeCapacityAwareSendSlot,
@@ -1900,10 +1900,12 @@ async function startServer() {
           .map((m) => m.id);
       }
 
-      const startTime = typeof body.start_time === 'string' ? body.start_time.trim() : '08:30';
-      const endTime = typeof body.end_time === 'string' ? body.end_time.trim() : '17:00';
-      if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(startTime) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(endTime)) {
-        res.status(400).json({ error: 'Start and end time must use HH:MM 24-hour format.' });
+      const startRaw = typeof body.start_time === 'string' ? body.start_time.trim() : '08:30';
+      const endRaw = typeof body.end_time === 'string' ? body.end_time.trim() : '17:00';
+      const startTime = parseNormalizedTime24h(startRaw);
+      const endTime = parseNormalizedTime24h(endRaw);
+      if (!startTime || !endTime) {
+        res.status(400).json({ error: 'Start and end time must be valid times (e.g. 8:30 AM or 08:30).' });
         return;
       }
       if (startTime >= endTime) {
@@ -1996,6 +1998,23 @@ async function startServer() {
       }
 
       const summaryOnly = req.query.summary === '1' || req.query.includeLeads === '0';
+      if (summaryOnly) {
+        const [sequences, metrics, activityLogs, hasSentEmails] = await Promise.all([
+          db.listCampaignSequences(orgId, campaign.id),
+          db.getCampaignDashboardMetrics(orgId, campaign.id, new Date(), { campaign }),
+          db.listActivityLogsForCampaign(orgId, campaign.id, 60),
+          db.hasSentEmailsForCampaign(orgId, campaign.id),
+        ]);
+        res.json({
+          campaign,
+          sequences,
+          metrics,
+          activityLogs,
+          hasSentEmails,
+        });
+        return;
+      }
+
       const [sequences, campaignLeads, scheduledEmails, mailboxes, allConversations, activityLogs, hasSentEmails] =
         await Promise.all([
           db.listCampaignSequences(orgId, campaign.id),
@@ -2018,17 +2037,6 @@ async function startServer() {
         conversations: allConversations.filter((c) => c.campaign_id === campaign.id),
         leads: campaignLeadRows,
       });
-
-      if (summaryOnly) {
-        res.json({
-          campaign,
-          sequences,
-          metrics,
-          activityLogs,
-          hasSentEmails,
-        });
-        return;
-      }
 
       const leadMap = new Map(campaignLeadRows.map((l) => [l.id, l]));
       const varMap = await db.listEmailVariationsByCampaignLeadIds(
@@ -2220,16 +2228,20 @@ async function startServer() {
         return;
       }
 
-      const nextStart = body.start_time !== undefined ? String(body.start_time).trim() : existing.start_time;
-      const nextEnd = body.end_time !== undefined ? String(body.end_time).trim() : existing.end_time;
-      if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(nextStart) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(nextEnd)) {
-        res.status(400).json({ error: 'Start and end time must use HH:MM 24-hour format.' });
+      const nextStartRaw = body.start_time !== undefined ? String(body.start_time).trim() : existing.start_time;
+      const nextEndRaw = body.end_time !== undefined ? String(body.end_time).trim() : existing.end_time;
+      const nextStart = parseNormalizedTime24h(nextStartRaw);
+      const nextEnd = parseNormalizedTime24h(nextEndRaw);
+      if (!nextStart || !nextEnd) {
+        res.status(400).json({ error: 'Start and end time must be valid times (e.g. 8:30 AM or 08:30).' });
         return;
       }
       if (nextStart >= nextEnd) {
         res.status(400).json({ error: 'Sending window start_time must be earlier than end_time.' });
         return;
       }
+      if (body.start_time !== undefined) body.start_time = nextStart;
+      if (body.end_time !== undefined) body.end_time = nextEnd;
 
       if (body.daily_limit !== undefined && (!Number.isFinite(Number(body.daily_limit)) || Number(body.daily_limit) < 1)) {
         res.status(400).json({ error: 'Daily limit must be at least 1.' });
@@ -4080,12 +4092,14 @@ async function startServer() {
       }
       if (b.sending_window_start !== undefined || b.sending_window_end !== undefined) {
         const current = await db.getSettings(orgId);
-        const start =
+        const startRaw =
           b.sending_window_start !== undefined ? String(b.sending_window_start).trim() : current.sending_window_start;
-        const end =
+        const endRaw =
           b.sending_window_end !== undefined ? String(b.sending_window_end).trim() : current.sending_window_end;
-        if (!/^([01]\d|2[0-3]):[0-5]\d$/.test(start) || !/^([01]\d|2[0-3]):[0-5]\d$/.test(end)) {
-          res.status(400).json({ error: 'Sending window times must use HH:MM 24-hour format.' });
+        const start = parseNormalizedTime24h(startRaw);
+        const end = parseNormalizedTime24h(endRaw);
+        if (!start || !end) {
+          res.status(400).json({ error: 'Sending window times must be valid times (e.g. 8:30 AM or 08:30).' });
           return;
         }
         if (start >= end) {

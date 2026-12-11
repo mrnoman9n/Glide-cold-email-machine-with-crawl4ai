@@ -10,8 +10,48 @@ const DAY_MAP: Record<string, number> = {
   Sat: 6,
 };
 
+export function parseNormalizedTime24h(raw: string): string | null {
+  const trimmed = String(raw || '').trim();
+  if (!trimmed) return null;
+
+  // Match 12-hour format like "8:30 AM", "08:30 am", "12:00 PM"
+  const m12 = trimmed.match(/^(\d{1,2}):([0-5]\d)\s*(AM|PM)$/i);
+  if (m12) {
+    let h = Number(m12[1]);
+    const min = Number(m12[2]);
+    const period = m12[3].toUpperCase();
+    if (h < 1 || h > 12) return null;
+    if (period === 'AM') {
+      if (h === 12) h = 0;
+    } else {
+      if (h !== 12) h += 12;
+    }
+    return `${String(h).padStart(2, '0')}:${String(min).padStart(2, '0')}`;
+  }
+
+  // Match 24-hour format like "8:30", "08:30", "17:00"
+  const m24 = trimmed.match(/^([01]?\d|2[0-3]):([0-5]\d)$/);
+  if (m24) {
+    const h = Number(m24[1]);
+    const min = Number(m24[2]);
+    return `${String(h).padStart(2, '0')}:${String(min).padStart(2, '0')}`;
+  }
+
+  return null;
+}
+
+export function formatTime24To12h(hm: string): string {
+  const norm = parseNormalizedTime24h(hm) || '08:30';
+  const [hStr, mStr] = norm.split(':');
+  const h24 = Number(hStr);
+  const period = h24 >= 12 ? 'PM' : 'AM';
+  const h12 = h24 % 12 === 0 ? 12 : h24 % 12;
+  return `${h12}:${mStr} ${period}`;
+}
+
 function parseHm(hm: string): number {
-  const [hStr, mStr] = hm.split(':');
+  const norm = parseNormalizedTime24h(hm) || hm;
+  const [hStr, mStr] = norm.split(':');
   const h = Number(hStr || 0);
   const m = Number(mStr || 0);
   return h * 60 + m;

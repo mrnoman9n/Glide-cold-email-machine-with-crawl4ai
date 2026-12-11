@@ -13,6 +13,7 @@ import {
   Trash2,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
+import { formatTimeOnly12h } from '../lib/datetime.ts';
 import type { ResearchDashboardStats } from '../types.ts';
 
 interface ResearchDashboardPanelProps {
@@ -140,7 +141,7 @@ export function ResearchDashboardPanel({ externalStats, onActionComplete, onStat
           {stats.cooldown.inCooldown && stats.cooldown.cooldownUntil && (
             <span className="inline-flex items-center gap-1 text-[11px] text-amber-300 font-mono">
               <Clock className="w-3 h-3" />
-              Resumes {new Date(stats.cooldown.cooldownUntil).toLocaleTimeString()}
+              Resumes {formatTimeOnly12h(stats.cooldown.cooldownUntil)}
             </span>
           )}
         </div>
@@ -323,7 +324,7 @@ export function ResearchDashboardPanel({ externalStats, onActionComplete, onStat
                 >
                   {ps.provider}/{ps.model}: {ps.tpmUsed60s}/{ps.tpmLimit} TPM
                   {ps.inCooldown && ps.cooldownUntil
-                    ? ` (cooldown until ${new Date(ps.cooldownUntil).toLocaleTimeString()})`
+                    ? ` (cooldown until ${formatTimeOnly12h(ps.cooldownUntil)})`
                     : ''}
                 </div>
               ))}
@@ -386,7 +387,7 @@ export function ResearchDashboardPanel({ externalStats, onActionComplete, onStat
                         </div>
                         {j.last_attempt_at && (
                           <div className="text-[10px] text-slate-500">
-                            {new Date(j.last_attempt_at).toLocaleTimeString()}
+                            {formatTimeOnly12h(j.last_attempt_at)}
                           </div>
                         )}
                       </td>
@@ -400,7 +401,7 @@ export function ResearchDashboardPanel({ externalStats, onActionComplete, onStat
                         {j.last_error
                           ? j.last_error
                           : j.next_retry_at
-                          ? `Retry at ${new Date(j.next_retry_at).toLocaleTimeString()}`
+                          ? `Retry at ${formatTimeOnly12h(j.next_retry_at)}`
                           : '—'}
                       </td>
                       <td className="py-2 px-3 text-right">

@@ -217,12 +217,14 @@ export default function App() {
   }, [authenticated, activePage, refreshSignal, loadOverview]);
 
   const bumpRefreshCoalesced = useCallback(() => {
-    if (refreshDebounceRef.current) return;
+    if (refreshDebounceRef.current) {
+      clearTimeout(refreshDebounceRef.current);
+    }
     refreshDebounceRef.current = setTimeout(() => {
       refreshDebounceRef.current = null;
       invalidateApiCache();
       setRefreshSignal((s) => s + 1);
-    }, 350);
+    }, 1500);
   }, []);
 
   useEffect(() => {
@@ -240,14 +242,15 @@ export default function App() {
       }
       setLastRealtimeEvent(evt);
 
-      const isFineGrainedResearchEvent =
+      const isHighFrequencyBackgroundEvent =
         evt.event === 'research:stats_updated' ||
         evt.event === 'research:job_updated' ||
         evt.event === 'lead_list:assignment_progress' ||
+        evt.event === 'email:scheduled' ||
         evt.event === 'job:updated' ||
         evt.event === 'activity:logged';
 
-      if (!isFineGrainedResearchEvent) {
+      if (!isHighFrequencyBackgroundEvent) {
         bumpRefreshCoalesced();
       }
 

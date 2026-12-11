@@ -10,6 +10,7 @@ import {
 } from 'recharts';
 import { ArrowRight, Check, RefreshCw, Sparkles, TrendingUp } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
+import { formatTimeOnly12h } from '../lib/datetime.ts';
 import type { OverviewResponse, PageKey } from '../types.ts';
 
 interface OverviewPageProps {
@@ -435,7 +436,7 @@ export function OverviewPage({ data, loading, onRefresh, onNavigate }: OverviewP
                     <div className="text-slate-500 mt-0.5 capitalize">{act.entity_type} · {act.action.replace(/_/g, ' ')}</div>
                   </div>
                   <div className="text-slate-500 font-mono tabular-nums whitespace-nowrap shrink-0">
-                    {new Date(act.created_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}
+                    {formatTimeOnly12h(act.created_at)}
                   </div>
                 </div>
               ))}

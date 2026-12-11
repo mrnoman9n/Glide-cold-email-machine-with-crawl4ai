@@ -14,7 +14,9 @@ import {
   Webhook,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
+import { formatDateTime12h, formatTimeOnly12h, normalizeTime24h } from '../lib/datetime.ts';
 import type { AIProvider, ResearchDepth, SafeGeminiApiKey } from '../types.ts';
+import { TimePicker12h } from './TimePicker12h.tsx';
 
 const AI_PROVIDERS: Array<{
   id: AIProvider;
@@ -178,8 +180,8 @@ export function SettingsPage() {
       setGeminiKeysData(keysRes);
       setDefaultTz(res.settings.default_timezone);
       setDefaultLimit(res.settings.default_daily_limit);
-      setWinStart(res.settings.sending_window_start);
-      setWinEnd(res.settings.sending_window_end);
+      setWinStart(normalizeTime24h(res.settings.sending_window_start, '08:30'));
+      setWinEnd(normalizeTime24h(res.settings.sending_window_end, '17:00'));
       setCrawl4aiBaseUrl(res.settings.crawl4aiBaseUrl || '');
       setSupabaseUrl(res.settings.database.supabaseUrl || '');
       setResearchAutoBackfill(res.settings.research_auto_backfill ?? true);
@@ -754,7 +756,7 @@ export function SettingsPage() {
                         </div>
                         {k.active_cooldowns.length > 0 && (
                           <div className="text-[11px] text-amber-300 mt-0.5 font-mono">
-                            Cooldown: {k.active_cooldowns.map((c) => `${c.model} until ${new Date(c.cooldown_until).toLocaleTimeString()}`).join(', ')}
+                            Cooldown: {k.active_cooldowns.map((c) => `${c.model} until ${formatTimeOnly12h(c.cooldown_until)}`).join(', ')}
                           </div>
                         )}
                         {k.last_error && (
@@ -764,7 +766,7 @@ export function SettingsPage() {
                         )}
                         {k.last_tested_at && (
                           <div className="text-[11px] text-slate-500 mt-0.5">
-                            Tested {new Date(k.last_tested_at).toLocaleString()}
+                            Tested {formatDateTime12h(k.last_tested_at)}
                           </div>
                         )}
                       </td>
@@ -1017,21 +1019,19 @@ export function SettingsPage() {
             />
           </div>
           <div>
-            <label className="block text-slate-400 mb-1">Window Start</label>
-            <input
-              type="time"
+            <label className="block text-slate-400 mb-1">Window Start (AM/PM)</label>
+            <TimePicker12h
+              ariaLabel="Default sending window start"
               value={winStart}
-              onChange={(e) => setWinStart(e.target.value)}
-              className="w-full bg-[#060913] border border-slate-800 rounded-lg px-3 py-2 text-white font-mono"
+              onChange={setWinStart}
             />
           </div>
           <div>
-            <label className="block text-slate-400 mb-1">Window End</label>
-            <input
-              type="time"
+            <label className="block text-slate-400 mb-1">Window End (AM/PM)</label>
+            <TimePicker12h
+              ariaLabel="Default sending window end"
               value={winEnd}
-              onChange={(e) => setWinEnd(e.target.value)}
-              className="w-full bg-[#060913] border border-slate-800 rounded-lg px-3 py-2 text-white font-mono"
+              onChange={setWinEnd}
             />
           </div>
         </div>

@@ -27,6 +27,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
+import { formatDateTime12h, formatTimeOnly12h } from '../lib/datetime.ts';
 import type { RealtimeEvent } from '../lib/ws.ts';
 import type {
   Campaign,
@@ -1910,9 +1911,9 @@ export function LeadsPage({ lastEvent, wsStatus = 'disconnected' }: LeadsPagePro
                                 : ''}
                               {l.research_provider_attempted && (l.last_researched_at || l.research_last_attempt_at) ? ' · ' : ''}
                               {l.last_researched_at
-                                ? new Date(l.last_researched_at).toLocaleTimeString()
+                                ? formatTimeOnly12h(l.last_researched_at)
                                 : l.research_last_attempt_at
-                                ? new Date(l.research_last_attempt_at).toLocaleTimeString()
+                                ? formatTimeOnly12h(l.research_last_attempt_at)
                                 : ''}
                             </div>
                           )}
@@ -2630,7 +2631,7 @@ export function LeadsPage({ lastEvent, wsStatus = 'disconnected' }: LeadsPagePro
                                 <span>Campaign: {cl.campaign_status}</span>
                                 {cl.next_send_at && (
                                   <span className="font-mono">
-                                    Next Send: {new Date(cl.next_send_at).toLocaleString()}
+                                    Next Send: {formatDateTime12h(cl.next_send_at)}
                                   </span>
                                 )}
                                 {cl.regeneration_count > 0 && (
@@ -3031,7 +3032,7 @@ export function LeadsPage({ lastEvent, wsStatus = 'disconnected' }: LeadsPagePro
                               </div>
                             </div>
                             <div className="text-slate-400 flex flex-wrap items-center gap-3 text-[11px] font-mono">
-                              <span>{se.sent_snapshot ? 'Sent' : 'Scheduled'}: {new Date(when).toLocaleString()}</span>
+                              <span>{se.sent_snapshot ? 'Sent' : 'Scheduled'}: {formatDateTime12h(when)}</span>
                               <span>Mailbox: {mbEmail || 'Auto'}</span>
                               <span>
                                 Approval:{' '}
@@ -3098,7 +3099,7 @@ export function LeadsPage({ lastEvent, wsStatus = 'disconnected' }: LeadsPagePro
                             </div>
                           </div>
                           <span className="font-mono tabular-nums text-[11px] text-slate-500 whitespace-nowrap">
-                            {new Date(act.created_at).toLocaleString()}
+                            {formatDateTime12h(act.created_at)}
                           </span>
                         </div>
                       ))
@@ -3136,7 +3137,7 @@ export function LeadsPage({ lastEvent, wsStatus = 'disconnected' }: LeadsPagePro
                                   <span>
                                     {m.direction === 'inbound' ? `From ${m.from_email}` : `Sent via ${m.from_email}`}
                                   </span>
-                                  <span className="font-mono">{new Date(m.received_at).toLocaleString()}</span>
+                                  <span className="font-mono">{formatDateTime12h(m.received_at)}</span>
                                 </div>
                                 <div className="text-slate-200 whitespace-pre-wrap leading-relaxed">{m.body_text}</div>
                               </div>
