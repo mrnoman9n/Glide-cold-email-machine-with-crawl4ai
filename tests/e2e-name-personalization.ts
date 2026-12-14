@@ -187,9 +187,9 @@ async function run() {
     last_error: '',
   });
 
-  // Verify default template Step 1 preserves existing 7-step & Tag A/B/C rules while requiring First Name greeting
+  // Verify default template preserves personalization structure & Tag A/B/C rules while requiring First Name greeting
   const defaultCopywriter = DEFAULT_AGENTS.find((a) => a.slug === 'copywriter')!;
-  assert(defaultCopywriter.system_instructions.includes('HYPER-PERSONALIZED 7-STEP FLOW'));
+  assert(defaultCopywriter.system_instructions.includes('PERSONALIZED OPENING & STRUCTURE'));
   assert(defaultCopywriter.system_instructions.includes('Variant A Subject'));
   assert(defaultCopywriter.system_instructions.includes('Variant B Subject'));
   assert(defaultCopywriter.system_instructions.includes('Variant C Subject'));

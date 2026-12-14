@@ -20,6 +20,7 @@ import type {
   CampaignDetailedAnalytics,
   CampaignLead,
   CampaignMetrics,
+  CampaignOfferStrategy,
   CampaignSummaryItem,
   ConfidenceBreakdown,
   Conversation,
@@ -47,6 +48,7 @@ import type {
   Mailbox,
   Message,
   NotificationRecord,
+  OfferAngleType,
   OpportunityDiscovery,
   Organization,
   OutreachStrategyDecision,
@@ -684,6 +686,7 @@ ensureColumn('campaigns', 'variation_count', 'variation_count INTEGER NOT NULL D
 ensureColumn('campaigns', 'auto_send', 'auto_send INTEGER NOT NULL DEFAULT 1');
 ensureColumn('campaigns', 'priority', 'priority INTEGER NOT NULL DEFAULT 5');
 ensureColumn('campaigns', 'ab_testing_guidelines', "ab_testing_guidelines TEXT NOT NULL DEFAULT ''");
+ensureColumn('campaigns', 'offer_strategy', "offer_strategy TEXT NOT NULL DEFAULT '{}'");
 ensureColumn('campaigns', 'campaign_mode', "campaign_mode TEXT NOT NULL DEFAULT 'standard'");
 ensureColumn('campaigns', 'archived_at', 'archived_at TEXT');
 ensureColumn('campaigns', 'archived_by', 'archived_by TEXT');
@@ -845,12 +848,16 @@ function isLegacyUneditedV1Prompt(slug: AgentSlug, instructions: string): boolea
         s.includes('serving US & UK local home-service businesses: HVAC, plumbing, roofing, electrical') ||
         s.includes('driven by autonomous business intelligence') ||
         s.includes('1. Personal Opening: Always open with a personalized greeting') ||
-        s.includes('CONTRACTOR LANGUAGE RULE (when targeting traditional local trades')
+        s.includes('CONTRACTOR LANGUAGE RULE (when targeting traditional local trades') ||
+        s.includes("combine GLIDE's expanded offer naturally:") ||
+        s.includes('HYPER-PERSONALIZED 7-STEP FLOW & 5-PART GLIDE EMAIL STRUCTURE')
       );
     case 'quality_control':
       return (
         s.includes('1. Problem-first, owner-to-owner tone & zero fabrication') ||
-        s.includes('1. Business-specific intelligence & zero fabrication')
+        s.includes('1. Business-specific intelligence & zero fabrication') ||
+        s.includes('1. Business-specific intelligence & zero template swaps:') ||
+        s.includes("2. Honest offer framing & zero guarantees: When pitching GLIDE's 3-5 additional estimate appointments")
       );
     case 'reply_classifier':
       return s.includes('Classify the incoming email reply into EXACTLY ONE of these categories') ||
@@ -858,7 +865,8 @@ function isLegacyUneditedV1Prompt(slug: AgentSlug, instructions: string): boolea
     case 'optimizer':
       return (
         s.includes('Analyze real database analytics (A/B variant performance') ||
-        s.includes('ANALYTICS INTEGRITY RULES:')
+        s.includes('ANALYTICS INTEGRITY RULES:') ||
+        s.includes('HVAC offer hooks, online-presence/after-hours positioning')
       );
     default:
       return false;
@@ -872,7 +880,7 @@ function upgradeLegacyDefaultAgentPromptsForSqlite(): void {
       `SELECT a.id AS agent_id, a.organization_id, a.slug, a.description, c.active_version, c.system_instructions, c.model, c.temperature
        FROM ai_agents a
        JOIN agent_configurations c ON c.agent_id = a.id
-       WHERE c.active_version IN (1, 2)`
+       WHERE c.active_version IN (1, 2, 3)`
     )
     .all() as Array<{
     agent_id: string;
@@ -916,14 +924,48 @@ function upgradeLegacyDefaultAgentPromptsForSqlite(): void {
         row.model,
         tmpl.system_instructions,
         row.temperature,
-        'Upgraded system prompt for GLIDE Expanded Offer, Research & Analytics',
+        'Upgraded system prompt for GLIDE Multi-Service HVAC Growth & Configurable Offer Angles',
         'system',
         now
       );
   }
 }
 
+const LEGACY_DEFAULT_KNOWLEDGE_SNIPPETS = [
+  'GLIDE Media builds practical after-hours call answering',
+  '1. 24/7 Call Coverage & After-Hours Receptionist:',
+  'Merged Hyper-Personalized Cold Email Playbook',
+  'Subject Line Training (Synthesized from 10M+ Cold Email Data',
+  'Speak directly to operational realities of local trade owners',
+  'Objection: "We already have an office receptionist',
+  'GLIDE Media combines four practical growth pillars',
+  '1. Estimate Appointment Growth (3-5 Estimates Offer, $0 Upfront):',
+  'GLIDE Expanded Cold Email Structure (5 Core Parts',
+  'Speak directly to the growth and operational realities of HVAC',
+];
+
+function upgradeLegacyDefaultKnowledgeForSqlite(): void {
+  const now = new Date().toISOString();
+  const rows = sqlite
+    .prepare('SELECT id, organization_id, title, category, content FROM knowledge_base')
+    .all() as Array<{ id: string; organization_id: string; title: string; category: string; content: string }>;
+
+  for (const row of rows) {
+    const tmpl = DEFAULT_KNOWLEDGE_ENTRIES.find(
+      (t) => t.title.trim().toLowerCase() === row.title.trim().toLowerCase()
+    );
+    if (!tmpl) continue;
+    if (row.content.trim() === tmpl.content.trim()) continue;
+    if (!LEGACY_DEFAULT_KNOWLEDGE_SNIPPETS.some((snip) => row.content.includes(snip))) continue;
+
+    sqlite
+      .prepare('UPDATE knowledge_base SET category = ?, content = ?, status = ?, updated_at = ? WHERE id = ?')
+      .run(tmpl.category, tmpl.content, 'pending', now, row.id);
+  }
+}
+
 upgradeLegacyDefaultAgentPromptsForSqlite();
+upgradeLegacyDefaultKnowledgeForSqlite();
 
 function nowIso(): string {
   return new Date().toISOString();
@@ -1628,6 +1670,52 @@ function mapMailboxRow(r: Record<string, unknown>): Mailbox {
   };
 }
 
+const VALID_OFFER_ANGLES: OfferAngleType[] = [
+  'auto',
+  'estimate_appointments',
+  'online_presence',
+  'missed_call_recovery',
+  'website_improvement',
+  'combined_growth',
+];
+
+function normalizeOfferStrategy(raw: unknown): CampaignOfferStrategy {
+  let obj: Record<string, unknown> = {};
+  if (typeof raw === 'string') {
+    obj = parseJson<Record<string, unknown>>(raw, {});
+  } else if (raw && typeof raw === 'object' && !Array.isArray(raw)) {
+    obj = raw as Record<string, unknown>;
+  }
+  const rawAngle = typeof obj.offer_angle === 'string' ? obj.offer_angle.trim() : 'auto';
+  const offer_angle: OfferAngleType = VALID_OFFER_ANGLES.includes(rawAngle as OfferAngleType)
+    ? (rawAngle as OfferAngleType)
+    : 'auto';
+  const cleanStringArray = (val: unknown): string[] => {
+    if (Array.isArray(val)) return Array.from(new Set(val.map((v) => String(v || '').trim()).filter(Boolean)));
+    if (typeof val === 'string') {
+      return Array.from(
+        new Set(
+          val
+            .split(/[,;\n]+/)
+            .map((v) => v.trim())
+            .filter(Boolean)
+        )
+      );
+    }
+    return [];
+  };
+  return {
+    offer_angle,
+    primary_offer: typeof obj.primary_offer === 'string' ? obj.primary_offer.trim() : '',
+    secondary_offer: typeof obj.secondary_offer === 'string' ? obj.secondary_offer.trim() : '',
+    services_to_emphasize: cleanStringArray(obj.services_to_emphasize),
+    services_to_avoid: cleanStringArray(obj.services_to_avoid),
+    value_proposition: typeof obj.value_proposition === 'string' ? obj.value_proposition.trim() : '',
+    cta_style: typeof obj.cta_style === 'string' ? obj.cta_style.trim() : '',
+    offer_messaging: typeof obj.offer_messaging === 'string' ? obj.offer_messaging.trim() : '',
+  };
+}
+
 function mapCampaignRow(r: Record<string, unknown>): Campaign {
   return {
     id: String(r.id),
@@ -1636,6 +1724,7 @@ function mapCampaignRow(r: Record<string, unknown>): Campaign {
     status: (r.status as Campaign['status']) || 'draft',
     target_audience: String(r.target_audience || ''),
     selected_services: parseJson<string[]>(r.selected_services, []),
+    offer_strategy: normalizeOfferStrategy(r.offer_strategy),
     daily_limit: Number(r.daily_limit || 50),
     sending_days: parseJson<string[]>(r.sending_days, ['Mon', 'Tue', 'Wed', 'Thu', 'Fri']),
     start_time: String(r.start_time || '08:30'),
@@ -3883,8 +3972,15 @@ export const db = {
       organization_id: organizationId,
       name: input.name.trim(),
       status: input.status || 'draft',
-      target_audience: input.target_audience || 'Local HVAC, Plumbing, Roofing, and Electrical owners',
-      selected_services: input.selected_services || ['AI Receptionist', '24/7 AI Call Handling', 'Automated Appointment Booking'],
+      target_audience: input.target_audience || 'Local HVAC & home-service business owners',
+      selected_services: input.selected_services || [
+        'Estimate Appointment Generation (3–5 Estimates, $0 Upfront)',
+        'Website Design & Improvement',
+        'Online Presence & Local Credibility',
+        'Social Media Presence & Management',
+        'Lead Capture & Follow-Up Automation',
+      ],
+      offer_strategy: normalizeOfferStrategy(input.offer_strategy),
       daily_limit: Math.max(1, Number(input.daily_limit || 50)),
       sending_days: input.sending_days || ['Mon', 'Tue', 'Wed', 'Thu', 'Fri'],
       start_time: input.start_time || '08:30',
@@ -3924,8 +4020,8 @@ export const db = {
     } else {
       sqlite
         .prepare(
-          `INSERT INTO campaigns (id, organization_id, name, status, target_audience, selected_services, daily_limit, sending_days, start_time, end_time, timezone, mailbox_ids, track_opens, auto_reply_policy, ab_testing_mode, autonomous_approval, min_quality_score, max_regeneration_attempts, variation_count, auto_send, priority, ab_testing_guidelines, campaign_mode, archived_at, archived_by, status_before_archive, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?)`
+          `INSERT INTO campaigns (id, organization_id, name, status, target_audience, selected_services, offer_strategy, daily_limit, sending_days, start_time, end_time, timezone, mailbox_ids, track_opens, auto_reply_policy, ab_testing_mode, autonomous_approval, min_quality_score, max_regeneration_attempts, variation_count, auto_send, priority, ab_testing_guidelines, campaign_mode, archived_at, archived_by, status_before_archive, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, ?, ?)`
         )
         .run(
           camp.id,
@@ -3934,6 +4030,7 @@ export const db = {
           camp.status,
           camp.target_audience,
           JSON.stringify(camp.selected_services),
+          JSON.stringify(camp.offer_strategy || normalizeOfferStrategy({})),
           camp.daily_limit,
           JSON.stringify(camp.sending_days),
           camp.start_time,
@@ -3959,10 +4056,10 @@ export const db = {
     const defaultSteps = sequences && sequences.length > 0
       ? sequences
       : [
-          { step_number: 1, delay_days: 0, subject_guidance: 'Company/question-about-company or short lowercase open loop (30-50 chars, zero fake Re:)', angle_guidance: 'Understand business -> genuine operational/website problem -> why it matters -> natural help + quick text example or live test call number (no video, no AI jargon).' },
-          { step_number: 2, delay_days: 3, subject_guidance: 'Re: previous subject', angle_guidance: 'Brief thread follow-up offering a live test call number or missed-call text-back example.' },
-          { step_number: 3, delay_days: 5, subject_guidance: 'Re: previous subject', angle_guidance: 'Practical scenario: after-hours overflow capture during peak service season.' },
-          { step_number: 4, delay_days: 7, subject_guidance: 'closing the loop', angle_guidance: 'Polite final check-in leaving the door open.' },
+          { step_number: 1, delay_days: 0, subject_guidance: 'Company/question-about-company or short lowercase open loop (30-50 chars, zero fake Re:)', angle_guidance: 'Lead with verified business/online-presence/operational research, pick the single best-matching GLIDE offer angle for this prospect & campaign configuration without cramming every service, frame any 3-5 estimate offer strictly as an offer (never a guarantee), and end with a low-pressure question (no video, no AI jargon).' },
+          { step_number: 2, delay_days: 3, subject_guidance: 'Re: previous subject', angle_guidance: 'Brief thread follow-up staying strictly consistent with Step 1’s selected angle and offer—offer one concrete next-step example or observation tied to Step 1 (never switch to an unrelated or excluded service).' },
+          { step_number: 3, delay_days: 5, subject_guidance: 'Re: previous subject', angle_guidance: 'Practical scenario anchored to Step 1’s offer angle (e.g., extra estimate flow, website conversion friction, online credibility, or call capture—only what matches Step 1 and campaign settings).' },
+          { step_number: 4, delay_days: 7, subject_guidance: 'closing the loop', angle_guidance: 'Polite final check-in closing the loop on Step 1’s offer without pressure.' },
         ];
     await this.upsertCampaignSequences(organizationId, camp.id, defaultSteps);
     return camp;
@@ -3981,6 +4078,9 @@ export const db = {
     if (typeof patch.target_audience === 'string') safePatch.target_audience = patch.target_audience;
     if (Array.isArray(patch.selected_services)) {
       safePatch.selected_services = patch.selected_services.map(String).filter(Boolean);
+    }
+    if (patch.offer_strategy !== undefined) {
+      safePatch.offer_strategy = normalizeOfferStrategy(patch.offer_strategy);
     }
     if (patch.daily_limit !== undefined && Number.isFinite(Number(patch.daily_limit))) {
       safePatch.daily_limit = Math.max(1, Math.min(5000, Math.round(Number(patch.daily_limit))));
@@ -4057,7 +4157,7 @@ export const db = {
     }
     sqlite
       .prepare(
-        `UPDATE campaigns SET name=?, status=?, target_audience=?, selected_services=?, daily_limit=?, sending_days=?, start_time=?, end_time=?, timezone=?, mailbox_ids=?, track_opens=?, auto_reply_policy=?, ab_testing_mode=?, autonomous_approval=?, min_quality_score=?, max_regeneration_attempts=?, variation_count=?, auto_send=?, priority=?, ab_testing_guidelines=?, campaign_mode=?, archived_at=?, archived_by=?, status_before_archive=?, updated_at=?
+        `UPDATE campaigns SET name=?, status=?, target_audience=?, selected_services=?, offer_strategy=?, daily_limit=?, sending_days=?, start_time=?, end_time=?, timezone=?, mailbox_ids=?, track_opens=?, auto_reply_policy=?, ab_testing_mode=?, autonomous_approval=?, min_quality_score=?, max_regeneration_attempts=?, variation_count=?, auto_send=?, priority=?, ab_testing_guidelines=?, campaign_mode=?, archived_at=?, archived_by=?, status_before_archive=?, updated_at=?
          WHERE organization_id=? AND id=?`
       )
       .run(
@@ -4065,6 +4165,7 @@ export const db = {
         merged.status,
         merged.target_audience,
         JSON.stringify(merged.selected_services),
+        JSON.stringify(merged.offer_strategy || normalizeOfferStrategy({})),
         merged.daily_limit,
         JSON.stringify(merged.sending_days),
         merged.start_time,
@@ -4176,6 +4277,7 @@ export const db = {
       {
         target_audience: overrides?.target_audience ?? existing.target_audience,
         selected_services: overrides?.selected_services ?? existing.selected_services,
+        offer_strategy: overrides?.offer_strategy ?? existing.offer_strategy,
         daily_limit: overrides?.daily_limit ?? existing.daily_limit,
         sending_days: overrides?.sending_days ?? existing.sending_days,
         start_time: overrides?.start_time ?? existing.start_time,
@@ -8125,7 +8227,8 @@ export const db = {
         const tmpl = DEFAULT_AGENTS.find((t) => t.slug === (a.slug as AgentSlug));
         if (
           tmpl &&
-          (cfg.active_version === 1 || cfg.active_version === 2) &&
+          cfg.active_version >= 1 &&
+          cfg.active_version <= 3 &&
           cfg.system_instructions !== tmpl.system_instructions &&
           isLegacyUneditedV1Prompt(a.slug as AgentSlug, cfg.system_instructions)
         ) {
@@ -8150,7 +8253,7 @@ export const db = {
             model: cfg.model,
             system_instructions: tmpl.system_instructions,
             temperature: cfg.temperature,
-            change_note: 'Upgraded system prompt for GLIDE Expanded Offer, Research & Analytics',
+            change_note: 'Upgraded system prompt for GLIDE Multi-Service HVAC Growth & Configurable Offer Angles',
             created_by: 'system',
             created_at: now,
           });
@@ -10595,15 +10698,6 @@ export const db = {
     let updated = 0;
     let preservedCustom = 0;
 
-    const legacyDefaultSnippets = [
-      'GLIDE Media builds practical after-hours call answering',
-      '1. 24/7 Call Coverage & After-Hours Receptionist:',
-      'Merged Hyper-Personalized Cold Email Playbook',
-      'Subject Line Training (Synthesized from 10M+ Cold Email Data',
-      'Speak directly to operational realities of local trade owners',
-      'Objection: "We already have an office receptionist',
-    ];
-
     for (const tmpl of DEFAULT_KNOWLEDGE_ENTRIES) {
       const match = byTitle.get(tmpl.title.trim().toLowerCase());
       if (!match) {
@@ -10618,7 +10712,7 @@ export const db = {
         added += 1;
       } else if (match.content.trim() === tmpl.content.trim()) {
         continue;
-      } else if (legacyDefaultSnippets.some((snip) => match.content.includes(snip))) {
+      } else if (LEGACY_DEFAULT_KNOWLEDGE_SNIPPETS.some((snip) => match.content.includes(snip))) {
         await this.updateKnowledgeEntry(organizationId, match.id, {
           category: tmpl.category,
           content: tmpl.content,

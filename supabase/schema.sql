@@ -165,6 +165,7 @@ CREATE TABLE IF NOT EXISTS campaigns (
   auto_send BOOLEAN NOT NULL DEFAULT TRUE,
   priority INTEGER NOT NULL DEFAULT 5,
   ab_testing_guidelines TEXT NOT NULL DEFAULT '',
+  offer_strategy JSONB NOT NULL DEFAULT '{}'::jsonb,
   campaign_mode TEXT NOT NULL DEFAULT 'standard',
   archived_at TIMESTAMPTZ,
   archived_by UUID,
@@ -182,6 +183,7 @@ ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS variation_count INTEGER NOT NULL 
 ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS auto_send BOOLEAN NOT NULL DEFAULT TRUE;
 ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS priority INTEGER NOT NULL DEFAULT 5;
 ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS ab_testing_guidelines TEXT NOT NULL DEFAULT '';
+ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS offer_strategy JSONB NOT NULL DEFAULT '{}'::jsonb;
 ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS campaign_mode TEXT NOT NULL DEFAULT 'standard';
 ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS archived_at TIMESTAMPTZ;
 ALTER TABLE campaigns ADD COLUMN IF NOT EXISTS archived_by UUID;

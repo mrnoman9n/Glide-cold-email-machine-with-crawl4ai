@@ -2633,6 +2633,10 @@ async function startServer() {
           campaign_mode: campaignMode,
           target_audience: typeof body.target_audience === 'string' ? body.target_audience : undefined,
           selected_services: Array.isArray(body.selected_services) ? body.selected_services.map(String) : undefined,
+          offer_strategy:
+            body.offer_strategy && typeof body.offer_strategy === 'object' && !Array.isArray(body.offer_strategy)
+              ? (body.offer_strategy as import('./server/types.ts').CampaignOfferStrategy)
+              : undefined,
           daily_limit: body.daily_limit !== undefined ? Math.max(1, Number(body.daily_limit)) : undefined,
           sending_days: Array.isArray(body.sending_days) ? body.sending_days.map(String) : undefined,
           start_time: startTime,

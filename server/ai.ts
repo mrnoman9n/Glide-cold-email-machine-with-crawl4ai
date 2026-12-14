@@ -17,6 +17,7 @@ import type {
   AIProvider,
   BusinessIntelligenceProfile,
   Campaign,
+  CampaignOfferStrategy,
   ConfidenceBreakdown,
   EmailSequenceStep,
   EvaluationBreakdown,
@@ -25,6 +26,7 @@ import type {
   Lead,
   LeadResearch,
   LearningInsight,
+  OfferAngleType,
   OpportunityDiscovery,
   OutreachStrategyDecision,
   OutreachStrategyType,
@@ -3272,7 +3274,7 @@ async function getAgentRuntime(organizationId: string, slug: AgentSlug) {
 function compactResearchSystemInstruction(raw: string): string {
   const cleaned = raw.replace(/\s+/g, ' ').trim();
   if (estimateTokens(cleaned) <= 280) return raw.trim();
-  return `Autonomous B2B Business Intelligence Analyst. Understand each prospect's actual business model, products/services, customers, website structure, booking/sales flow, and operational bottlenecks strictly from crawled evidence. Never force-fit a single trade assumption onto unrelated industries. Separate verified facts from hypotheses, list unknowns honestly, evaluate service fit honestly (including poor fit), and choose an evidence-backed outreach strategy.`;
+  return `Autonomous B2B Business Intelligence Analyst for GLIDE (multi-service HVAC growth & automation: estimate appointments, website design/UX, online & social presence, lead capture automation, and missed-call recovery/AI receptionist). Understand each prospect's real business model, website quality, online presence, booking flow, and bottlenecks strictly from crawled evidence. AI receptionist is only one service—never force missed-call assumptions onto every lead or unrelated industries. Separate verified facts from hypotheses, evaluate service fit honestly, and pick an evidence-backed outreach strategy.`;
 }
 
 function resolveResearchTierModel(
@@ -3576,30 +3578,58 @@ function synthesizeIntelligenceLayers(input: {
         },
       ];
     } else {
-      service_matches = [
+      const hasWebsiteUxOpportunity =
+        hasStaticFormsOnly ||
+        !signals.hasViewportMeta ||
+        signals.onlinePresenceSignals.some((sig) => /outdated|static|missing|no\s+booking|slow|legacy/i.test(sig));
+      const hasSocialGap = signals.socialLinks.length === 0;
+      const hasAfterHoursGap =
+        signals.hoursSignals.some((h) => /after-hours|emergency|voicemail|closes|24\/7/i.test(h)) ||
+        (!hasStaticFormsOnly && !hasLiveChatOrBooking && Boolean(businessProfile.direct_phone));
+
+      const rawMatches: ServiceMatchItem[] = [
         {
-          service_name: '24/7 Call Coverage & Receptionist',
-          relevance:
-            signals.hoursSignals.length > 0 || businessProfile.direct_phone ? 'high' : 'medium',
+          service_name: 'Estimate Appointment Growth ($0 Upfront Tested Offer)',
+          relevance: isHomeService ? 'high' : 'medium',
+          evidence:
+            data.main_services.slice(0, 2).join(', ') ||
+            businessProfile.verified_business_name ||
+            'Active local service demand',
+          rationale:
+            'Helps generate 3–5 additional qualified estimate appointments with nothing upfront as a low-friction initial offer.',
+        },
+        {
+          service_name: 'Website Design & Estimate Conversion Improvement',
+          relevance: hasWebsiteUxOpportunity ? 'high' : 'medium',
+          evidence:
+            businessProfile.website_contact_forms.join(', ') ||
+            signals.onlinePresenceSignals[0] ||
+            'Website conversion & estimate request flow',
+          rationale:
+            'Makes it easier for local visitors to request estimates instead of bouncing off outdated or friction-heavy pages.',
+        },
+        {
+          service_name: 'Online Presence & Social Media Credibility',
+          relevance: hasSocialGap ? 'high' : 'medium',
+          evidence:
+            signals.socialLinks.length > 0
+              ? `Detected profiles: ${signals.socialLinks.join(', ')}`
+              : 'No active social media profile links detected on crawled pages',
+          rationale:
+            'Strengthens online credibility and visibility when homeowners compare local contractors.',
+        },
+        {
+          service_name: 'Missed-Call Recovery & 24/7 AI Receptionist',
+          relevance: hasAfterHoursGap ? 'high' : businessProfile.direct_phone ? 'medium' : 'low',
           evidence:
             signals.hoursSignals.join('; ') ||
-            (businessProfile.direct_phone ? `Published phone ${businessProfile.direct_phone}` : 'Inbound service inquiries'),
-          rationale: 'Captures emergency, overflow, and after-hours calls so urgent jobs do not hit voicemail.',
-        },
-        {
-          service_name: 'Instant Website Chat & Inquiry Capture',
-          relevance: hasStaticFormsOnly ? 'high' : 'medium',
-          evidence:
-            businessProfile.website_contact_forms.join(', ') || 'Website visitor conversion flow',
-          rationale: 'Converts visitors on static quote/contact forms immediately instead of waiting on callbacks.',
-        },
-        {
-          service_name: 'Automated Appointment Booking',
-          relevance: hasLiveChatOrBooking ? 'low' : 'high',
-          evidence: business_intelligence.booking_or_appointment_process,
-          rationale: 'Eliminates phone tag by booking qualified jobs/appointments directly onto the calendar.',
+            (businessProfile.direct_phone ? `Published phone ${businessProfile.direct_phone}` : 'Inbound phone intake unverified'),
+          rationale:
+            'Captures overflow or after-hours calls so urgent inquiries convert into estimate appointments instead of going to voicemail.',
         },
       ];
+      const rankWeight: Record<ServiceRelevance, number> = { high: 3, medium: 2, low: 1, none: 0 };
+      service_matches = rawMatches.sort((a, b) => rankWeight[b.relevance] - rankWeight[a.relevance]);
     }
   }
 
@@ -3622,8 +3652,10 @@ function synthesizeIntelligenceLayers(input: {
     defaultStrategyType = 'lead_response_optimization';
   } else if (isDentalOrMedical) {
     defaultStrategyType = 'appointment_conversion';
-  } else if (hasStaticFormsOnly) {
+  } else if (hasStaticFormsOnly || !signals.hasViewportMeta) {
     defaultStrategyType = 'customer_experience_improvement';
+  } else if (signals.socialLinks.length === 0) {
+    defaultStrategyType = 'business_observation';
   } else if (signals.hoursSignals.some((h) => /24\/7|emergency/i.test(h))) {
     defaultStrategyType = 'revenue_leakage_hypothesis';
   } else if (data.recommended_framework === 'B') {
@@ -4943,16 +4975,242 @@ function jaccardSimilarity(a: Set<string>, b: Set<string>): number {
   return union > 0 ? intersect / union : 0;
 }
 
+const SERVICE_AVOID_KEYWORDS: Array<{ match: RegExp; detectInCopy: RegExp; label: string }> = [
+  {
+    match: /\b(?:ai[\s-]*powered\s+receptionist|ai\s+receptionist|receptionist|24\/7\s+(?:incoming\s+)?call|answering\s+service)\b/i,
+    detectInCopy: /\b(?:ai[\s-]*powered\s+receptionist|ai\s+receptionist|virtual\s+receptionist|24\/7\s+receptionist)\b/i,
+    label: 'AI Receptionist',
+  },
+  {
+    match: /\b(?:missed[\s-]*call|after[\s-]*hours|call\s+recovery|24\/7\s+(?:incoming\s+)?call)\b/i,
+    detectInCopy: /\b(?:missed[\s-]*call|after[\s-]*hours\s+call|calls?\s+don'?t\s+stop|voicemail|overflow\s+calls?)\b/i,
+    label: 'Missed-Call Recovery / After-Hours Calls',
+  },
+  {
+    match: /\b(?:website\s+design|website\s+improvement|website\s+optimization|web\s+design|site\s+redesign)\b/i,
+    detectInCopy: /\b(?:website\s+(?:design|redesign|revamp|makeover)|rebuild\s+your\s+(?:site|website))\b/i,
+    label: 'Website Design & Improvement',
+  },
+  {
+    match: /\b(?:social\s+media|instagram|facebook|tiktok|social\s+presence)\b/i,
+    detectInCopy: /\b(?:social\s+media|instagram|facebook|tiktok|social\s+channels?|social\s+presence)\b/i,
+    label: 'Social Media Presence & Management',
+  },
+  {
+    match: /\b(?:follow[\s-]*up\s+automation|lead\s+capture\s+automation|automated\s+follow[\s-]*up)\b/i,
+    detectInCopy: /\b(?:automated\s+follow[\s-]*up|follow[\s-]*up\s+automation|automated\s+sms\s+follow[\s-]*up)\b/i,
+    label: 'Lead Follow-Up Automation',
+  },
+];
+
+function findAvoidedServiceViolation(draftLower: string, servicesToAvoid: string[]): string | null {
+  for (const avoided of servicesToAvoid) {
+    const trimmed = avoided.trim();
+    if (!trimmed) continue;
+    let matchedRule = false;
+    for (const rule of SERVICE_AVOID_KEYWORDS) {
+      if (rule.match.test(trimmed)) {
+        matchedRule = true;
+        if (rule.detectInCopy.test(draftLower)) {
+          return `Forbidden avoided service mentioned ("${trimmed}" matched ${rule.label}).`;
+        }
+      }
+    }
+    if (!matchedRule && trimmed.length >= 4 && draftLower.includes(trimmed.toLowerCase())) {
+      return `Forbidden avoided service mentioned ("${trimmed}").`;
+    }
+  }
+  return null;
+}
+
+function countDistinctServicePillarsInCopy(draftLower: string): number {
+  let count = 0;
+  if (/\b(?:3[\s–-]+5\s+(?:additional\s+)?estimate|estimate\s+appointments?|nothing\s+upfront|\$0\s+upfront)\b/i.test(draftLower)) count++;
+  if (/\b(?:website|landing\s+page|contact\s+form|site\s+speed|mobile\s+experience|request\s+an?\s+estimate\s+(?:page|flow))\b/i.test(draftLower)) count++;
+  if (/\b(?:social\s+media|online\s+presence|digital\s+presence|instagram|facebook|reviews?\s+and\s+social)\b/i.test(draftLower)) count++;
+  if (/\b(?:ai\s+receptionist|missed[\s-]*call|after[\s-]*hours\s+call|24\/7\s+(?:call|phone)|calls?\s+don'?t\s+stop)\b/i.test(draftLower)) count++;
+  if (/\b(?:follow[\s-]*up\s+automation|automated\s+follow[\s-]*up|sms\s+follow[\s-]*up)\b/i.test(draftLower)) count++;
+  return count;
+}
+
+interface ResolvedOfferContext {
+  resolvedAngle: Exclude<OfferAngleType, 'auto'>;
+  angleTitle: string;
+  angleSummary: string;
+  avoidedServices: string[];
+  emphasizedServices: string[];
+  copyGuidanceBlock: string;
+  qcGuidanceBlock: string;
+}
+
+function resolveProspectOfferContext(input: {
+  campaign: Campaign;
+  research: LeadResearch | null;
+  previousEmails: Array<{ step_number: number; subject: string; body: string; chosen_strategy?: string; angle_name?: string }>;
+  stepNumber: number;
+  isHvacOrTradePitch: boolean;
+}): ResolvedOfferContext {
+  const cfg = input.campaign.offer_strategy;
+  const configuredAngle: OfferAngleType = cfg?.offer_angle || 'auto';
+  const avoidedServices = (cfg?.services_to_avoid || []).map((s) => s.trim()).filter(Boolean);
+  const emphasizedServices = (cfg?.services_to_emphasize || []).map((s) => s.trim()).filter(Boolean);
+  const avoidedLower = avoidedServices.join(' ').toLowerCase();
+
+  const isReceptionistAvoided = /\b(?:receptionist|missed[\s-]*call|after[\s-]*hours|24\/7\s+call)\b/i.test(avoidedLower);
+  const isWebsiteAvoided = /\b(?:website|web\s+design)\b/i.test(avoidedLower);
+  const isSocialAvoided = /\b(?:social\s+media|online\s+presence)\b/i.test(avoidedLower);
+
+  const researchSignalsText = [
+    ...(input.research?.website_observations || []),
+    ...(input.research?.bottleneck_hypotheses || []),
+    ...(input.research?.opportunities || []),
+    ...(input.research?.business_profile?.online_presence_signals || []),
+    ...(input.research?.business_intelligence?.website_optimization_signals || []),
+    input.research?.business_intelligence?.social_media_presence || '',
+    input.research?.business_intelligence?.booking_or_appointment_process || '',
+    input.research?.opportunity_discovery?.top_opportunity || '',
+  ]
+    .join(' ')
+    .toLowerCase();
+
+  const hasWebsiteGap =
+    !isWebsiteAvoided &&
+    /\b(?:outdated|static\s+(?:web\s+)?form|no\s+online\s+booking|not\s+mobile|missing\s+viewport|no\s+viewport|cluttered|slow|hard\s+to\s+find|buried\s+cta|conversion\s+friction|website\s+weakness)\b/i.test(
+      researchSignalsText
+    );
+  const hasSocialOrPresenceGap =
+    !isSocialAvoided &&
+    (/\b(?:no\s+social|missing\s+social|inactive\s+social|weak\s+social|no\s+facebook|no\s+instagram|thin\s+online\s+presence)\b/i.test(
+      researchSignalsText
+    ) ||
+      (input.research?.business_profile?.social_links && input.research.business_profile.social_links.length === 0));
+  const hasCallGap =
+    !isReceptionistAvoided &&
+    /\b(?:after[\s-]*hours|missed\s+call|overflow\s+call|voicemail|emergency\s+dispatch|24\/7)\b/i.test(
+      researchSignalsText
+    );
+
+  let resolvedAngle: Exclude<OfferAngleType, 'auto'>;
+  if (configuredAngle !== 'auto') {
+    resolvedAngle = configuredAngle;
+  } else if (hasWebsiteGap) {
+    resolvedAngle = 'website_improvement';
+  } else if (hasSocialOrPresenceGap) {
+    resolvedAngle = 'online_presence';
+  } else if (hasCallGap) {
+    resolvedAngle = 'missed_call_recovery';
+  } else {
+    resolvedAngle = 'estimate_appointments';
+  }
+
+  // Respect services_to_avoid even if a preset angle conflicts
+  if (resolvedAngle === 'missed_call_recovery' && isReceptionistAvoided) {
+    resolvedAngle = 'estimate_appointments';
+  }
+
+  const angleMeta: Record<Exclude<OfferAngleType, 'auto'>, { title: string; summary: string }> = {
+    estimate_appointments: {
+      title: 'Angle A: More Estimate Appointments ($0 Upfront Tested Offer)',
+      summary:
+        'Lead with helping generate 3–5 additional estimate appointments over the next couple of days with absolutely nothing upfront (framed strictly as an offer being tested, NEVER a guarantee). Optionally include a brief, natural nod to strengthening their online presence only if relevant.',
+    },
+    online_presence: {
+      title: 'Angle B: Online Presence & Social Credibility',
+      summary:
+        'Focus on tightening their overall digital presence, social media activity/credibility, and homeowner trust online so more local buyers choose them—without pitching AI receptionists.',
+    },
+    missed_call_recovery: {
+      title: 'Angle C: Missed-Call Recovery & After-Hours Call Capture',
+      summary:
+        'Focus on capturing missed/after-hours/overflow calls and caller details (optionally using an AI-powered receptionist) so urgent jobs convert into estimates instead of going to competitors.',
+    },
+    website_improvement: {
+      title: 'Angle D: Website Improvement & Estimate Conversion',
+      summary:
+        'Highlight specific, verified website friction (or gentle usability hypotheses) and make it easier for homeowners visiting the site to request an estimate—without stuffing unrelated services.',
+    },
+    combined_growth: {
+      title: 'Angle E: Combined Business Growth (Selective)',
+      summary:
+        'Combine at most 2 complementary growth levers natural to this prospect (e.g., 3–5 upfront estimate appointments + online presence improvement, or website conversion + lead follow-up automation) without listing every service GLIDE offers.',
+    },
+  };
+
+  const primaryOfferText =
+    cfg?.primary_offer ||
+    "I'd love to help you get 3–5 additional estimate appointments over the next couple of days, with absolutely nothing upfront. Would you be open to exploring that?";
+  const secondaryOfferText = cfg?.secondary_offer || '';
+  const valuePropText =
+    cfg?.value_proposition ||
+    'GLIDE is a business growth and automation agency for HVAC businesses (estimate generation, website improvement, online/social presence, call recovery, and lead follow-up). AI receptionists are only ONE service, not GLIDE’s entire identity.';
+  const ctaStyleText = cfg?.cta_style || 'Low-pressure open question (no calendar link push)';
+  const offerNotesText = cfg?.offer_messaging || '';
+
+  const step1Prev = input.previousEmails.find((p) => p.step_number === 1) || input.previousEmails[0];
+  const continuityLine =
+    input.stepNumber >= 2 && step1Prev
+      ? `\nFOLLOW-UP CONTINUITY (STEP ${input.stepNumber} MUST STAY ALIGNED WITH STEP 1):
+- Step 1 Subject: "${step1Prev.subject}"${step1Prev.angle_name ? ` | Step 1 Angle: ${step1Prev.angle_name}` : ''}${step1Prev.chosen_strategy ? ` | Strategy: ${step1Prev.chosen_strategy}` : ''}
+- Stay anchored to Step 1's angle and core offer. Do NOT abruptly switch into pitching AI receptionists or unrelated services if Step 1 did not introduce them.`
+      : '';
+
+  const configLines = [
+    `Selected Angle Mode: ${configuredAngle === 'auto' ? `Auto-Matched -> ${angleMeta[resolvedAngle].title}` : `Configured -> ${angleMeta[resolvedAngle].title}`}`,
+    `Angle Direction: ${angleMeta[resolvedAngle].summary}`,
+    `Primary Offer (Tested Offer — NEVER a Guarantee): "${primaryOfferText}"`,
+    secondaryOfferText ? `Secondary Offer (Use ONLY if natural—do not cram): "${secondaryOfferText}"` : '',
+    emphasizedServices.length > 0 ? `Services to Emphasize: ${emphasizedServices.join(', ')}` : '',
+    avoidedServices.length > 0
+      ? `STRICTLY FORBIDDEN / SERVICES TO AVOID (NEVER MENTION): ${avoidedServices.join(', ')}`
+      : '',
+    `Main Value Proposition: ${valuePropText}`,
+    `CTA Style: ${ctaStyleText}`,
+    offerNotesText ? `Offer-Specific Messaging Notes: ${offerNotesText}` : '',
+  ]
+    .filter(Boolean)
+    .join('\n- ');
+
+  const copyGuidanceBlock = input.isHvacOrTradePitch
+    ? `\nGLIDE MULTI-SERVICE OFFER STRATEGY & ANGLE GUIDANCE:
+- ${configLines}
+- NON-CRAMMING & POSITIONING RULES:
+  * GLIDE is a multi-service HVAC growth & automation agency—NOT exclusively an AI receptionist agency.
+  * Do NOT force AI receptionists or missed-call boilerplate unless the selected angle is Missed-Call Recovery/Combined Growth AND it is NOT in Services to Avoid.
+  * Do NOT cram every service (estimates + website + social + AI receptionist + automation) into one email. Keep each variant crisp, focused, and tailored to verified research.
+  * Treat inferred website/online gaps gently as observations/hypotheses—never invent missing facts or broken pages.
+  * Always frame any 3–5 estimate offer strictly as an offer being tested—NEVER as a guaranteed result.${continuityLine}`
+    : `\nINDUSTRY-SPECIFIC DIFFERENTIATION RULE:
+- This prospect is NOT an HVAC contractor (or is marked poor fit). Do NOT force HVAC, contractor estimate-appointment, or after-hours contractor boilerplate onto their business model. Adapt positioning directly to their verified business model, sales process, and Top Discovered Opportunity.${
+        avoidedServices.length > 0 ? `\n- STRICTLY FORBIDDEN / SERVICES TO AVOID: ${avoidedServices.join(', ')}` : ''
+      }${continuityLine}`;
+
+  const qcGuidanceBlock = `CAMPAIGN OFFER STRATEGY TO AUDIT:
+- ${configLines}${continuityLine}`;
+
+  return {
+    resolvedAngle,
+    angleTitle: angleMeta[resolvedAngle].title,
+    angleSummary: angleMeta[resolvedAngle].summary,
+    avoidedServices,
+    emphasizedServices,
+    copyGuidanceBlock,
+    qcGuidanceBlock,
+  };
+}
+
 function analyzeCopyAntiGenericAndRepetition(input: {
   subject: string;
   body: string;
   prospect: StructuredProspectContext;
   research: LeadResearch | null;
+  offerStrategy?: CampaignOfferStrategy;
   recentCampaignEmails: Array<{ lead_id: string; company_name: string; subject: string; body: string; chosen_strategy?: string }>;
 }): {
   generic_risk_score: number;
   repetition_risk_score: number;
   template_swap_detected: boolean;
+  avoided_service_violation: string | null;
+  guarantee_violation: boolean;
   diagnostic_issues: string[];
 } {
   const diagnostic_issues: string[] = [];
@@ -4968,6 +5226,31 @@ function analyzeCopyAntiGenericAndRepetition(input: {
 
   let genericScore = 10;
   let templateSwap = false;
+
+  // 0. Configurable Offer Strategy checks (services_to_avoid, guarantee claims, multi-service cramming)
+  const avoidedServiceViolation = findAvoidedServiceViolation(
+    draftLower,
+    input.offerStrategy?.services_to_avoid || []
+  );
+  if (avoidedServiceViolation) {
+    genericScore = Math.max(genericScore, 85);
+    diagnostic_issues.push(avoidedServiceViolation);
+  }
+
+  const guaranteeViolation =
+    /\b(?:we\s+guarantee|guaranteed\s+(?:to\s+(?:get|book|deliver)|results?|\d+\s+estimates?)|100%\s+guaranteed|promise\s+\d+\s+estimates?)\b/i.test(
+      draftLower
+    );
+  if (guaranteeViolation) {
+    genericScore = Math.max(genericScore, 80);
+    diagnostic_issues.push('Offer framed as a guarantee; 3–5 estimate appointments must be framed strictly as a tested offer.');
+  }
+
+  const pillarCount = countDistinctServicePillarsInCopy(input.body.toLowerCase());
+  if (pillarCount >= 4) {
+    genericScore = Math.max(genericScore, 75);
+    diagnostic_issues.push(`Service cramming detected (${pillarCount} distinct service pillars stuffed into one email).`);
+  }
 
   // 1. Cross-industry template-swap detection (e.g. HVAC terms pasted onto dealership, dental, plumbing, roofing)
   const isAutomotiveLead = /\b(?:dealership|auto\s+sales|used\s+cars|new\s+inventory|test\s+drive|trade-?in|motors)\b/i.test(researchContextLower);
@@ -5087,6 +5370,8 @@ function analyzeCopyAntiGenericAndRepetition(input: {
     generic_risk_score: Math.min(100, Math.round(genericScore)),
     repetition_risk_score,
     template_swap_detected: templateSwap,
+    avoided_service_violation: avoidedServiceViolation,
+    guarantee_violation: guaranteeViolation,
     diagnostic_issues,
   };
 }
@@ -5098,7 +5383,13 @@ export async function generateAndScoreVariations(
     research: LeadResearch | null;
     campaign: Campaign;
     step: EmailSequenceStep;
-    previousEmails: Array<{ step_number: number; subject: string; body: string }>;
+    previousEmails: Array<{
+      step_number: number;
+      subject: string;
+      body: string;
+      chosen_strategy?: string;
+      angle_name?: string;
+    }>;
     previousCritique?: string;
     recentCampaignEmails?: Array<{
       lead_id: string;
@@ -5263,27 +5554,26 @@ Personalization Angles: ${input.research.personalization_angles.join(' | ')}`
           .join('\n')}`
       : '';
 
-  const offerGuidanceBlock = isHvacOrTradePitch
-    ? `\nGLIDE EXPANDED OFFER STRUCTURE (FOR HVAC / SERVICE PROSPECT — WEAVE INTO NATURAL PROSE):
-1. Personalized opening grounded in verified research (business name, location, services, website/social signals—never fabricate).
-2. Immediate-value offer: offer to help book 3-5 additional estimate appointments over the next couple of days with nothing upfront (FRAME STRICTLY AS AN OFFER, NEVER A GUARANTEE).
-3. Online presence improvements (ONLY if grounded in verified website/social signals above): mention how tightening their website conversion flow and/or social credibility helps capture more local estimate demand.
-4. After-hours call recovery & 24/7 AI receptionist: highlight that "the calls don't stop just because the business closes for the day" — capturing missed & after-hours calls so potential customers never fall through the cracks.
-5. Low-pressure CTA question ("Would you be open to seeing how this could work for [Company]?", "Open to a quick look?").`
-    : `\nINDUSTRY-SPECIFIC DIFFERENTIATION RULE:
-- This prospect is NOT an HVAC contractor (or is marked poor fit). Do NOT force HVAC, estimate-appointment, or after-hours contractor boilerplate onto their business model. Adapt the positioning directly to their verified business model, sales process, and Top Discovered Opportunity.`;
+  const offerCtx = resolveProspectOfferContext({
+    campaign: input.campaign,
+    research: input.research,
+    previousEmails: input.previousEmails,
+    stepNumber: input.step.step_number,
+    isHvacOrTradePitch,
+  });
+  const offerGuidanceBlock = offerCtx.copyGuidanceBlock;
 
   const copyPrompt = `${variationSpecs}
 
 DECISION HIERARCHY (STRICT PRIORITY ORDER — NEVER VIOLATE HIGHER LEVELS FOR LOWER ONES):
 1. LEGAL & COMPLIANCE REQUIREMENTS: Follow CAN-SPAM, UK GDPR, and PECR. Never use deceptive headers or fake "Re:" on Step 1. Respect opt-out boundaries.
-2. GLOBAL SYSTEM SAFETY RULES: NEVER invent case studies, client names, fake customer results, guarantees (even when presenting an offer like 3-5 estimate appointments with nothing upfront, frame strictly as an offer, NEVER a guarantee), revenue promises, employee counts, or unverified website claims. Never mention Crawl4AI, Semrush, scrapers, or internal AI tools.
+2. GLOBAL SYSTEM SAFETY RULES: NEVER invent case studies, client names, fake customer results, guarantees (even when presenting an offer like 3–5 additional estimate appointments with nothing upfront, frame strictly as a tested offer, NEVER a guarantee), revenue promises, employee counts, or unverified website claims. Never mention Crawl4AI, Semrush, scrapers, or internal AI tools.
 3. EXPLICIT USER OUTREACH GUIDELINES & KNOWLEDGE BASE (AUTHORITATIVE):
 ${kbBlock}
-4. CAMPAIGN-SPECIFIC INSTRUCTIONS:
+4. CAMPAIGN-SPECIFIC INSTRUCTIONS & OFFER STRATEGY:
 - Campaign: ${input.campaign.name}
 - Target Audience: ${input.campaign.target_audience}
-- Services to highlight: ${input.campaign.selected_services.join(', ')}
+- Available Services Enabled for Campaign: ${input.campaign.selected_services.join(', ')}
 - A/B Testing Mode: ${input.campaign.ab_testing_mode}
 - A/B Testing Guidelines: ${input.campaign.ab_testing_guidelines || 'Optimize for genuine, relevant replies and clear differentiation across variants.'}
 - Step ${input.step.step_number} Subject Guidance: ${input.step.subject_guidance}
@@ -5297,7 +5587,12 @@ ${researchIntelligenceBlock}
 Previous Emails In Thread:
 ${
   input.previousEmails.length > 0
-    ? input.previousEmails.map((p) => `Step ${p.step_number} Subject: ${p.subject}\nBody:\n${p.body}`).join('\n---\n')
+    ? input.previousEmails
+        .map(
+          (p) =>
+            `Step ${p.step_number} Subject: ${p.subject}${p.angle_name ? ` | Angle: ${p.angle_name}` : ''}${p.chosen_strategy ? ` | Strategy: ${p.chosen_strategy}` : ''}\nBody:\n${p.body}`
+        )
+        .join('\n---\n')
     : 'None (initial email).'
 }${antiRepetitionBlock}
 Auto-Learned Insights:
@@ -5311,9 +5606,9 @@ ${
 }
 
 Formatting & Tone Constraints:
-- ${prospect.has_first_name ? `Open EVERY variant body with "Hi ${prospect.first_name}," then ` : 'Start by '}showing genuine understanding of THIS specific business model (no HVAC/plumbing template swapping onto unrelated industries), highlight a concrete opportunity or drop-off grounded in evidence, and offer a natural, low-pressure next step.
-- Plain prose paragraphs only (55-120 words for A/B to cover personalized opening + offer + online presence/after-hours where relevant + CTA; under 65 words for C). No HTML tags, no bullet lists, no fabricated metrics/case studies, and never frame outcomes as a guarantee.
-- Subject lines 30-50 chars max, mobile-safe, Body Line 1 must connect immediately to the subject.`;
+- ${prospect.has_first_name ? `Open EVERY variant body with "Hi ${prospect.first_name}," then ` : 'Start by '}showing genuine understanding of THIS specific business model (no HVAC/plumbing template swapping onto unrelated industries), highlight a concrete opportunity or observation grounded in evidence, and offer a natural, low-pressure next step.
+- Plain prose paragraphs only (55–120 words for A/B focused cleanly on the selected angle and prospect observation—never cramming every service into one email or forcing AI receptionist when irrelevant/excluded; under 65 words for C). No HTML tags, no bullet lists, no fabricated metrics/case studies, and never frame outcomes as a guarantee.
+- Subject lines 30–50 chars max, mobile-safe, Body Line 1 must connect immediately to the subject.`;
 
   // Pre-send software check #2: Confirm stored first_name was passed to the generation model prompt
   const firstNamePassedToModel = prospect.has_first_name ? copyPrompt.includes(prospect.first_name) : false;
@@ -5478,6 +5773,7 @@ DECISION HIERARCHY TO ENFORCE:
 3. User Knowledge Base & Brand Guidelines (CRITICAL — reject or mark compliance_passed=false if forbidden words/phrases or explicit KB rules are violated):
 ${kbBlock}
 4. Campaign instructions (${input.campaign.name} | min threshold=${input.campaign.min_quality_score}/100 | active strategy=${activeStrategy} | guidelines: ${input.campaign.ab_testing_guidelines || 'none'}).
+${offerCtx.qcGuidanceBlock}
 5. Verified Prospect Business Intelligence:
 - Business Model: ${bi?.business_model || input.research?.company_overview || 'Unknown'}
 - Top Opportunity: ${od?.top_opportunity || input.research?.opportunities.join(' | ') || 'Unverified'}
@@ -5490,7 +5786,7 @@ ${learnedRulesBlock}${antiRepetitionBlock}
 
 SCORING RUBRIC (each 0-100):
 - personalization, research_accuracy, relevance, natural_language, subject_quality, clarity, value_proposition, cta_quality, spam_risk_safety (100 = zero spam risk), compliance (100 = fully compliant), evidence_accuracy (100 = zero fabricated numbers/claims), opportunity_relevance (100 = fits actual business model, zero wrong-industry template swaps), opening_quality, generic_risk_score (0 = deeply specific, 100 = generic template), repetition_risk_score (0 = unique, 100 = repeats prior campaign emails).
-Penalize heavily (<60) if email swaps an unrelated industry template (e.g. HVAC terms on a dealership) or repeats recent campaign phrasing. Set compliance_passed=false if ANY Level 1/2/3 rule or fabricated fact is violated.
+Penalize heavily (<60) if email swaps an unrelated industry template (e.g. HVAC terms on a dealership), forces AI receptionist when irrelevant or excluded, crams 4+ services into one email, breaks Step 1 angle continuity on follow-ups, or repeats recent campaign phrasing. Set compliance_passed=false if ANY Level 1/2/3 rule, Services to Avoid exclusion, non-guarantee offer rule, or fabricated fact is violated.
 
 VARIATIONS TO EVALUATE:
 ${rawVars
@@ -5619,7 +5915,7 @@ ${v.body}`
     const chosenStrategy = (v.chosen_strategy || activeStrategy || 'business_observation').trim();
     const ev = evalMap.get(idx);
     let overallScore = clamp(ev?.score, 80);
-    const compliancePassed = ev?.compliance_passed !== false;
+    let compliancePassed = ev?.compliance_passed !== false;
     const bd = ev?.breakdown || {};
     const issues = Array.isArray(ev?.issues) ? ev!.issues.map(String) : [];
 
@@ -5645,6 +5941,7 @@ ${v.body}`
       body: v.body,
       prospect,
       research: input.research,
+      offerStrategy: input.campaign.offer_strategy,
       recentCampaignEmails,
     });
 
@@ -5661,6 +5958,11 @@ ${v.body}`
       if (!issues.includes(dIssue)) issues.push(dIssue);
     }
 
+    if (!isLegacyStaticMock && (antiCheck.avoided_service_violation || antiCheck.guarantee_violation)) {
+      compliancePassed = false;
+      overallScore = Math.min(overallScore, 40);
+    }
+
     let pivotPenaltyNote = '';
     if (!isLegacyStaticMock && (antiCheck.template_swap_detected || genericRiskScore >= 70 || repetitionRiskScore >= 70)) {
       overallScore = Math.min(overallScore, 55);
@@ -5669,7 +5971,7 @@ ${v.body}`
           (Math.max(0, STRATEGY_ROTATION_ORDER.indexOf(chosenStrategy as OutreachStrategyType)) + 1) %
             STRATEGY_ROTATION_ORDER.length
         ];
-      pivotPenaltyNote = `STRATEGY PIVOT REQUIRED: Draft flagged for ${antiCheck.template_swap_detected ? 'template swap mismatch' : repetitionRiskScore >= 70 ? `campaign repetition (${repetitionRiskScore}%)` : `generic phrasing (${genericRiskScore}%)`}; pivot away from "${chosenStrategy}" toward "${nextPivot}" using concrete verified facts.`;
+      pivotPenaltyNote = `STRATEGY PIVOT REQUIRED: Draft flagged for ${antiCheck.avoided_service_violation ? 'excluded service leak' : antiCheck.guarantee_violation ? 'guarantee claim' : antiCheck.template_swap_detected ? 'template swap mismatch' : repetitionRiskScore >= 70 ? `campaign repetition (${repetitionRiskScore}%)` : `generic phrasing (${genericRiskScore}%)`}; pivot away from "${chosenStrategy}" toward "${nextPivot}" using concrete verified facts.`;
       if (!issues.includes(pivotPenaltyNote)) {
         issues.push(pivotPenaltyNote);
       }

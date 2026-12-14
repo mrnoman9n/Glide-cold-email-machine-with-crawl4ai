@@ -379,12 +379,32 @@ export interface SentEmailSnapshot {
   message_id: string;
 }
 
+export type OfferAngleType =
+  | 'auto'
+  | 'estimate_appointments'
+  | 'online_presence'
+  | 'missed_call_recovery'
+  | 'website_improvement'
+  | 'combined_growth';
+
+export interface CampaignOfferStrategy {
+  offer_angle: OfferAngleType;
+  primary_offer: string;
+  secondary_offer: string;
+  services_to_emphasize: string[];
+  services_to_avoid: string[];
+  value_proposition: string;
+  cta_style: string;
+  offer_messaging: string;
+}
+
 export interface Campaign {
   id: string;
   name: string;
   status: 'draft' | 'active' | 'paused' | 'completed' | 'stopped';
   target_audience: string;
   selected_services: string[];
+  offer_strategy?: CampaignOfferStrategy;
   daily_limit: number;
   sending_days: string[];
   start_time: string;

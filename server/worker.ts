@@ -316,7 +316,13 @@ export async function generateStepForCampaignLead(
     attention_reason: '',
   });
 
-  const previousEmails: Array<{ step_number: number; subject: string; body: string }> = [];
+  const previousEmails: Array<{
+    step_number: number;
+    subject: string;
+    body: string;
+    chosen_strategy?: string;
+    angle_name?: string;
+  }> = [];
   for (let s = 1; s < stepNumber; s++) {
     const selectedPrev = existingVars.find((v) => v.step_number === s && v.is_selected);
     if (selectedPrev) {
@@ -324,6 +330,8 @@ export async function generateStepForCampaignLead(
         step_number: s,
         subject: selectedPrev.subject,
         body: selectedPrev.body,
+        chosen_strategy: selectedPrev.chosen_strategy,
+        angle_name: selectedPrev.angle_name,
       });
     }
   }

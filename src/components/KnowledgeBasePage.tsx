@@ -203,14 +203,14 @@ export function KnowledgeBasePage() {
         </div>
       </div>
 
-      {/* Expanded GLIDE Offer Positioning Summary */}
+      {/* GLIDE Multi-Service HVAC Growth Positioning Summary */}
       <div className="bg-[#0B101E] border border-blue-500/30 rounded-lg p-4 space-y-2 text-xs">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className="font-semibold text-white">GLIDE Expanded Positioning (HVAC Growth + Online Presence + 24/7 Call Recovery)</span>
+          <span className="font-semibold text-white">GLIDE Multi-Service Positioning (HVAC Business Growth &amp; Automation)</span>
           <span className="text-[11px] text-blue-300 font-mono">Non-destructive sync preserves custom edits</span>
         </div>
         <p className="text-slate-300 leading-relaxed">
-          We help HVAC businesses capture more opportunities, book more estimates (offering 3–5 additional estimate appointments over the next couple of days with nothing upfront — never framed as a guarantee), strengthen their website &amp; social media presence, and ensure calls never fall through the cracks after hours.
+          GLIDE is a business growth and automation agency for HVAC businesses offering estimate appointment generation (testing 3–5 additional estimate appointments with nothing upfront — never framed as a guarantee), website design &amp; improvement, online &amp; social media presence, AI-powered receptionists, missed-call recovery, and lead follow-up automation. Each email selects the best-fit angle without forcing AI receptionists or every service into every message.
         </p>
       </div>
 

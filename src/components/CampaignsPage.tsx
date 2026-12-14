@@ -40,6 +40,7 @@ import type {
   CampaignDetailedAnalytics,
   CampaignLeadDetail,
   CampaignMetrics,
+  CampaignOfferStrategy,
   EmailSequenceStep,
   EmailVariation,
   Lead,
@@ -62,6 +63,7 @@ import {
   WEEKDAYS,
 } from './campaigns/CreateCampaignModal.tsx';
 import { DeleteCampaignModal } from './campaigns/DeleteCampaignModal.tsx';
+import { DEFAULT_CAMPAIGN_OFFER_STRATEGY, OfferStrategyFields } from './campaigns/OfferStrategyFields.tsx';
 
 interface CampaignsPageProps {
   refreshSignal: number;
@@ -223,6 +225,11 @@ export function CampaignsPage({ refreshSignal }: CampaignsPageProps) {
   const [editName, setEditName] = useState('');
   const [editAudience, setEditAudience] = useState('');
   const [editServices, setEditServices] = useState<string[]>([]);
+  const [editOfferStrategy, setEditOfferStrategy] = useState<CampaignOfferStrategy>({
+    ...DEFAULT_CAMPAIGN_OFFER_STRATEGY,
+    services_to_emphasize: [],
+    services_to_avoid: [],
+  });
   const [editDailyLimit, setEditDailyLimit] = useState(50);
   const [editTimezone, setEditTimezone] = useState('America/New_York');
   const [editStartTime, setEditStartTime] = useState('08:30');
@@ -554,6 +561,16 @@ export function CampaignsPage({ refreshSignal }: CampaignsPageProps) {
     setEditName(c.name);
     setEditAudience(c.target_audience || '');
     setEditServices(c.selected_services || []);
+    setEditOfferStrategy({
+      offer_angle: c.offer_strategy?.offer_angle || 'auto',
+      primary_offer: c.offer_strategy?.primary_offer || '',
+      secondary_offer: c.offer_strategy?.secondary_offer || '',
+      services_to_emphasize: c.offer_strategy?.services_to_emphasize || [],
+      services_to_avoid: c.offer_strategy?.services_to_avoid || [],
+      value_proposition: c.offer_strategy?.value_proposition || '',
+      cta_style: c.offer_strategy?.cta_style || '',
+      offer_messaging: c.offer_strategy?.offer_messaging || '',
+    });
     setEditDailyLimit(c.daily_limit || 50);
     setEditTimezone(c.timezone || 'America/New_York');
     setEditStartTime(normalizeTime24h(c.start_time, '08:30'));
@@ -583,6 +600,7 @@ export function CampaignsPage({ refreshSignal }: CampaignsPageProps) {
           name: editName.trim(),
           target_audience: editAudience,
           selected_services: editServices,
+          offer_strategy: editOfferStrategy,
           daily_limit: editDailyLimit,
           timezone: editTimezone,
           start_time: editStartTime,
@@ -2508,7 +2526,7 @@ export function CampaignsPage({ refreshSignal }: CampaignsPageProps) {
             </div>
 
             <div>
-              <label className="block text-slate-400 mb-1.5">Services to Pitch</label>
+              <label className="block text-slate-400 mb-1.5">Available GLIDE Services</label>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                 {GLIDE_SERVICES.map((svc) => (
                   <label key={svc} className="flex items-center gap-2 text-slate-300 cursor-pointer">
@@ -2526,6 +2544,12 @@ export function CampaignsPage({ refreshSignal }: CampaignsPageProps) {
                 ))}
               </div>
             </div>
+
+            <OfferStrategyFields
+              value={editOfferStrategy}
+              onChange={setEditOfferStrategy}
+              serviceOptions={GLIDE_SERVICES}
+            />
 
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
               <div>

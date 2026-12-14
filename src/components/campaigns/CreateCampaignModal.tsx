@@ -1,15 +1,18 @@
 import React, { useEffect, useState } from 'react';
 import { Rocket, Settings2, X, Zap } from 'lucide-react';
-import type { LeadListWithStats, SafeMailbox } from '../../types.ts';
+import type { CampaignOfferStrategy, LeadListWithStats, SafeMailbox } from '../../types.ts';
 import { TimePicker12h } from '../TimePicker12h.tsx';
+import { DEFAULT_CAMPAIGN_OFFER_STRATEGY, OfferStrategyFields } from './OfferStrategyFields.tsx';
 
 export const GLIDE_SERVICES = [
   'Estimate Appointment Generation (3–5 Estimates, $0 Upfront)',
-  '24/7 AI Receptionist & After-Hours Call Recovery',
-  'Website Optimization & Conversion',
-  'Social Media Presence & Credibility',
-  'Automated Appointment Booking',
-  'Lead Follow-up Automation',
+  'Website Design & Improvement',
+  'Online Presence & Local Credibility',
+  'Social Media Presence & Management',
+  'AI-Powered Receptionist',
+  '24/7 Incoming Call Handling',
+  'Missed-Call Recovery',
+  'Lead Capture & Follow-Up Automation',
 ];
 
 export const WEEKDAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
@@ -33,6 +36,7 @@ export interface CreateCampaignSubmitPayload {
   status: 'draft' | 'active';
   target_audience: string;
   selected_services: string[];
+  offer_strategy: CampaignOfferStrategy;
   daily_limit: number;
   timezone: string;
   start_time: string;
@@ -70,13 +74,19 @@ export function CreateCampaignModal({
 }: CreateCampaignModalProps) {
   const [mode, setMode] = useState<'fast' | 'standard'>(initialMode);
   const [name, setName] = useState(initialMode === 'fast' ? `Fast Campaign ${new Date().toLocaleDateString()}` : '');
-  const [audience, setAudience] = useState('Local HVAC, Plumbing, Roofing & Electrical owners');
+  const [audience, setAudience] = useState('Local HVAC & home-service business owners');
   const [services, setServices] = useState<string[]>([
     'Estimate Appointment Generation (3–5 Estimates, $0 Upfront)',
-    '24/7 AI Receptionist & After-Hours Call Recovery',
-    'Website Optimization & Conversion',
-    'Social Media Presence & Credibility',
+    'Website Design & Improvement',
+    'Online Presence & Local Credibility',
+    'Social Media Presence & Management',
+    'Lead Capture & Follow-Up Automation',
   ]);
+  const [offerStrategy, setOfferStrategy] = useState<CampaignOfferStrategy>(() => ({
+    ...DEFAULT_CAMPAIGN_OFFER_STRATEGY,
+    services_to_emphasize: [],
+    services_to_avoid: [],
+  }));
   const [dailyLimit, setDailyLimit] = useState(50);
   const [timezone, setTimezone] = useState('America/New_York');
   const [startTime, setStartTime] = useState('08:30');
@@ -129,6 +139,7 @@ export function CreateCampaignModal({
       status: launchNow ? 'active' : 'draft',
       target_audience: audience,
       selected_services: services,
+      offer_strategy: offerStrategy,
       daily_limit: dailyLimit,
       timezone,
       start_time: startTime,
@@ -199,7 +210,7 @@ export function CreateCampaignModal({
                 required
                 value={name}
                 onChange={(e) => setName(e.target.value)}
-                placeholder={mode === 'fast' ? 'Fast Campaign — Local HVAC' : 'US HVAC After-Hours AI Receptionist'}
+                placeholder={mode === 'fast' ? 'Fast Campaign — Local HVAC' : 'US HVAC Estimate Growth & Online Presence'}
                 className="w-full bg-[#060913] border border-slate-800 rounded-lg px-3 py-2 text-white"
               />
             </div>
@@ -232,7 +243,7 @@ export function CreateCampaignModal({
           )}
 
           <div>
-            <label className="block text-slate-400 mb-1.5">Services to Pitch</label>
+            <label className="block text-slate-400 mb-1.5">Available GLIDE Services</label>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
               {GLIDE_SERVICES.map((svc) => (
                 <label key={svc} className="flex items-center gap-2 text-slate-300 cursor-pointer">
@@ -250,6 +261,12 @@ export function CreateCampaignModal({
               ))}
             </div>
           </div>
+
+          <OfferStrategyFields
+            value={offerStrategy}
+            onChange={setOfferStrategy}
+            serviceOptions={GLIDE_SERVICES}
+          />
 
           <div className="grid grid-cols-2 sm:grid-cols-4 gap-3">
             <div>
