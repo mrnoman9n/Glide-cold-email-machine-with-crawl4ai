@@ -1,5 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { BookOpen, Plus, RefreshCw, Search, Trash2, Upload, X } from 'lucide-react';
+import { BookOpen, Plus, RefreshCw, Search, Sparkles, Trash2, Upload, X } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
 import type { KnowledgeEntry } from '../types.ts';
 
@@ -28,6 +28,7 @@ export function KnowledgeBasePage() {
   const [searchQuery, setSearchQuery] = useState('');
   const [searchResults, setSearchResults] = useState<Array<{ chunk_text: string; similarity: number }>>([]);
   const [searching, setSearching] = useState(false);
+  const [syncingOffer, setSyncingOffer] = useState(false);
   const [banner, setBanner] = useState<string | null>(null);
 
   const load = async () => {
@@ -142,6 +143,27 @@ export function KnowledgeBasePage() {
     }
   };
 
+  const handleSyncGlideOffer = async () => {
+    setSyncingOffer(true);
+    setBanner(null);
+    try {
+      const res = await apiFetch<{
+        added: number;
+        updated: number;
+        preservedCustom: number;
+        entries: KnowledgeEntry[];
+      }>('/api/knowledge/apply-glide-offer', { method: 'POST' });
+      setEntries(res.entries || []);
+      setBanner(
+        `GLIDE Offer Playbooks synced: ${res.added} added, ${res.updated} updated, ${res.preservedCustom} custom entry(ies) preserved.`
+      );
+    } catch (err) {
+      setBanner(err instanceof Error ? err.message : 'Failed to sync GLIDE offer playbooks.');
+    } finally {
+      setSyncingOffer(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
@@ -151,7 +173,16 @@ export function KnowledgeBasePage() {
             GLIDE Media offers, value propositions, objection handling, and case studies retrieved semantically before writing emails.
           </p>
         </div>
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3">
+          <button
+            type="button"
+            disabled={syncingOffer}
+            onClick={handleSyncGlideOffer}
+            className="px-3.5 py-2 text-xs font-medium bg-[#0F1629] hover:bg-slate-800 border border-blue-500/40 disabled:opacity-50 text-blue-300 rounded-lg flex items-center gap-2 whitespace-nowrap"
+          >
+            <Sparkles className="w-3.5 h-3.5 text-blue-400" />
+            <span>{syncingOffer ? 'Syncing Playbooks...' : 'Sync Updated GLIDE Offer Playbooks'}</span>
+          </button>
           <label className="px-3.5 py-2 text-xs font-medium bg-[#0F1629] hover:bg-slate-800 border border-slate-700/80 text-slate-200 rounded-lg flex items-center gap-2 cursor-pointer whitespace-nowrap">
             <Upload className="w-3.5 h-3.5" />
             <span>Upload .txt / .md</span>
@@ -170,6 +201,17 @@ export function KnowledgeBasePage() {
             <span>Add Knowledge</span>
           </button>
         </div>
+      </div>
+
+      {/* Expanded GLIDE Offer Positioning Summary */}
+      <div className="bg-[#0B101E] border border-blue-500/30 rounded-lg p-4 space-y-2 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <span className="font-semibold text-white">GLIDE Expanded Positioning (HVAC Growth + Online Presence + 24/7 Call Recovery)</span>
+          <span className="text-[11px] text-blue-300 font-mono">Non-destructive sync preserves custom edits</span>
+        </div>
+        <p className="text-slate-300 leading-relaxed">
+          We help HVAC businesses capture more opportunities, book more estimates (offering 3–5 additional estimate appointments over the next couple of days with nothing upfront — never framed as a guarantee), strengthen their website &amp; social media presence, and ensure calls never fall through the cracks after hours.
+        </p>
       </div>
 
       {banner && (

@@ -12,9 +12,12 @@ import type {
   AgentSlug,
   AIAgent,
   AIProvider,
+  AnalyticsDateRangeInfo,
   ApplicationSettings,
   BackgroundJob,
+  BusinessIntelligenceProfile,
   Campaign,
+  CampaignDetailedAnalytics,
   CampaignLead,
   CampaignMetrics,
   CampaignSummaryItem,
@@ -22,6 +25,7 @@ import type {
   Conversation,
   CrawlCacheEntry,
   EmailEvent,
+  EmailEventType,
   EmailHistoryItem,
   EmailSequenceStep,
   EmailVariation,
@@ -38,11 +42,14 @@ import type {
   LeadListMember,
   LeadListWithStats,
   LeadResearch,
+  LeadTimelineItem,
   LearningInsight,
   Mailbox,
   Message,
   NotificationRecord,
+  OpportunityDiscovery,
   Organization,
+  OutreachStrategyDecision,
   PaginatedCampaignLeadsResponse,
   PaginatedCampaignQueueResponse,
   PaginatedCampaignsResponse,
@@ -53,9 +60,13 @@ import type {
   ResearchDepth,
   ResearchJob,
   ResearchJobStatus,
+  ResearchSufficiency,
   ScheduledEmail,
   SentEmailSnapshot,
+  ServiceFitSummary,
+  ServiceMatchItem,
   SuppressionRecord,
+  TrackedLink,
   UsageAgentSlug,
   User,
   VariantCode,
@@ -111,6 +122,7 @@ CREATE TABLE IF NOT EXISTS leads (
   last_name TEXT NOT NULL DEFAULT '',
   email TEXT NOT NULL,
   company_name TEXT NOT NULL DEFAULT '',
+  job_title TEXT NOT NULL DEFAULT '',
   website TEXT NOT NULL DEFAULT '',
   industry TEXT NOT NULL DEFAULT '',
   location TEXT NOT NULL DEFAULT '',
@@ -298,7 +310,23 @@ CREATE TABLE IF NOT EXISTS email_events (
   lead_id TEXT,
   mailbox_id TEXT,
   event_type TEXT NOT NULL,
+  email_step INTEGER,
+  is_unique INTEGER NOT NULL DEFAULT 0,
+  is_automated INTEGER NOT NULL DEFAULT 0,
+  idempotency_key TEXT,
+  occurred_at TEXT,
   metadata TEXT NOT NULL DEFAULT '{}',
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS tracked_links (
+  id TEXT PRIMARY KEY,
+  organization_id TEXT NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  scheduled_email_id TEXT NOT NULL REFERENCES scheduled_emails(id) ON DELETE CASCADE,
+  campaign_id TEXT,
+  lead_id TEXT,
+  token_hash TEXT NOT NULL UNIQUE,
+  destination_url TEXT NOT NULL,
   created_at TEXT NOT NULL
 );
 
@@ -671,6 +699,7 @@ ensureColumn('scheduled_emails', 'quality_score', 'quality_score INTEGER NOT NUL
 ensureColumn('scheduled_emails', 'selection_reason', "selection_reason TEXT NOT NULL DEFAULT ''");
 ensureColumn('scheduled_emails', 'sent_snapshot', 'sent_snapshot TEXT');
 ensureColumn('leads', 'tags', "tags TEXT NOT NULL DEFAULT '[]'");
+ensureColumn('leads', 'job_title', "job_title TEXT NOT NULL DEFAULT ''");
 ensureColumn('leads', 'research_version', 'research_version INTEGER NOT NULL DEFAULT 1');
 ensureColumn('leads', 'research_error', "research_error TEXT NOT NULL DEFAULT ''");
 ensureColumn('leads', 'last_researched_at', 'last_researched_at TEXT');
@@ -701,6 +730,22 @@ ensureColumn('research_jobs', 'crawl_status', "crawl_status TEXT NOT NULL DEFAUL
 ensureColumn('research_jobs', 'crawl_error', "crawl_error TEXT NOT NULL DEFAULT ''");
 ensureColumn('research_jobs', 'context_budget_override', 'context_budget_override INTEGER');
 ensureColumn('research_jobs', 'cached_crawl_json', "cached_crawl_json TEXT NOT NULL DEFAULT ''");
+ensureColumn('lead_research', 'business_intelligence', 'business_intelligence TEXT');
+ensureColumn('lead_research', 'opportunity_discovery', 'opportunity_discovery TEXT');
+ensureColumn('lead_research', 'service_matches', "service_matches TEXT NOT NULL DEFAULT '[]'");
+ensureColumn('lead_research', 'service_fit_summary', 'service_fit_summary TEXT');
+ensureColumn('lead_research', 'outreach_strategy', 'outreach_strategy TEXT');
+ensureColumn('lead_research', 'research_sufficiency', 'research_sufficiency TEXT');
+ensureColumn('email_variations', 'chosen_strategy', "chosen_strategy TEXT NOT NULL DEFAULT ''");
+ensureColumn('email_events', 'email_step', 'email_step INTEGER');
+ensureColumn('email_events', 'is_unique', 'is_unique INTEGER NOT NULL DEFAULT 0');
+ensureColumn('email_events', 'is_automated', 'is_automated INTEGER NOT NULL DEFAULT 0');
+ensureColumn('email_events', 'idempotency_key', 'idempotency_key TEXT');
+ensureColumn('email_events', 'occurred_at', 'occurred_at TEXT');
+ensureColumn('conversations', 'scheduled_email_id', 'scheduled_email_id TEXT');
+ensureColumn('conversations', 'meeting_booked', 'meeting_booked INTEGER NOT NULL DEFAULT 0');
+ensureColumn('conversations', 'meeting_booked_at', 'meeting_booked_at TEXT');
+ensureColumn('conversations', 'meeting_notes', "meeting_notes TEXT NOT NULL DEFAULT ''");
 
 sqlite.exec(`
 CREATE INDEX IF NOT EXISTS idx_leads_org_created ON leads (organization_id, created_at DESC);
@@ -719,9 +764,14 @@ CREATE INDEX IF NOT EXISTS idx_scheduled_emails_org_camp_status ON scheduled_ema
 CREATE INDEX IF NOT EXISTS idx_scheduled_emails_org_camp_step ON scheduled_emails (organization_id, campaign_id, campaign_lead_id, step_number, status);
 CREATE INDEX IF NOT EXISTS idx_scheduled_emails_org_camplead ON scheduled_emails (organization_id, campaign_lead_id, step_number, status);
 CREATE INDEX IF NOT EXISTS idx_scheduled_emails_org_lead_approval ON scheduled_emails (organization_id, lead_id, status, approval_status);
+CREATE INDEX IF NOT EXISTS idx_scheduled_emails_msgid ON scheduled_emails (organization_id, message_id);
 CREATE INDEX IF NOT EXISTS idx_email_variations_org_camplead ON email_variations (organization_id, campaign_lead_id);
 CREATE INDEX IF NOT EXISTS idx_email_variations_org_camplead_step ON email_variations (organization_id, campaign_lead_id, step_number);
 CREATE INDEX IF NOT EXISTS idx_email_events_org_type ON email_events (organization_id, event_type, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_email_events_org_sched ON email_events (organization_id, scheduled_email_id, event_type);
+CREATE INDEX IF NOT EXISTS idx_email_events_org_lead ON email_events (organization_id, lead_id, created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_email_events_idempotency ON email_events (organization_id, idempotency_key) WHERE idempotency_key IS NOT NULL AND idempotency_key != '';
+CREATE INDEX IF NOT EXISTS idx_tracked_links_org_sched ON tracked_links (organization_id, scheduled_email_id);
 CREATE INDEX IF NOT EXISTS idx_conversations_org_camp ON conversations (organization_id, campaign_id);
 CREATE INDEX IF NOT EXISTS idx_messages_org_conv ON messages (organization_id, conversation_id, received_at ASC);
 CREATE INDEX IF NOT EXISTS idx_activity_logs_org_entity ON activity_logs (organization_id, entity_id, created_at DESC);
@@ -781,6 +831,99 @@ function ensureMissingOrganizationDefaultsForSqlite(): void {
 }
 
 ensureMissingOrganizationDefaultsForSqlite();
+
+function isLegacyUneditedV1Prompt(slug: AgentSlug, instructions: string): boolean {
+  const s = instructions || '';
+  switch (slug) {
+    case 'research':
+      return (
+        s.includes('GLIDE AI Prospect Research & Bottleneck Analyst') ||
+        s.includes('Autonomous B2B Business Intelligence Analyst for GLIDE Media')
+      );
+    case 'copywriter':
+      return (
+        s.includes('serving US & UK local home-service businesses: HVAC, plumbing, roofing, electrical') ||
+        s.includes('driven by autonomous business intelligence') ||
+        s.includes('1. Personal Opening: Always open with a personalized greeting') ||
+        s.includes('CONTRACTOR LANGUAGE RULE (when targeting traditional local trades')
+      );
+    case 'quality_control':
+      return (
+        s.includes('1. Problem-first, owner-to-owner tone & zero fabrication') ||
+        s.includes('1. Business-specific intelligence & zero fabrication')
+      );
+    case 'reply_classifier':
+      return s.includes('Classify the incoming email reply into EXACTLY ONE of these categories') ||
+        s.includes('Classify the incoming email message into EXACTLY ONE of these categories');
+    case 'optimizer':
+      return (
+        s.includes('Analyze real database analytics (A/B variant performance') ||
+        s.includes('ANALYTICS INTEGRITY RULES:')
+      );
+    default:
+      return false;
+  }
+}
+
+function upgradeLegacyDefaultAgentPromptsForSqlite(): void {
+  const now = new Date().toISOString();
+  const rows = sqlite
+    .prepare(
+      `SELECT a.id AS agent_id, a.organization_id, a.slug, a.description, c.active_version, c.system_instructions, c.model, c.temperature
+       FROM ai_agents a
+       JOIN agent_configurations c ON c.agent_id = a.id
+       WHERE c.active_version IN (1, 2)`
+    )
+    .all() as Array<{
+    agent_id: string;
+    organization_id: string;
+    slug: AgentSlug;
+    description: string;
+    active_version: number;
+    system_instructions: string;
+    model: string;
+    temperature: number;
+  }>;
+
+  for (const row of rows) {
+    const tmpl = DEFAULT_AGENTS.find((t) => t.slug === row.slug);
+    if (!tmpl) continue;
+    if (row.system_instructions === tmpl.system_instructions) continue;
+    if (!isLegacyUneditedV1Prompt(row.slug, row.system_instructions)) continue;
+
+    // Preserve any prompt where the user manually saved a custom edit in AI Agent Studio
+    const latestVer = sqlite
+      .prepare('SELECT created_by FROM prompt_versions WHERE agent_id = ? AND version_number = ? LIMIT 1')
+      .get(row.agent_id, row.active_version) as { created_by?: string } | undefined;
+    if (latestVer?.created_by && latestVer.created_by !== 'system') continue;
+
+    const nextVersion = row.active_version + 1;
+    sqlite
+      .prepare('UPDATE ai_agents SET description = ? WHERE id = ?')
+      .run(tmpl.description, row.agent_id);
+    sqlite
+      .prepare('UPDATE agent_configurations SET system_instructions = ?, active_version = ?, updated_at = ? WHERE agent_id = ?')
+      .run(tmpl.system_instructions, nextVersion, now, row.agent_id);
+    sqlite
+      .prepare(
+        'INSERT INTO prompt_versions (id, organization_id, agent_id, version_number, model, system_instructions, temperature, change_note, created_by, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)'
+      )
+      .run(
+        newId(),
+        row.organization_id,
+        row.agent_id,
+        nextVersion,
+        row.model,
+        tmpl.system_instructions,
+        row.temperature,
+        'Upgraded system prompt for GLIDE Expanded Offer, Research & Analytics',
+        'system',
+        now
+      );
+  }
+}
+
+upgradeLegacyDefaultAgentPromptsForSqlite();
 
 function nowIso(): string {
   return new Date().toISOString();
@@ -1194,6 +1337,12 @@ export function getDatabaseStatus(): {
   };
 }
 
+export function checkpointSqlite(): void {
+  if (activeDriver === 'sqlite') {
+    sqlite.pragma('wal_checkpoint(TRUNCATE)');
+  }
+}
+
 function getRuntimeSupabaseConfig(): { supabaseUrl: string; supabaseSecretEnc: string } {
   const row = sqlite
     .prepare('SELECT supabase_url, supabase_secret_enc FROM runtime_integration_config WHERE id = ?')
@@ -1274,6 +1423,7 @@ function mapLeadRow(r: Record<string, unknown>): Lead {
     last_name: String(r.last_name || ''),
     email: String(r.email),
     company_name: String(r.company_name || ''),
+    job_title: String(r.job_title || ''),
     website: String(r.website || ''),
     industry: String(r.industry || ''),
     location: String(r.location || ''),
@@ -1440,6 +1590,12 @@ function mapResearchRow(r: Record<string, unknown>): LeadResearch {
     supporting_evidence: parseJson<string[]>(r.supporting_evidence, []),
     contradictions: parseJson<string[]>(r.contradictions, []),
     confidence_breakdown: parseJson<ConfidenceBreakdown | null>(r.confidence_breakdown, null),
+    business_intelligence: parseJson<BusinessIntelligenceProfile | null>(r.business_intelligence, null),
+    opportunity_discovery: parseJson<OpportunityDiscovery | null>(r.opportunity_discovery, null),
+    service_matches: parseJson<ServiceMatchItem[]>(r.service_matches, []),
+    service_fit_summary: parseJson<ServiceFitSummary | null>(r.service_fit_summary, null),
+    outreach_strategy: parseJson<OutreachStrategyDecision | null>(r.outreach_strategy, null),
+    research_sufficiency: parseJson<ResearchSufficiency | null>(r.research_sufficiency, null),
     created_at: String(r.created_at),
     updated_at: String(r.updated_at),
   };
@@ -1541,6 +1697,7 @@ function mapVariationRow(r: Record<string, unknown>): EmailVariation {
     evaluation_notes: String(r.evaluation_notes || ''),
     evaluation_breakdown: parseJson<EvaluationBreakdown | null>(r.evaluation_breakdown, null),
     selection_reason: String(r.selection_reason || ''),
+    chosen_strategy: String(r.chosen_strategy || parseJson<EvaluationBreakdown | null>(r.evaluation_breakdown, null)?.chosen_strategy || ''),
     is_selected: Boolean(r.is_selected),
     created_at: String(r.created_at),
   };
@@ -2234,6 +2391,7 @@ export const db = {
       last_name: (input.last_name || '').trim(),
       email: normEmail,
       company_name: (input.company_name || '').trim(),
+      job_title: (input.job_title || '').trim(),
       website: (input.website || '').trim(),
       industry: (input.industry || '').trim(),
       location: (input.location || '').trim(),
@@ -2253,15 +2411,23 @@ export const db = {
 
     if (supabaseClient && activeDriver === 'supabase') {
       const { error } = await supabaseClient.from('leads').insert(lead);
-      if (error) throw new Error(error.message);
+      if (error) {
+        if (/job_title/i.test(error.message)) {
+          const { job_title: _omitJobTitle, ...legacyLead } = lead;
+          const retry = await supabaseClient.from('leads').insert(legacyLead);
+          if (retry.error) throw new Error(retry.error.message);
+        } else {
+          throw new Error(error.message);
+        }
+      }
     } else {
       sqlite
         .prepare(
           `INSERT INTO leads (
-            id, organization_id, first_name, last_name, email, company_name, website,
+            id, organization_id, first_name, last_name, email, company_name, job_title, website,
             industry, location, country, timezone, phone, custom_notes, tags,
             research_version, research_error, last_researched_at, research_status, outreach_status, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
         )
         .run(
           lead.id,
@@ -2270,6 +2436,7 @@ export const db = {
           lead.last_name,
           lead.email,
           lead.company_name,
+          lead.job_title || '',
           lead.website,
           lead.industry,
           lead.location,
@@ -2297,6 +2464,7 @@ export const db = {
       'last_name',
       'email',
       'company_name',
+      'job_title',
       'website',
       'industry',
       'location',
@@ -2326,13 +2494,24 @@ export const db = {
     }
 
     if (supabaseClient && activeDriver === 'supabase') {
-      const { data } = await supabaseClient
+      const { data, error } = await supabaseClient
         .from('leads')
         .update(cleanPatch)
         .eq('organization_id', organizationId)
         .eq('id', leadId)
         .select('*')
         .maybeSingle();
+      if (error && /job_title/i.test(error.message)) {
+        const { job_title: _omitJobTitle, ...legacyPatch } = cleanPatch;
+        const retry = await supabaseClient
+          .from('leads')
+          .update(legacyPatch)
+          .eq('organization_id', organizationId)
+          .eq('id', leadId)
+          .select('*')
+          .maybeSingle();
+        return retry.data ? mapLeadRow(retry.data as Record<string, unknown>) : null;
+      }
       return data ? mapLeadRow(data as Record<string, unknown>) : null;
     }
 
@@ -2342,7 +2521,7 @@ export const db = {
     sqlite
       .prepare(
         `UPDATE leads SET
-          first_name=?, last_name=?, email=?, company_name=?, website=?, industry=?,
+          first_name=?, last_name=?, email=?, company_name=?, job_title=?, website=?, industry=?,
           location=?, country=?, timezone=?, phone=?, custom_notes=?, tags=?,
           research_version=?, research_error=?, last_researched_at=?, research_status=?, outreach_status=?, updated_at=?
          WHERE organization_id=? AND id=?`
@@ -2352,6 +2531,7 @@ export const db = {
         merged.last_name,
         merged.email,
         merged.company_name,
+        merged.job_title || '',
         merged.website,
         merged.industry,
         merged.location,
@@ -3094,6 +3274,12 @@ export const db = {
       supporting_evidence: Array.isArray(report.supporting_evidence) ? report.supporting_evidence : [],
       contradictions: Array.isArray(report.contradictions) ? report.contradictions : [],
       confidence_breakdown: report.confidence_breakdown ?? null,
+      business_intelligence: report.business_intelligence ?? null,
+      opportunity_discovery: report.opportunity_discovery ?? null,
+      service_matches: Array.isArray(report.service_matches) ? report.service_matches : [],
+      service_fit_summary: report.service_fit_summary ?? null,
+      outreach_strategy: report.outreach_strategy ?? null,
+      research_sufficiency: report.research_sufficiency ?? null,
       created_at: createdAt,
       updated_at: now,
     };
@@ -3117,8 +3303,9 @@ export const db = {
           recommended_framework, recommended_reason, verified_facts,
           unknown_fields, confidence_score, source_urls, raw_markdown, is_partial,
           research_depth, business_profile, supporting_evidence, contradictions, confidence_breakdown,
+          business_intelligence, opportunity_discovery, service_matches, service_fit_summary, outreach_strategy, research_sufficiency,
           created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(lead_id) DO UPDATE SET
           company_overview = excluded.company_overview,
           main_services = excluded.main_services,
@@ -3142,6 +3329,12 @@ export const db = {
           supporting_evidence = excluded.supporting_evidence,
           contradictions = excluded.contradictions,
           confidence_breakdown = excluded.confidence_breakdown,
+          business_intelligence = excluded.business_intelligence,
+          opportunity_discovery = excluded.opportunity_discovery,
+          service_matches = excluded.service_matches,
+          service_fit_summary = excluded.service_fit_summary,
+          outreach_strategy = excluded.outreach_strategy,
+          research_sufficiency = excluded.research_sufficiency,
           updated_at = excluded.updated_at`
       )
       .run(
@@ -3170,6 +3363,12 @@ export const db = {
         JSON.stringify(full.supporting_evidence || []),
         JSON.stringify(full.contradictions || []),
         full.confidence_breakdown ? JSON.stringify(full.confidence_breakdown) : null,
+        full.business_intelligence ? JSON.stringify(full.business_intelligence) : null,
+        full.opportunity_discovery ? JSON.stringify(full.opportunity_discovery) : null,
+        JSON.stringify(full.service_matches || []),
+        full.service_fit_summary ? JSON.stringify(full.service_fit_summary) : null,
+        full.outreach_strategy ? JSON.stringify(full.outreach_strategy) : null,
+        full.research_sufficiency ? JSON.stringify(full.research_sufficiency) : null,
         full.created_at,
         full.updated_at
       );
@@ -4519,6 +4718,7 @@ export const db = {
       evaluation_notes: string;
       evaluation_breakdown?: EvaluationBreakdown | null;
       selection_reason?: string;
+      chosen_strategy?: string;
       is_selected: boolean;
     }>
   ): Promise<EmailVariation[]> {
@@ -4539,18 +4739,24 @@ export const db = {
         evaluation_notes: v.evaluation_notes,
         evaluation_breakdown: v.evaluation_breakdown ?? null,
         selection_reason: v.selection_reason || '',
+        chosen_strategy: v.chosen_strategy || v.evaluation_breakdown?.chosen_strategy || '',
         is_selected: v.is_selected,
         created_at: now,
       };
       if (supabaseClient && activeDriver === 'supabase') {
-        await supabaseClient
-          .from('email_variations')
-          .upsert(rec, { onConflict: 'campaign_lead_id,step_number,variation_index' });
+        await runSupabaseMutationWithColFallback(
+          'email_variations',
+          rec as unknown as Record<string, unknown>,
+          (san) =>
+            supabaseClient!
+              .from('email_variations')
+              .upsert(san, { onConflict: 'campaign_lead_id,step_number,variation_index' })
+        );
       } else {
         sqlite
           .prepare(
-            `INSERT INTO email_variations (id, organization_id, campaign_lead_id, step_number, variation_index, variant_code, angle_name, subject, body, score, evaluation_notes, evaluation_breakdown, selection_reason, is_selected, created_at)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            `INSERT INTO email_variations (id, organization_id, campaign_lead_id, step_number, variation_index, variant_code, angle_name, subject, body, score, evaluation_notes, evaluation_breakdown, selection_reason, chosen_strategy, is_selected, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
              ON CONFLICT(campaign_lead_id, step_number, variation_index) DO UPDATE SET
                variant_code = excluded.variant_code,
                angle_name = excluded.angle_name,
@@ -4560,6 +4766,7 @@ export const db = {
                evaluation_notes = excluded.evaluation_notes,
                evaluation_breakdown = excluded.evaluation_breakdown,
                selection_reason = excluded.selection_reason,
+               chosen_strategy = excluded.chosen_strategy,
                is_selected = excluded.is_selected`
           )
           .run(
@@ -4576,12 +4783,66 @@ export const db = {
             rec.evaluation_notes,
             rec.evaluation_breakdown ? JSON.stringify(rec.evaluation_breakdown) : null,
             rec.selection_reason,
+            rec.chosen_strategy || '',
             rec.is_selected ? 1 : 0,
             rec.created_at
           );
       }
     }
     return this.listEmailVariations(organizationId, campaignLeadId);
+  },
+
+  async listRecentCampaignOutboundBodies(
+    organizationId: string,
+    campaignId: string,
+    excludeLeadId?: string,
+    limit = 12
+  ): Promise<
+    Array<{ lead_id: string; company_name: string; subject: string; body: string; chosen_strategy: string; step_number: number }>
+  > {
+    if (supabaseClient && activeDriver === 'supabase') {
+      let query = supabaseClient
+        .from('scheduled_emails')
+        .select('lead_id, subject, body, framework_name, step_number, status, leads(company_name)')
+        .eq('organization_id', organizationId)
+        .eq('campaign_id', campaignId)
+        .neq('status', 'cancelled')
+        .order('created_at', { ascending: false })
+        .limit(limit * 2);
+      if (excludeLeadId) query = query.neq('lead_id', excludeLeadId);
+      const { data } = await query;
+      return (data || []).slice(0, limit).map((r: Record<string, unknown>) => {
+        const leadObj = r.leads as { company_name?: string } | null | undefined;
+        return {
+          lead_id: String(r.lead_id),
+          company_name: String(leadObj?.company_name || ''),
+          subject: String(r.subject || ''),
+          body: String(r.body || ''),
+          chosen_strategy: String(r.framework_name || ''),
+          step_number: Number(r.step_number || 1),
+        };
+      });
+    }
+    const rows = sqlite
+      .prepare(
+        `SELECT se.lead_id, COALESCE(l.company_name, '') AS company_name, se.subject, se.body, se.framework_name, se.step_number
+         FROM scheduled_emails se
+         LEFT JOIN leads l ON l.id = se.lead_id
+         WHERE se.organization_id = ? AND se.campaign_id = ? AND se.status != 'cancelled' ${excludeLeadId ? 'AND se.lead_id != ?' : ''}
+         ORDER BY se.created_at DESC
+         LIMIT ?`
+      )
+      .all(...(excludeLeadId ? [organizationId, campaignId, excludeLeadId, limit] : [organizationId, campaignId, limit])) as Array<
+      Record<string, unknown>
+    >;
+    return rows.map((r) => ({
+      lead_id: String(r.lead_id),
+      company_name: String(r.company_name || ''),
+      subject: String(r.subject || ''),
+      body: String(r.body || ''),
+      chosen_strategy: String(r.framework_name || ''),
+      step_number: Number(r.step_number || 1),
+    }));
   },
 
   async listEmailVariations(organizationId: string, campaignLeadId: string): Promise<EmailVariation[]> {
@@ -4699,13 +4960,18 @@ export const db = {
     }
 
     if (selectedVar) {
-      await this.syncPendingScheduledEmailFromVariation(organizationId, selectedVar);
+      await this.syncPendingScheduledEmailFromVariation(organizationId, selectedVar, { allowApprovedOverride: true });
     }
     return selectedVar;
   },
 
-  async syncPendingScheduledEmailFromVariation(organizationId: string, variation: EmailVariation): Promise<void> {
+  async syncPendingScheduledEmailFromVariation(
+    organizationId: string,
+    variation: EmailVariation,
+    options?: { allowApprovedOverride?: boolean }
+  ): Promise<void> {
     const now = nowIso();
+    const allowApprovedOverride = Boolean(options?.allowApprovedOverride);
     const patch = {
       subject: variation.subject,
       body: variation.body,
@@ -4715,20 +4981,28 @@ export const db = {
       updated_at: now,
     };
     if (supabaseClient && activeDriver === 'supabase') {
-      await supabaseClient
+      let query = supabaseClient
         .from('scheduled_emails')
         .update(patch)
         .eq('organization_id', organizationId)
         .eq('campaign_lead_id', variation.campaign_lead_id)
         .eq('step_number', variation.step_number)
         .eq('status', 'pending');
+      if (!allowApprovedOverride) {
+        query = query.neq('approval_status', 'approved');
+      }
+      await query;
       return;
     }
     sqlite
       .prepare(
-        `UPDATE scheduled_emails
-         SET subject = ?, body = ?, variant_code = ?, framework_name = ?, quality_score = ?, updated_at = ?
-         WHERE organization_id = ? AND campaign_lead_id = ? AND step_number = ? AND status = 'pending'`
+        allowApprovedOverride
+          ? `UPDATE scheduled_emails
+             SET subject = ?, body = ?, variant_code = ?, framework_name = ?, quality_score = ?, updated_at = ?
+             WHERE organization_id = ? AND campaign_lead_id = ? AND step_number = ? AND status = 'pending'`
+          : `UPDATE scheduled_emails
+             SET subject = ?, body = ?, variant_code = ?, framework_name = ?, quality_score = ?, updated_at = ?
+             WHERE organization_id = ? AND campaign_lead_id = ? AND step_number = ? AND status = 'pending' AND approval_status <> 'approved'`
       )
       .run(
         patch.subject,
@@ -5142,6 +5416,175 @@ export const db = {
     }
     const row = sqlite.prepare('SELECT * FROM scheduled_emails WHERE id = ?').get(id) as Record<string, unknown> | undefined;
     return row ? mapScheduledEmailRow(row) : null;
+  },
+
+  async findScheduledEmailByMessageIdGlobal(messageId: string): Promise<ScheduledEmail | null> {
+    const raw = String(messageId || '').trim();
+    if (!raw) return null;
+    const stripped = raw.replace(/^<+|>+$/g, '').trim();
+    const candidates = Array.from(new Set([raw, stripped, `<${stripped}>`].filter(Boolean)));
+    if (supabaseClient && activeDriver === 'supabase') {
+      const { data } = await supabaseClient
+        .from('scheduled_emails')
+        .select('*')
+        .in('message_id', candidates)
+        .order('sent_at', { ascending: false })
+        .limit(1);
+      return data && data.length > 0 ? mapScheduledEmailRow(data[0] as Record<string, unknown>) : null;
+    }
+    const placeholders = candidates.map(() => '?').join(',');
+    const row = sqlite
+      .prepare(
+        `SELECT * FROM scheduled_emails WHERE message_id IN (${placeholders}) ORDER BY sent_at DESC LIMIT 1`
+      )
+      .get(...candidates) as Record<string, unknown> | undefined;
+    return row ? mapScheduledEmailRow(row) : null;
+  },
+
+  async findLeadsByEmailGlobal(email: string): Promise<Lead[]> {
+    const norm = String(email || '').trim().toLowerCase();
+    if (!norm) return [];
+    if (supabaseClient && activeDriver === 'supabase') {
+      const { data } = await supabaseClient.from('leads').select('*').eq('email', norm).limit(10);
+      return (data || []).map((r) => mapLeadRow(r as Record<string, unknown>));
+    }
+    const rows = sqlite.prepare('SELECT * FROM leads WHERE lower(email) = ? LIMIT 10').all(norm) as Array<
+      Record<string, unknown>
+    >;
+    return rows.map(mapLeadRow);
+  },
+
+  async findScheduledEmailByThreadHeaders(
+    organizationId: string,
+    input: {
+      inReplyTo?: string;
+      references?: string[];
+      leadId?: string | null;
+      mailboxId?: string | null;
+      subject?: string;
+    }
+  ): Promise<ScheduledEmail | null> {
+    const rawIds: string[] = [];
+    if (input.inReplyTo) rawIds.push(input.inReplyTo);
+    if (Array.isArray(input.references)) rawIds.push(...input.references);
+    const candidates = Array.from(
+      new Set(
+        rawIds
+          .flatMap((v) => String(v || '').split(/\s+/))
+          .map((v) => v.trim())
+          .filter(Boolean)
+          .flatMap((v) => {
+            const stripped = v.replace(/^<+|>+$/g, '').trim();
+            return stripped ? [v, stripped, `<${stripped}>`] : [];
+          })
+      )
+    );
+
+    if (candidates.length > 0) {
+      if (supabaseClient && activeDriver === 'supabase') {
+        const { data } = await supabaseClient
+          .from('scheduled_emails')
+          .select('*')
+          .eq('organization_id', organizationId)
+          .in('message_id', candidates)
+          .order('sent_at', { ascending: false })
+          .limit(1);
+        if (data && data.length > 0) return mapScheduledEmailRow(data[0] as Record<string, unknown>);
+      } else {
+        const placeholders = candidates.map(() => '?').join(',');
+        const row = sqlite
+          .prepare(
+            `SELECT * FROM scheduled_emails
+             WHERE organization_id = ? AND message_id IN (${placeholders})
+             ORDER BY sent_at DESC LIMIT 1`
+          )
+          .get(organizationId, ...candidates) as Record<string, unknown> | undefined;
+        if (row) return mapScheduledEmailRow(row);
+      }
+    }
+
+    if (input.leadId) {
+      const stripSubj = (s: string) => s.replace(/^(re|fwd?):\s*/gi, '').trim().toLowerCase();
+      const targetSubj = input.subject ? stripSubj(input.subject) : '';
+      const leadEmails = await this.listScheduledEmails(organizationId);
+      const sentForLead = leadEmails
+        .filter((s) => s.lead_id === input.leadId && s.status === 'sent')
+        .sort((a, b) => (b.sent_at || b.created_at).localeCompare(a.sent_at || a.created_at));
+      if (sentForLead.length > 0) {
+        if (targetSubj) {
+          const exactSubj = sentForLead.find((s) => stripSubj(s.subject) === targetSubj);
+          if (exactSubj) return exactSubj;
+        }
+        if (input.mailboxId) {
+          const byMb = sentForLead.find((s) => s.mailbox_id === input.mailboxId);
+          if (byMb) return byMb;
+        }
+        return sentForLead[0];
+      }
+    }
+    return null;
+  },
+
+  async createTrackedLink(input: {
+    organization_id: string;
+    scheduled_email_id: string;
+    campaign_id: string | null;
+    lead_id: string | null;
+    token_hash: string;
+    destination_url: string;
+  }): Promise<TrackedLink> {
+    const rec: TrackedLink = {
+      id: newId(),
+      ...input,
+      created_at: nowIso(),
+    };
+    if (supabaseClient && activeDriver === 'supabase') {
+      const { error } = await supabaseClient.from('tracked_links').insert(rec);
+      if (error) {
+        const { data: existing } = await supabaseClient
+          .from('tracked_links')
+          .select('*')
+          .eq('token_hash', rec.token_hash)
+          .maybeSingle();
+        if (existing) return existing as TrackedLink;
+      }
+      return rec;
+    }
+    const existing = sqlite
+      .prepare('SELECT * FROM tracked_links WHERE token_hash = ?')
+      .get(rec.token_hash) as TrackedLink | undefined;
+    if (existing) return existing;
+    sqlite
+      .prepare(
+        `INSERT INTO tracked_links (id, organization_id, scheduled_email_id, campaign_id, lead_id, token_hash, destination_url, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        rec.id,
+        rec.organization_id,
+        rec.scheduled_email_id,
+        rec.campaign_id,
+        rec.lead_id,
+        rec.token_hash,
+        rec.destination_url,
+        rec.created_at
+      );
+    return rec;
+  },
+
+  async getTrackedLinkByTokenHash(tokenHash: string): Promise<TrackedLink | null> {
+    if (supabaseClient && activeDriver === 'supabase') {
+      const { data } = await supabaseClient
+        .from('tracked_links')
+        .select('*')
+        .eq('token_hash', tokenHash)
+        .maybeSingle();
+      return (data as TrackedLink) || null;
+    }
+    const row = sqlite
+      .prepare('SELECT * FROM tracked_links WHERE token_hash = ?')
+      .get(tokenHash) as TrackedLink | undefined;
+    return row || null;
   },
 
   async listEmailsWithContext(
@@ -5577,7 +6020,7 @@ export const db = {
   async getLeadDetail(organizationId: string, leadId: string): Promise<LeadDetailResponse | null> {
     const lead = await this.getLead(organizationId, leadId);
     if (!lead) return null;
-    const [research, leadLists, campaignLeads, campaigns, scheduledEmails, allActivity, conversations] = await Promise.all([
+    const [research, leadLists, campaignLeads, campaigns, scheduledEmails, allActivity, conversations, emailEvents] = await Promise.all([
       this.getLeadResearch(organizationId, leadId),
       this.listListsForLead(organizationId, leadId),
       this.listCampaignLeadsByLead(organizationId, leadId),
@@ -5585,6 +6028,7 @@ export const db = {
       this.listEmailsWithContext(organizationId, { leadId }),
       this.listActivityLogs(organizationId, 300),
       this.listConversations(organizationId),
+      this.listEmailEventsForLead(organizationId, leadId, 300),
     ]);
     const campMap = new Map(campaigns.map((c) => [c.id, c]));
     const varMap = await this.listEmailVariationsByCampaignLeadIds(
@@ -5605,6 +6049,110 @@ export const db = {
       }))
     );
 
+    const timeline: LeadTimelineItem[] = [];
+    timeline.push({
+      id: `lead-added-${lead.id}`,
+      type: 'lead_added',
+      title: 'Lead added to workspace',
+      detail: `${lead.first_name || ''} ${lead.last_name || ''}`.trim() || lead.email,
+      timestamp: lead.created_at,
+    });
+    if (research) {
+      timeline.push({
+        id: `research-done-${research.id}`,
+        type: 'research_completed',
+        title: `Research completed (${research.confidence_score}% confidence)`,
+        detail: research.outreach_strategy?.angle_summary || research.company_overview.slice(0, 140),
+        timestamp: research.updated_at || research.created_at,
+        metadata: {
+          strategy: research.outreach_strategy?.strategy_type || null,
+          sufficiency: research.research_sufficiency?.status || 'sufficient',
+        },
+      });
+    } else if (lead.research_status === 'failed') {
+      timeline.push({
+        id: `research-failed-${lead.id}`,
+        type: 'research_failed',
+        title: 'Research failed',
+        detail: lead.research_error || 'Website research did not complete.',
+        timestamp: lead.updated_at,
+      });
+    }
+
+    const stepGenSeen = new Set<string>();
+    for (const v of variations) {
+      const k = `${v.campaign_lead_id}:${v.step_number}`;
+      if (!stepGenSeen.has(k) && v.is_selected) {
+        stepGenSeen.add(k);
+        timeline.push({
+          id: `gen-${v.id}`,
+          type: 'email_generated',
+          title: `Step ${v.step_number} draft generated (Variant ${v.variant_code}, score ${v.score}/100)`,
+          detail: v.chosen_strategy ? `Strategy: ${v.chosen_strategy} — ${v.subject}` : v.subject,
+          timestamp: v.created_at,
+        });
+      }
+    }
+
+    for (const se of scheduledEmails) {
+      if (se.status === 'pending' && se.step_number > 1) {
+        timeline.push({
+          id: `followup-${se.id}`,
+          type: 'follow_up_scheduled',
+          title: `Follow-up Step ${se.step_number} scheduled`,
+          detail: `Scheduled for ${se.scheduled_for_utc} — ${se.subject}`,
+          timestamp: se.created_at,
+        });
+      }
+    }
+
+    for (const ev of emailEvents) {
+      const labelMap: Record<string, string> = {
+        accepted: 'Accepted by SMTP server (not guaranteed inbox delivery)',
+        sent: 'Accepted / sent via SMTP',
+        delivered: 'Delivery confirmed via webhook/DSN',
+        opened: ev.is_automated ? 'Estimated open (likely proxy/scanner prefetch)' : 'Estimated email open (pixel)',
+        clicked: 'Tracked link clicked',
+        replied: 'Human reply received',
+        auto_replied: 'Automated / Out-of-Office reply received',
+        bounced: 'Hard bounce recorded',
+        soft_bounced: 'Soft bounce recorded',
+        complained: 'Spam complaint recorded',
+        unsubscribed: 'Unsubscribed',
+        failed: 'Send failed',
+        meeting_booked: 'Meeting booked',
+      };
+      timeline.push({
+        id: `ev-${ev.id}`,
+        type: ev.event_type,
+        title: `${labelMap[ev.event_type] || ev.event_type}${ev.email_step ? ` (Step ${ev.email_step})` : ''}`,
+        detail:
+          (typeof ev.metadata?.destination_url === 'string' && ev.metadata.destination_url) ||
+          (typeof ev.metadata?.classification === 'string' && `Classified: ${ev.metadata.classification}`) ||
+          (typeof ev.metadata?.reason === 'string' && ev.metadata.reason) ||
+          (typeof ev.metadata?.error === 'string' && ev.metadata.error) ||
+          '',
+        timestamp: ev.occurred_at || ev.created_at,
+        is_automated: Boolean(ev.is_automated),
+        is_estimate: ev.event_type === 'opened',
+        metadata: ev.metadata,
+      });
+    }
+
+    for (const a of activityLogs) {
+      if (a.action === 'research_started' || a.action === 'research_failed' || a.action === 'needs_attention') {
+        timeline.push({
+          id: `act-${a.id}`,
+          type: a.action === 'research_started' ? 'research_started' : a.action === 'research_failed' ? 'research_failed' : 'note',
+          title: a.action.replace(/_/g, ' '),
+          detail: a.summary,
+          timestamp: a.created_at,
+        });
+      }
+    }
+
+    timeline.sort((a, b) => a.timestamp.localeCompare(b.timestamp));
+
     return {
       lead,
       research,
@@ -5620,6 +6168,8 @@ export const db = {
       variations,
       scheduledEmails,
       activityLogs,
+      emailEvents,
+      timeline,
       conversations: conversationsWithMessages,
     };
   },
@@ -5733,7 +6283,16 @@ export const db = {
         updated_at?: string;
       }>;
       mailboxes?: Mailbox[];
-      conversations?: Array<{ campaign_id: string | null; classification: string; last_message_at?: string; created_at?: string }>;
+      conversations?: Array<{
+        id?: string;
+        campaign_id: string | null;
+        lead_id?: string | null;
+        prospect_email?: string;
+        classification: string;
+        meeting_booked?: boolean | number;
+        last_message_at?: string;
+        created_at?: string;
+      }>;
       leadStatusMap?: Map<string, Lead['research_status']>;
       leads?: Lead[];
       emailsGeneratedCount?: number;
@@ -5796,7 +6355,7 @@ export const db = {
         : supabaseClient && activeDriver === 'supabase'
         ? supabaseClient
             .from('conversations')
-            .select('id, campaign_id, classification, last_message_at, created_at')
+            .select('id, campaign_id, lead_id, scheduled_email_id, prospect_email, classification, meeting_booked, meeting_booked_at, last_message_at, created_at')
             .eq('organization_id', organizationId)
             .eq('campaign_id', campaignId)
             .then(({ data, error }) => {
@@ -5806,7 +6365,7 @@ export const db = {
         : Promise.resolve(
             sqlite
               .prepare(
-                'SELECT id, campaign_id, classification, last_message_at, created_at FROM conversations WHERE organization_id = ? AND campaign_id = ?'
+                'SELECT id, campaign_id, lead_id, scheduled_email_id, prospect_email, classification, meeting_booked, meeting_booked_at, last_message_at, created_at FROM conversations WHERE organization_id = ? AND campaign_id = ?'
               )
               .all(organizationId, campaignId) as Conversation[]
           ),
@@ -5849,9 +6408,10 @@ export const db = {
       return Number(row?.cnt || 0);
     };
 
-    const [leadStatusMap, emailsGeneratedCount] = await Promise.all([
+    const [leadStatusMap, emailsGeneratedCount, campEvents] = await Promise.all([
       resolveLeadStatusMap(),
       resolveEmailsGeneratedCount(),
+      this.listEmailEventsForCampaign(organizationId, campaignId, 5000),
     ]);
 
     let researchCompleted = 0;
@@ -5903,25 +6463,111 @@ export const db = {
     ).length;
     const failedEmails = scheduled.filter((s) => s.status === 'failed').length;
 
-    const dailyMap = new Map<string, { date: string; sent: number; failed: number; replies: number }>();
+    const dailyMap = new Map<
+      string,
+      {
+        date: string;
+        sent: number;
+        delivered: number;
+        failed: number;
+        opens: number;
+        clicks: number;
+        replies: number;
+        positive_replies: number;
+        negative_replies: number;
+        meetings_booked: number;
+        bounces: number;
+      }
+    >();
     const touchDay = (day: string) => {
       let entry = dailyMap.get(day);
       if (!entry) {
-        entry = { date: day, sent: 0, failed: 0, replies: 0 };
+        entry = {
+          date: day,
+          sent: 0,
+          delivered: 0,
+          failed: 0,
+          opens: 0,
+          clicks: 0,
+          replies: 0,
+          positive_replies: 0,
+          negative_replies: 0,
+          meetings_booked: 0,
+          bounces: 0,
+        };
         dailyMap.set(day, entry);
       }
       return entry;
     };
 
+    const sentLeadSet = new Set<string>();
+    const scheduledToLeadMap = new Map<string, string>();
     for (const s of scheduled) {
+      const sAny = s as { id?: string; lead_id?: string; status: string; sent_at: string | null; updated_at?: string; created_at?: string; scheduled_for_utc: string };
+      if (sAny.id && sAny.lead_id) scheduledToLeadMap.set(sAny.id, sAny.lead_id);
       const seTs = s.sent_at || s.updated_at || s.created_at;
       const seMs = seTs ? Date.parse(seTs) || 0 : 0;
       if (seMs > latestActivityMs) latestActivityMs = seMs;
-      if (s.status === 'sent' && s.sent_at) {
-        touchDay(s.sent_at.slice(0, 10)).sent += 1;
+      if (s.status === 'sent') {
+        if (sAny.lead_id) sentLeadSet.add(sAny.lead_id);
+        if (s.sent_at) touchDay(s.sent_at.slice(0, 10)).sent += 1;
       } else if (s.status === 'failed') {
         const failDay = (s.updated_at || s.scheduled_for_utc || s.created_at || todayUtc).slice(0, 10);
         touchDay(failDay).failed += 1;
+      }
+    }
+
+    const acceptedKeys = new Set<string>();
+    const deliveredKeys = new Set<string>();
+    const deliveredLeadSet = new Set<string>();
+    const openKeys = new Set<string>();
+    const clickKeys = new Set<string>();
+    const hardBounceKeys = new Set<string>();
+    const hardBounceLeadSet = new Set<string>();
+    const softBounceKeys = new Set<string>();
+    const complaintKeys = new Set<string>();
+    const meetingEventLeadOrConvSet = new Set<string>();
+    let totalOpens = 0;
+    let totalClicks = 0;
+    let autoRepliesOoo = 0;
+    const humanReplyLeads = new Set<string>();
+
+    for (const ev of campEvents) {
+      const key = ev.scheduled_email_id || ev.lead_id || ev.id;
+      const evLeadId = ev.lead_id || (ev.scheduled_email_id ? scheduledToLeadMap.get(ev.scheduled_email_id) : undefined);
+      const evDay = (ev.occurred_at || ev.created_at || todayUtc).slice(0, 10);
+      if (ev.event_type === 'accepted' || ev.event_type === 'sent') {
+        acceptedKeys.add(key);
+        if (evLeadId) sentLeadSet.add(evLeadId);
+      }
+      if (ev.event_type === 'delivered') {
+        deliveredKeys.add(key);
+        if (evLeadId) deliveredLeadSet.add(evLeadId);
+        touchDay(evDay).delivered += 1;
+      }
+      if (ev.event_type === 'opened') {
+        totalOpens += 1;
+        openKeys.add(key);
+        touchDay(evDay).opens += 1;
+      }
+      if (ev.event_type === 'clicked') {
+        totalClicks += 1;
+        clickKeys.add(key);
+        touchDay(evDay).clicks += 1;
+      }
+      if (ev.event_type === 'bounced') {
+        hardBounceKeys.add(key);
+        if (evLeadId) hardBounceLeadSet.add(evLeadId);
+        touchDay(evDay).bounces += 1;
+      }
+      if (ev.event_type === 'soft_bounced') softBounceKeys.add(key);
+      if (ev.event_type === 'complained') complaintKeys.add(key);
+      if (ev.event_type === 'auto_replied') autoRepliesOoo += 1;
+      if (ev.event_type === 'replied' && !ev.is_automated && evLeadId) humanReplyLeads.add(evLeadId);
+      if (ev.event_type === 'meeting_booked') {
+        const convRef = typeof ev.metadata?.conversation_id === 'string' ? ev.metadata.conversation_id : '';
+        meetingEventLeadOrConvSet.add(convRef || evLeadId || ev.id);
+        touchDay(evDay).meetings_booked += 1;
       }
     }
 
@@ -5935,18 +6581,52 @@ export const db = {
     const campaignRemaining = Math.max(0, campaign.daily_limit - sentToday);
     const remainingDailyCapacity = assignedMailboxes.length > 0 ? Math.min(campaignRemaining, mailboxRemainingSum) : 0;
 
-    const campConvs = conversations.filter(
-      (c) => c.campaign_id === campaignId && !['Bounce', 'Out of office'].includes(c.classification)
-    );
+    const campAllConvs = conversations.filter((c) => c.campaign_id === campaignId);
+    const campConvs = campAllConvs.filter((c) => !['Bounce', 'Out of office'].includes(c.classification));
+    const oooConvsCount = campAllConvs.filter((c) => c.classification === 'Out of office').length;
+    const positiveConvKeys = new Set<string>();
+    const negativeConvKeys = new Set<string>();
+    const neutralConvKeys = new Set<string>();
+    const bookedConvSet = new Set<string>();
+
     for (const c of campConvs) {
       const convDay = (c.last_message_at || c.created_at || todayUtc).slice(0, 10);
-      touchDay(convDay).replies += 1;
+      const dayBucket = touchDay(convDay);
+      dayBucket.replies += 1;
+      const recipientKey = c.lead_id || c.prospect_email || c.id || `${convDay}-${campConvs.indexOf(c)}`;
+      humanReplyLeads.add(recipientKey);
+      if (['Interested', 'Positive', 'Meeting request'].includes(c.classification)) {
+        positiveConvKeys.add(recipientKey);
+        dayBucket.positive_replies += 1;
+      } else if (['Not interested', 'Objection', 'Unsubscribe'].includes(c.classification)) {
+        negativeConvKeys.add(recipientKey);
+        dayBucket.negative_replies += 1;
+      } else {
+        neutralConvKeys.add(recipientKey);
+      }
+      if (c.meeting_booked) {
+        bookedConvSet.add(c.id || recipientKey);
+      }
       const convMs = c.last_message_at ? Date.parse(c.last_message_at) || 0 : 0;
       if (convMs > latestActivityMs) latestActivityMs = convMs;
     }
-    const interestedProspects = campConvs.filter((c) =>
-      ['Interested', 'Positive', 'Meeting request'].includes(c.classification)
-    ).length;
+
+    const emailsAccepted = Math.max(emailsSent, acceptedKeys.size);
+    const confirmedDelivered = deliveredKeys.size;
+    const hardBouncesTotal = Math.max(bouncedLeads, hardBounceKeys.size);
+    const eligibleDeliveredEmails = Math.max(confirmedDelivered, Math.max(0, emailsAccepted - hardBouncesTotal));
+    const nonBouncedSentRecipients = Array.from(sentLeadSet).filter((lid) => !hardBounceLeadSet.has(lid)).length;
+    const eligibleDeliveredRecipients = Math.max(
+      deliveredLeadSet.size,
+      nonBouncedSentRecipients > 0 ? nonBouncedSentRecipients : Math.max(0, Math.min(campaignLeads.length, emailsAccepted) - hardBounceLeadSet.size)
+    );
+
+    const humanRepliesCount = Math.max(campConvs.length, humanReplyLeads.size);
+    const interestedProspects = positiveConvKeys.size;
+    const negativeRepliesCount = negativeConvKeys.size;
+    const neutralRepliesCount = neutralConvKeys.size;
+    const meetingsBookedCount = new Set([...bookedConvSet, ...meetingEventLeadOrConvSet]).size;
+    const oooCount = Math.max(oooConvsCount, autoRepliesOoo);
 
     const dailyStats = Array.from(dailyMap.values())
       .sort((a, b) => b.date.localeCompare(a.date))
@@ -5968,17 +6648,430 @@ export const db = {
       pending_manual_review: pendingManualReview,
       scheduled_for_sending: scheduledForSending,
       emails_sent: emailsSent,
+      emails_accepted: emailsAccepted,
+      emails_delivered_confirmed: confirmedDelivered,
       emails_pending: emailsPending,
       sent_today: sentToday,
       remaining_daily_capacity: remainingDailyCapacity,
       queued_for_tomorrow: queuedForTomorrow,
       failed_emails: failedEmails,
-      bounced_emails: bouncedLeads,
+      bounced_emails: hardBouncesTotal,
+      hard_bounces: hardBouncesTotal,
+      soft_bounces: softBounceKeys.size,
+      spam_complaints: complaintKeys.size,
       unsubscribed_emails: unsubscribedLeads,
-      replies: campConvs.length,
+      unique_opens_estimated: openKeys.size,
+      total_opens: totalOpens,
+      open_rate_estimated:
+        eligibleDeliveredEmails > 0 ? Number(((openKeys.size / eligibleDeliveredEmails) * 100).toFixed(1)) : 0,
+      unique_clicks: clickKeys.size,
+      total_clicks: totalClicks,
+      click_rate:
+        eligibleDeliveredEmails > 0 ? Number(((clickKeys.size / eligibleDeliveredEmails) * 100).toFixed(1)) : 0,
+      human_replies: humanRepliesCount,
+      auto_replies_ooo: oooCount,
+      replies: humanRepliesCount,
       interested_prospects: interestedProspects,
+      negative_replies: negativeRepliesCount,
+      neutral_replies: neutralRepliesCount,
+      meetings_booked: meetingsBookedCount,
+      eligible_delivered_recipients: eligibleDeliveredRecipients,
+      delivery_rate: emailsAccepted > 0 ? Number(((confirmedDelivered / emailsAccepted) * 100).toFixed(1)) : 0,
+      bounce_rate: emailsAccepted > 0 ? Number(((hardBouncesTotal / emailsAccepted) * 100).toFixed(1)) : 0,
+      reply_rate:
+        eligibleDeliveredRecipients > 0 ? Number(((humanRepliesCount / eligibleDeliveredRecipients) * 100).toFixed(1)) : 0,
+      positive_reply_rate:
+        eligibleDeliveredRecipients > 0 ? Number(((interestedProspects / eligibleDeliveredRecipients) * 100).toFixed(1)) : 0,
+      meeting_booking_rate:
+        eligibleDeliveredRecipients > 0 ? Number(((meetingsBookedCount / eligibleDeliveredRecipients) * 100).toFixed(1)) : 0,
+      open_tracking_disclaimer:
+        'Open counts and open rates are estimates. Apple MPP, proxy image caching, scanners, and blocked images can inflate or hide opens.',
       last_activity_at: latestActivityMs > 0 ? new Date(latestActivityMs).toISOString() : campaign.updated_at || campaign.created_at,
       daily_stats: dailyStats,
+    };
+  },
+
+  async getCampaignDetailedAnalytics(
+    organizationId: string,
+    campaignId: string,
+    dateRange?: AnalyticsDateRangeInfo
+  ): Promise<CampaignDetailedAnalytics | null> {
+    const campaign = await this.getCampaign(organizationId, campaignId);
+    if (!campaign) return null;
+
+    const [campaignLeads, allScheduled, allEvents, conversations] = await Promise.all([
+      this.listCampaignLeads(organizationId, campaignId),
+      this.listScheduledEmails(organizationId, campaignId),
+      this.listEmailEventsForCampaign(organizationId, campaignId, 8000),
+      this.listConversations(organizationId),
+    ]);
+
+    const inRange = (iso: string | null | undefined): boolean => {
+      if (!dateRange || (!dateRange.startIso && !dateRange.endIso)) return true;
+      if (!iso) return false;
+      if (dateRange.startIso && iso < dateRange.startIso) return false;
+      if (dateRange.endIso && iso > dateRange.endIso) return false;
+      return true;
+    };
+
+    const scheduled = allScheduled.filter((s) => {
+      if (!dateRange || (!dateRange.startIso && !dateRange.endIso)) return true;
+      const ts = s.status === 'sent' ? s.sent_at || s.updated_at : s.status === 'pending' ? s.scheduled_for_utc : s.updated_at || s.created_at;
+      return inRange(ts);
+    });
+    const events = allEvents.filter((e) => inRange(e.occurred_at || e.created_at));
+
+    const neededLeadIds = Array.from(new Set(allScheduled.map((s) => s.lead_id).filter(Boolean)));
+    const leadRows = await this.listLeadsByIds(organizationId, neededLeadIds);
+    const leadMap = new Map(leadRows.map((l) => [l.id, l]));
+    const campConvs = conversations.filter(
+      (c) => c.campaign_id === campaignId && inRange(c.last_message_at || c.created_at)
+    );
+
+    const eventsByEmail = new Map<string, EmailEvent[]>();
+    for (const ev of events) {
+      if (ev.scheduled_email_id) {
+        const list = eventsByEmail.get(ev.scheduled_email_id) || [];
+        list.push(ev);
+        eventsByEmail.set(ev.scheduled_email_id, list);
+      }
+    }
+
+    const variantPerformance = await this.getVariantPerformance(organizationId, {
+      scheduled,
+      events,
+      conversations: campConvs,
+    });
+
+    const stepMap = new Map<
+      number,
+      {
+        step_number: number;
+        accepted: number;
+        confirmedDelivered: number;
+        uniqueOpensSet: Set<string>;
+        totalOpens: number;
+        uniqueClicksSet: Set<string>;
+        totalClicks: number;
+        humanRepliesSet: Set<string>;
+        autoRepliesOoo: number;
+        hardBouncesSet: Set<string>;
+        softBouncesSet: Set<string>;
+      }
+    >();
+    const ensureStep = (step: number) => {
+      let row = stepMap.get(step);
+      if (!row) {
+        row = {
+          step_number: step,
+          accepted: 0,
+          confirmedDelivered: 0,
+          uniqueOpensSet: new Set(),
+          totalOpens: 0,
+          uniqueClicksSet: new Set(),
+          totalClicks: 0,
+          humanRepliesSet: new Set(),
+          autoRepliesOoo: 0,
+          hardBouncesSet: new Set(),
+          softBouncesSet: new Set(),
+        };
+        stepMap.set(step, row);
+      }
+      return row;
+    };
+
+    const dailyMap = new Map<
+      string,
+      {
+        date: string;
+        sent: number;
+        delivered: number;
+        opens: number;
+        clicks: number;
+        replies: number;
+        positiveReplies: number;
+        negativeReplies: number;
+        bounces: number;
+        meetingsBooked: number;
+      }
+    >();
+    const touchDay = (day: string) => {
+      let row = dailyMap.get(day);
+      if (!row) {
+        row = {
+          date: day,
+          sent: 0,
+          delivered: 0,
+          opens: 0,
+          clicks: 0,
+          replies: 0,
+          positiveReplies: 0,
+          negativeReplies: 0,
+          bounces: 0,
+          meetingsBooked: 0,
+        };
+        dailyMap.set(day, row);
+      }
+      return row;
+    };
+
+    const schedLeadMap = new Map(allScheduled.map((s) => [s.id, s.lead_id]));
+    const linkAgg = new Map<string, { destination_url: string; uniqueSet: Set<string>; total_clicks: number }>();
+    const deliveredSet = new Set<string>();
+    const deliveredLeadSet = new Set<string>();
+    const hardBounceSet = new Set<string>();
+    const hardBounceLeadSet = new Set<string>();
+    const softBounceSet = new Set<string>();
+    const complaintSet = new Set<string>();
+    const unsubSet = new Set<string>();
+    const openEmailSet = new Set<string>();
+    const clickEmailSet = new Set<string>();
+    const humanReplyLeadSet = new Set<string>();
+    const sentLeadSet = new Set<string>();
+    const bookedSet = new Set<string>();
+    let totalOpens = 0;
+    let totalClicks = 0;
+    let autoRepliesOoo = 0;
+
+    for (const ev of events) {
+      const step =
+        ev.email_step ||
+        (ev.scheduled_email_id ? allScheduled.find((s) => s.id === ev.scheduled_email_id)?.step_number : undefined) ||
+        1;
+      const st = ensureStep(step);
+      const key = ev.scheduled_email_id || ev.lead_id || ev.id;
+      const evLeadId = ev.lead_id || (ev.scheduled_email_id ? schedLeadMap.get(ev.scheduled_email_id) : undefined);
+      const evDay = (ev.occurred_at || ev.created_at).slice(0, 10);
+      if (ev.event_type === 'accepted' || ev.event_type === 'sent') {
+        if (evLeadId) sentLeadSet.add(evLeadId);
+        touchDay(evDay).sent += 1;
+      } else if (ev.event_type === 'delivered') {
+        deliveredSet.add(key);
+        if (evLeadId) deliveredLeadSet.add(evLeadId);
+        st.confirmedDelivered += 1;
+        touchDay(evDay).delivered += 1;
+      } else if (ev.event_type === 'opened') {
+        totalOpens += 1;
+        openEmailSet.add(key);
+        st.totalOpens += 1;
+        st.uniqueOpensSet.add(key);
+        touchDay(evDay).opens += 1;
+      } else if (ev.event_type === 'clicked') {
+        totalClicks += 1;
+        clickEmailSet.add(key);
+        st.totalClicks += 1;
+        st.uniqueClicksSet.add(key);
+        touchDay(evDay).clicks += 1;
+        const dest = typeof ev.metadata?.destination_url === 'string' ? ev.metadata.destination_url : '';
+        if (dest) {
+          const entry = linkAgg.get(dest) || { destination_url: dest, uniqueSet: new Set<string>(), total_clicks: 0 };
+          entry.total_clicks += 1;
+          entry.uniqueSet.add(evLeadId || key);
+          linkAgg.set(dest, entry);
+        }
+      } else if (ev.event_type === 'bounced') {
+        hardBounceSet.add(key);
+        if (evLeadId) hardBounceLeadSet.add(evLeadId);
+        st.hardBouncesSet.add(key);
+        touchDay(evDay).bounces += 1;
+      } else if (ev.event_type === 'soft_bounced') {
+        softBounceSet.add(key);
+        st.softBouncesSet.add(key);
+      } else if (ev.event_type === 'complained') {
+        complaintSet.add(key);
+      } else if (ev.event_type === 'unsubscribed') {
+        unsubSet.add(key);
+      } else if (ev.event_type === 'auto_replied') {
+        autoRepliesOoo += 1;
+        st.autoRepliesOoo += 1;
+      } else if (ev.event_type === 'replied' && !ev.is_automated) {
+        if (evLeadId) humanReplyLeadSet.add(evLeadId);
+        st.humanRepliesSet.add(evLeadId || key);
+        touchDay(evDay).replies += 1;
+      } else if (ev.event_type === 'meeting_booked') {
+        const convRef = typeof ev.metadata?.conversation_id === 'string' ? ev.metadata.conversation_id : '';
+        bookedSet.add(convRef || evLeadId || ev.id);
+        touchDay(evDay).meetingsBooked += 1;
+      }
+    }
+
+    const byEmail = scheduled
+      .sort((a, b) => (b.sent_at || b.scheduled_for_utc).localeCompare(a.sent_at || a.scheduled_for_utc))
+      .map((se) => {
+        const l = leadMap.get(se.lead_id);
+        const evs = eventsByEmail.get(se.id) || [];
+        if (se.status === 'sent') {
+          ensureStep(se.step_number).accepted += 1;
+          if (se.lead_id) sentLeadSet.add(se.lead_id);
+        }
+        const opensTotal = evs.filter((e) => e.event_type === 'opened').length;
+        const clicksTotal = evs.filter((e) => e.event_type === 'clicked').length;
+        const hasDelivered = evs.some((e) => e.event_type === 'delivered');
+        const hasHardBounce = evs.some((e) => e.event_type === 'bounced');
+        const hasSoftBounce = evs.some((e) => e.event_type === 'soft_bounced');
+        const hasComplaint = evs.some((e) => e.event_type === 'complained');
+        const humanReplied = evs.some((e) => e.event_type === 'replied' && !e.is_automated);
+        const autoReplied = evs.some((e) => e.event_type === 'auto_replied');
+        const deliveryState: CampaignDetailedAnalytics['byEmail'][number]['delivery_state'] = hasComplaint
+          ? 'complained'
+          : hasHardBounce
+          ? 'hard_bounced'
+          : hasSoftBounce
+          ? 'soft_bounced'
+          : hasDelivered
+          ? 'confirmed_delivered'
+          : se.status === 'sent'
+          ? 'accepted'
+          : se.status === 'failed'
+          ? 'failed'
+          : se.status === 'cancelled'
+          ? 'cancelled'
+          : 'pending';
+
+        return {
+          scheduled_email_id: se.id,
+          lead_id: se.lead_id,
+          lead_name: l ? `${l.first_name} ${l.last_name}`.trim() || l.email : 'Unknown',
+          lead_email: l?.email || '',
+          company_name: l?.company_name || '',
+          step_number: se.step_number,
+          variant_code: se.variant_code,
+          chosen_strategy: se.framework_name || '',
+          subject: se.subject,
+          status: se.status,
+          delivery_state: deliveryState,
+          sent_at: se.sent_at,
+          opens_total: opensTotal,
+          opened_unique: opensTotal > 0,
+          clicks_total: clicksTotal,
+          clicked_unique: clicksTotal > 0,
+          human_replied: humanReplied,
+          auto_replied_ooo: autoReplied,
+        };
+      });
+
+    const acceptedCount = scheduled.filter((s) => s.status === 'sent').length;
+    const pendingCount = scheduled.filter((s) => s.status === 'pending' || s.status === 'processing').length;
+    const failedCount = scheduled.filter((s) => s.status === 'failed').length;
+    const humanConvs = campConvs.filter((c) => !['Bounce', 'Out of office'].includes(c.classification));
+    const positiveSet = new Set<string>();
+    const negativeSet = new Set<string>();
+    const neutralSet = new Set<string>();
+    for (const c of humanConvs) {
+      const rKey = c.lead_id || c.prospect_email || c.id;
+      humanReplyLeadSet.add(rKey);
+      const convDay = (c.last_message_at || c.created_at).slice(0, 10);
+      if (['Interested', 'Positive', 'Meeting request'].includes(c.classification)) {
+        positiveSet.add(rKey);
+        touchDay(convDay).positiveReplies += 1;
+      } else if (['Not interested', 'Objection', 'Unsubscribe'].includes(c.classification)) {
+        negativeSet.add(rKey);
+        touchDay(convDay).negativeReplies += 1;
+      } else {
+        neutralSet.add(rKey);
+      }
+      if (c.meeting_booked) {
+        bookedSet.add(c.id);
+      }
+    }
+
+    const humanReplies = Math.max(humanConvs.length, humanReplyLeadSet.size);
+    const positiveReplies = positiveSet.size;
+    const negativeReplies = negativeSet.size;
+    const neutralReplies = neutralSet.size;
+    const meetingsBooked = bookedSet.size;
+    const eligibleDeliveredEmails = Math.max(deliveredSet.size, Math.max(0, acceptedCount - hardBounceSet.size));
+    const nonBouncedSentRecipients = Array.from(sentLeadSet).filter((lid) => !hardBounceLeadSet.has(lid)).length;
+    const eligibleDeliveredRecipients = Math.max(
+      deliveredLeadSet.size,
+      nonBouncedSentRecipients > 0 ? nonBouncedSentRecipients : Math.max(0, acceptedCount - hardBounceSet.size)
+    );
+
+    const deliveryRate = acceptedCount > 0 ? Number(((deliveredSet.size / acceptedCount) * 100).toFixed(1)) : 0;
+    const bounceRate = acceptedCount > 0 ? Number(((hardBounceSet.size / acceptedCount) * 100).toFixed(1)) : 0;
+    const openRateEstimated =
+      eligibleDeliveredEmails > 0 ? Number(((openEmailSet.size / eligibleDeliveredEmails) * 100).toFixed(1)) : 0;
+    const clickRate =
+      eligibleDeliveredEmails > 0 ? Number(((clickEmailSet.size / eligibleDeliveredEmails) * 100).toFixed(1)) : 0;
+    const replyRate =
+      eligibleDeliveredRecipients > 0 ? Number(((humanReplies / eligibleDeliveredRecipients) * 100).toFixed(1)) : 0;
+    const positiveReplyRate =
+      eligibleDeliveredRecipients > 0 ? Number(((positiveReplies / eligibleDeliveredRecipients) * 100).toFixed(1)) : 0;
+    const meetingBookingRate =
+      eligibleDeliveredRecipients > 0 ? Number(((meetingsBooked / eligibleDeliveredRecipients) * 100).toFixed(1)) : 0;
+
+    return {
+      campaignId,
+      dateRange,
+      disclaimer:
+        'Open counts/rates are estimates affected by Apple MPP, image proxies, and blocked images. SMTP acceptance means the receiving server accepted the message, whereas Confirmed Delivered requires a provider webhook or DSN. Meetings Booked counts only explicitly confirmed bookings.',
+      formulaDefinitions: {
+        deliveryRate: 'Confirmed Delivered Emails (webhook/DSN) / Emails Sent × 100',
+        bounceRate: 'Hard Bounced Emails / Emails Sent × 100',
+        openRate: 'Unique Tracked Opens / Eligible Delivered Emails × 100 (estimate due to Apple MPP/proxies)',
+        replyRate: 'Unique Human Replied Recipients (excluding OOO & bounces) / Eligible Delivered Recipients × 100',
+        positiveReplyRate: 'Unique Positive Replied Recipients / Eligible Delivered Recipients × 100',
+        meetingBookingRate: 'Explicitly Booked Meetings / Eligible Delivered Recipients × 100',
+      },
+      totals: {
+        totalRecipients: campaignLeads.length,
+        accepted: acceptedCount,
+        confirmedDelivered: deliveredSet.size,
+        pending: pendingCount,
+        failed: failedCount,
+        hardBounces: hardBounceSet.size,
+        softBounces: softBounceSet.size,
+        complaints: complaintSet.size,
+        unsubscribes: unsubSet.size,
+        uniqueOpensEstimated: openEmailSet.size,
+        totalOpens,
+        openRateEstimated,
+        uniqueClicks: clickEmailSet.size,
+        totalClicks,
+        clickRate,
+        humanReplies,
+        autoRepliesOoo: Math.max(
+          autoRepliesOoo,
+          campConvs.filter((c) => c.classification === 'Out of office').length
+        ),
+        positiveReplies,
+        negativeReplies,
+        neutralReplies,
+        meetingsBooked,
+        eligibleDeliveredEmails,
+        eligibleDeliveredRecipients,
+        deliveryRate,
+        bounceRate,
+        replyRate,
+        positiveReplyRate,
+        meetingBookingRate,
+      },
+      dailyChart: Array.from(dailyMap.values()).sort((a, b) => a.date.localeCompare(b.date)),
+      byStep: Array.from(stepMap.values())
+        .sort((a, b) => a.step_number - b.step_number)
+        .map((st) => ({
+          step_number: st.step_number,
+          accepted: st.accepted,
+          confirmedDelivered: st.confirmedDelivered,
+          uniqueOpensEstimated: st.uniqueOpensSet.size,
+          totalOpens: st.totalOpens,
+          uniqueClicks: st.uniqueClicksSet.size,
+          totalClicks: st.totalClicks,
+          humanReplies: st.humanRepliesSet.size,
+          autoRepliesOoo: st.autoRepliesOoo,
+          hardBounces: st.hardBouncesSet.size,
+          softBounces: st.softBouncesSet.size,
+        })),
+      byEmail,
+      variantPerformance,
+      topLinks: Array.from(linkAgg.values())
+        .map((l) => ({
+          destination_url: l.destination_url,
+          unique_clicks: l.uniqueSet.size,
+          total_clicks: l.total_clicks,
+        }))
+        .sort((a, b) => b.total_clicks - a.total_clicks)
+        .slice(0, 15),
     };
   },
 
@@ -6188,35 +7281,175 @@ export const db = {
     };
   },
 
-  async recordEmailEvent(input: Omit<EmailEvent, 'id' | 'created_at'>): Promise<EmailEvent> {
+  async recordEmailEvent(
+    input: Omit<EmailEvent, 'id' | 'created_at'>
+  ): Promise<EmailEvent & { deduplicated?: boolean }> {
+    const now = nowIso();
+    const idempKey = input.idempotency_key ? String(input.idempotency_key).trim() : null;
+    const isAutomated = Boolean(input.is_automated);
+    const emailStep = input.email_step ?? null;
+    const occurredAt = input.occurred_at || now;
+
+    const mapEvent = (r: Record<string, unknown>): EmailEvent => ({
+      id: String(r.id),
+      organization_id: String(r.organization_id),
+      scheduled_email_id: r.scheduled_email_id ? String(r.scheduled_email_id) : null,
+      campaign_id: r.campaign_id ? String(r.campaign_id) : null,
+      lead_id: r.lead_id ? String(r.lead_id) : null,
+      mailbox_id: r.mailbox_id ? String(r.mailbox_id) : null,
+      event_type: r.event_type as EmailEventType,
+      email_step: r.email_step !== null && r.email_step !== undefined ? Number(r.email_step) : null,
+      is_unique: Boolean(r.is_unique),
+      is_automated: Boolean(r.is_automated),
+      idempotency_key: r.idempotency_key ? String(r.idempotency_key) : null,
+      occurred_at: r.occurred_at ? String(r.occurred_at) : null,
+      metadata: parseJson<Record<string, unknown>>(r.metadata, {}),
+      created_at: String(r.created_at),
+    });
+
+    if (idempKey) {
+      if (supabaseClient && activeDriver === 'supabase') {
+        const { data: existing } = await supabaseClient
+          .from('email_events')
+          .select('*')
+          .eq('organization_id', input.organization_id)
+          .eq('idempotency_key', idempKey)
+          .maybeSingle();
+        if (existing) {
+          return { ...mapEvent(existing as Record<string, unknown>), deduplicated: true };
+        }
+      } else {
+        const existing = sqlite
+          .prepare('SELECT * FROM email_events WHERE organization_id = ? AND idempotency_key = ? LIMIT 1')
+          .get(input.organization_id, idempKey) as Record<string, unknown> | undefined;
+        if (existing) {
+          return { ...mapEvent(existing), deduplicated: true };
+        }
+      }
+    }
+
+    let isUnique = input.is_unique;
+    if (isUnique === undefined) {
+      if (input.event_type === 'opened' || input.event_type === 'clicked') {
+        if (input.scheduled_email_id) {
+          if (supabaseClient && activeDriver === 'supabase') {
+            const { count } = await supabaseClient
+              .from('email_events')
+              .select('id', { count: 'exact', head: true })
+              .eq('organization_id', input.organization_id)
+              .eq('scheduled_email_id', input.scheduled_email_id)
+              .eq('event_type', input.event_type);
+            isUnique = Number(count || 0) === 0;
+          } else {
+            const row = sqlite
+              .prepare(
+                'SELECT 1 AS found FROM email_events WHERE organization_id = ? AND scheduled_email_id = ? AND event_type = ? LIMIT 1'
+              )
+              .get(input.organization_id, input.scheduled_email_id, input.event_type) as { found?: number } | undefined;
+            isUnique = !row?.found;
+          }
+        } else {
+          isUnique = true;
+        }
+      } else {
+        isUnique = true;
+      }
+    }
+
     const rec: EmailEvent = {
       id: newId(),
       ...input,
-      created_at: nowIso(),
+      email_step: emailStep,
+      is_unique: Boolean(isUnique),
+      is_automated: isAutomated,
+      idempotency_key: idempKey,
+      occurred_at: occurredAt,
+      created_at: now,
     };
+
     if (supabaseClient && activeDriver === 'supabase') {
-      await supabaseClient.from('email_events').insert(rec);
-      return rec;
+      const { error } = await runSupabaseMutationWithColFallback(
+        'email_events',
+        rec as unknown as Record<string, unknown>,
+        (san) => supabaseClient!.from('email_events').insert(san)
+      );
+      if (error && idempKey && /duplicate|unique/i.test(error.message || '')) {
+        const { data: existing } = await supabaseClient
+          .from('email_events')
+          .select('*')
+          .eq('organization_id', input.organization_id)
+          .eq('idempotency_key', idempKey)
+          .maybeSingle();
+        if (existing) return { ...mapEvent(existing as Record<string, unknown>), deduplicated: true };
+      }
+      return { ...rec, deduplicated: false };
+    }
+    try {
+      sqlite
+        .prepare(
+          `INSERT INTO email_events (id, organization_id, scheduled_email_id, campaign_id, lead_id, mailbox_id, event_type, email_step, is_unique, is_automated, idempotency_key, occurred_at, metadata, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          rec.id,
+          rec.organization_id,
+          rec.scheduled_email_id,
+          rec.campaign_id,
+          rec.lead_id,
+          rec.mailbox_id,
+          rec.event_type,
+          rec.email_step,
+          rec.is_unique ? 1 : 0,
+          rec.is_automated ? 1 : 0,
+          rec.idempotency_key,
+          rec.occurred_at,
+          JSON.stringify(rec.metadata || {}),
+          rec.created_at
+        );
+      return { ...rec, deduplicated: false };
+    } catch (err) {
+      if (idempKey && err instanceof Error && /unique/i.test(err.message)) {
+        const existing = sqlite
+          .prepare('SELECT * FROM email_events WHERE organization_id = ? AND idempotency_key = ? LIMIT 1')
+          .get(input.organization_id, idempKey) as Record<string, unknown> | undefined;
+        if (existing) return { ...mapEvent(existing), deduplicated: true };
+      }
+      throw err;
+    }
+  },
+
+  async deleteEmailEventByIdempotencyKey(organizationId: string, idempotencyKey: string): Promise<void> {
+    if (!idempotencyKey) return;
+    if (supabaseClient && activeDriver === 'supabase') {
+      await supabaseClient
+        .from('email_events')
+        .delete()
+        .eq('organization_id', organizationId)
+        .eq('idempotency_key', idempotencyKey);
+      return;
     }
     sqlite
-      .prepare(
-        'INSERT INTO email_events (id, organization_id, scheduled_email_id, campaign_id, lead_id, mailbox_id, event_type, metadata, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)'
-      )
-      .run(
-        rec.id,
-        rec.organization_id,
-        rec.scheduled_email_id,
-        rec.campaign_id,
-        rec.lead_id,
-        rec.mailbox_id,
-        rec.event_type,
-        JSON.stringify(rec.metadata || {}),
-        rec.created_at
-      );
-    return rec;
+      .prepare('DELETE FROM email_events WHERE organization_id = ? AND idempotency_key = ?')
+      .run(organizationId, idempotencyKey);
   },
 
   async listEmailEvents(organizationId: string, limit = 500): Promise<EmailEvent[]> {
+    const mapEv = (r: Record<string, unknown>): EmailEvent => ({
+      id: String(r.id),
+      organization_id: String(r.organization_id),
+      scheduled_email_id: r.scheduled_email_id ? String(r.scheduled_email_id) : null,
+      campaign_id: r.campaign_id ? String(r.campaign_id) : null,
+      lead_id: r.lead_id ? String(r.lead_id) : null,
+      mailbox_id: r.mailbox_id ? String(r.mailbox_id) : null,
+      event_type: r.event_type as EmailEventType,
+      email_step: r.email_step !== null && r.email_step !== undefined ? Number(r.email_step) : null,
+      is_unique: Boolean(r.is_unique),
+      is_automated: Boolean(r.is_automated),
+      idempotency_key: r.idempotency_key ? String(r.idempotency_key) : null,
+      occurred_at: r.occurred_at ? String(r.occurred_at) : null,
+      metadata: parseJson<Record<string, unknown>>(r.metadata, {}),
+      created_at: String(r.created_at),
+    });
     if (supabaseClient && activeDriver === 'supabase') {
       const { data } = await supabaseClient
         .from('email_events')
@@ -6224,22 +7457,78 @@ export const db = {
         .eq('organization_id', organizationId)
         .order('created_at', { ascending: false })
         .limit(limit);
-      return (data || []) as EmailEvent[];
+      return (data || []).map((r) => mapEv(r as Record<string, unknown>));
     }
     const rows = sqlite
       .prepare('SELECT * FROM email_events WHERE organization_id = ? ORDER BY created_at DESC LIMIT ?')
       .all(organizationId, limit) as Array<Record<string, unknown>>;
-    return rows.map((r) => ({
+    return rows.map(mapEv);
+  },
+
+  async listEmailEventsForLead(organizationId: string, leadId: string, limit = 300): Promise<EmailEvent[]> {
+    const mapEv = (r: Record<string, unknown>): EmailEvent => ({
       id: String(r.id),
       organization_id: String(r.organization_id),
       scheduled_email_id: r.scheduled_email_id ? String(r.scheduled_email_id) : null,
       campaign_id: r.campaign_id ? String(r.campaign_id) : null,
       lead_id: r.lead_id ? String(r.lead_id) : null,
       mailbox_id: r.mailbox_id ? String(r.mailbox_id) : null,
-      event_type: r.event_type as EmailEvent['event_type'],
+      event_type: r.event_type as EmailEventType,
+      email_step: r.email_step !== null && r.email_step !== undefined ? Number(r.email_step) : null,
+      is_unique: Boolean(r.is_unique),
+      is_automated: Boolean(r.is_automated),
+      idempotency_key: r.idempotency_key ? String(r.idempotency_key) : null,
+      occurred_at: r.occurred_at ? String(r.occurred_at) : null,
       metadata: parseJson<Record<string, unknown>>(r.metadata, {}),
       created_at: String(r.created_at),
-    }));
+    });
+    if (supabaseClient && activeDriver === 'supabase') {
+      const { data } = await supabaseClient
+        .from('email_events')
+        .select('*')
+        .eq('organization_id', organizationId)
+        .eq('lead_id', leadId)
+        .order('created_at', { ascending: false })
+        .limit(limit);
+      return (data || []).map((r) => mapEv(r as Record<string, unknown>));
+    }
+    const rows = sqlite
+      .prepare('SELECT * FROM email_events WHERE organization_id = ? AND lead_id = ? ORDER BY created_at DESC LIMIT ?')
+      .all(organizationId, leadId, limit) as Array<Record<string, unknown>>;
+    return rows.map(mapEv);
+  },
+
+  async listEmailEventsForCampaign(organizationId: string, campaignId: string, limit = 5000): Promise<EmailEvent[]> {
+    const mapEv = (r: Record<string, unknown>): EmailEvent => ({
+      id: String(r.id),
+      organization_id: String(r.organization_id),
+      scheduled_email_id: r.scheduled_email_id ? String(r.scheduled_email_id) : null,
+      campaign_id: r.campaign_id ? String(r.campaign_id) : null,
+      lead_id: r.lead_id ? String(r.lead_id) : null,
+      mailbox_id: r.mailbox_id ? String(r.mailbox_id) : null,
+      event_type: r.event_type as EmailEventType,
+      email_step: r.email_step !== null && r.email_step !== undefined ? Number(r.email_step) : null,
+      is_unique: Boolean(r.is_unique),
+      is_automated: Boolean(r.is_automated),
+      idempotency_key: r.idempotency_key ? String(r.idempotency_key) : null,
+      occurred_at: r.occurred_at ? String(r.occurred_at) : null,
+      metadata: parseJson<Record<string, unknown>>(r.metadata, {}),
+      created_at: String(r.created_at),
+    });
+    if (supabaseClient && activeDriver === 'supabase') {
+      const { data } = await supabaseClient
+        .from('email_events')
+        .select('*')
+        .eq('organization_id', organizationId)
+        .eq('campaign_id', campaignId)
+        .order('created_at', { ascending: false })
+        .limit(limit);
+      return (data || []).map((r) => mapEv(r as Record<string, unknown>));
+    }
+    const rows = sqlite
+      .prepare('SELECT * FROM email_events WHERE organization_id = ? AND campaign_id = ? ORDER BY created_at DESC LIMIT ?')
+      .all(organizationId, campaignId, limit) as Array<Record<string, unknown>>;
+    return rows.map(mapEv);
   },
 
   // ===== Suppression =====
@@ -6333,9 +7622,17 @@ export const db = {
 
   // ===== Conversations & Messages (Unified Inbox) =====
   async listConversations(organizationId: string): Promise<Conversation[]> {
+    const mapConv = (r: Record<string, unknown>): Conversation => ({
+      ...(r as unknown as Conversation),
+      is_read: Boolean(r.is_read),
+      is_archived: Boolean(r.is_archived),
+      meeting_booked: Boolean(r.meeting_booked),
+      meeting_booked_at: r.meeting_booked_at ? String(r.meeting_booked_at) : null,
+      meeting_notes: String(r.meeting_notes || ''),
+    });
     if (supabaseClient && activeDriver === 'supabase') {
       const client = supabaseClient!;
-      const rows = await fetchAllSupabaseRows<Conversation>((from, to) =>
+      const rows = await fetchAllSupabaseRows<Record<string, unknown>>((from, to) =>
         client
           .from('conversations')
           .select('*')
@@ -6344,23 +7641,23 @@ export const db = {
           .order('id', { ascending: true })
           .range(from, to)
       );
-      return rows.map((r) => ({
-        ...r,
-        is_read: Boolean(r.is_read),
-        is_archived: Boolean(r.is_archived),
-      }));
+      return rows.map(mapConv);
     }
     const rows = sqlite
       .prepare('SELECT * FROM conversations WHERE organization_id = ? ORDER BY last_message_at DESC')
       .all(organizationId) as Array<Record<string, unknown>>;
-    return rows.map((r) => ({
-      ...(r as unknown as Conversation),
-      is_read: Boolean(r.is_read),
-      is_archived: Boolean(r.is_archived),
-    }));
+    return rows.map(mapConv);
   },
 
   async getConversation(organizationId: string, id: string): Promise<Conversation | null> {
+    const mapConv = (r: Record<string, unknown>): Conversation => ({
+      ...(r as unknown as Conversation),
+      is_read: Boolean(r.is_read),
+      is_archived: Boolean(r.is_archived),
+      meeting_booked: Boolean(r.meeting_booked),
+      meeting_booked_at: r.meeting_booked_at ? String(r.meeting_booked_at) : null,
+      meeting_notes: String(r.meeting_notes || ''),
+    });
     if (supabaseClient && activeDriver === 'supabase') {
       const { data } = await supabaseClient
         .from('conversations')
@@ -6368,12 +7665,12 @@ export const db = {
         .eq('organization_id', organizationId)
         .eq('id', id)
         .maybeSingle();
-      return data ? ({ ...data, is_read: Boolean(data.is_read), is_archived: Boolean(data.is_archived) } as Conversation) : null;
+      return data ? mapConv(data as Record<string, unknown>) : null;
     }
     const row = sqlite
       .prepare('SELECT * FROM conversations WHERE organization_id = ? AND id = ?')
       .get(organizationId, id) as Record<string, unknown> | undefined;
-    return row ? ({ ...(row as unknown as Conversation), is_read: Boolean(row.is_read), is_archived: Boolean(row.is_archived) }) : null;
+    return row ? mapConv(row) : null;
   },
 
   async findOrCreateConversation(
@@ -6384,9 +7681,18 @@ export const db = {
       lead_id?: string | null;
       campaign_id?: string | null;
       mailbox_id?: string | null;
+      scheduled_email_id?: string | null;
       subject: string;
     }
   ): Promise<Conversation> {
+    const mapConv = (r: Record<string, unknown>): Conversation => ({
+      ...(r as unknown as Conversation),
+      is_read: Boolean(r.is_read),
+      is_archived: Boolean(r.is_archived),
+      meeting_booked: Boolean(r.meeting_booked),
+      meeting_booked_at: r.meeting_booked_at ? String(r.meeting_booked_at) : null,
+      meeting_notes: String(r.meeting_notes || ''),
+    });
     const norm = input.prospect_email.trim().toLowerCase();
     if (supabaseClient && activeDriver === 'supabase') {
       const { data: existing } = await supabaseClient
@@ -6397,13 +7703,13 @@ export const db = {
         .order('last_message_at', { ascending: false })
         .limit(1)
         .maybeSingle();
-      if (existing) return existing as Conversation;
+      if (existing) return mapConv(existing as Record<string, unknown>);
     } else {
       const existing = sqlite
         .prepare('SELECT * FROM conversations WHERE organization_id = ? AND prospect_email = ? ORDER BY last_message_at DESC LIMIT 1')
         .get(organizationId, norm) as Record<string, unknown> | undefined;
       if (existing) {
-        return { ...(existing as unknown as Conversation), is_read: Boolean(existing.is_read), is_archived: Boolean(existing.is_archived) };
+        return mapConv(existing);
       }
     }
 
@@ -6414,6 +7720,7 @@ export const db = {
       lead_id: input.lead_id ?? null,
       campaign_id: input.campaign_id ?? null,
       mailbox_id: input.mailbox_id ?? null,
+      scheduled_email_id: input.scheduled_email_id ?? null,
       prospect_email: norm,
       prospect_name: input.prospect_name || norm,
       subject: input.subject || '(No Subject)',
@@ -6422,16 +7729,23 @@ export const db = {
       classification_reason: '',
       is_read: false,
       is_archived: false,
+      meeting_booked: false,
+      meeting_booked_at: null,
+      meeting_notes: '',
       last_message_at: now,
       created_at: now,
     };
     if (supabaseClient && activeDriver === 'supabase') {
-      await supabaseClient.from('conversations').insert(conv);
+      await runSupabaseMutationWithColFallback(
+        'conversations',
+        conv as unknown as Record<string, unknown>,
+        (san) => supabaseClient!.from('conversations').insert(san)
+      );
     } else {
       sqlite
         .prepare(
-          `INSERT INTO conversations (id, organization_id, lead_id, campaign_id, mailbox_id, prospect_email, prospect_name, subject, classification, classification_confidence, classification_reason, is_read, is_archived, last_message_at, created_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', 0, 0, ?, ?)`
+          `INSERT INTO conversations (id, organization_id, lead_id, campaign_id, mailbox_id, scheduled_email_id, prospect_email, prospect_name, subject, classification, classification_confidence, classification_reason, is_read, is_archived, meeting_booked, meeting_booked_at, meeting_notes, last_message_at, created_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, '', 0, 0, 0, NULL, '', ?, ?)`
         )
         .run(
           conv.id,
@@ -6439,6 +7753,7 @@ export const db = {
           conv.lead_id,
           conv.campaign_id,
           conv.mailbox_id,
+          conv.scheduled_email_id ?? null,
           conv.prospect_email,
           conv.prospect_name,
           conv.subject,
@@ -6457,11 +7772,15 @@ export const db = {
       'lead_id',
       'campaign_id',
       'mailbox_id',
+      'scheduled_email_id',
       'classification',
       'classification_confidence',
       'classification_reason',
       'is_read',
       'is_archived',
+      'meeting_booked',
+      'meeting_booked_at',
+      'meeting_notes',
       'last_message_at',
     ];
     const cleanPatch: Record<string, unknown> = {};
@@ -6473,29 +7792,50 @@ export const db = {
     }
     const merged = { ...existing, ...(cleanPatch as Partial<Conversation>) };
     if (supabaseClient && activeDriver === 'supabase') {
-      const { data } = await supabaseClient
-        .from('conversations')
-        .update(cleanPatch)
-        .eq('organization_id', organizationId)
-        .eq('id', id)
-        .select('*')
-        .single();
-      return data as Conversation;
+      const { data } = await runSupabaseMutationWithColFallback(
+        'conversations',
+        cleanPatch,
+        (san) =>
+          supabaseClient!
+            .from('conversations')
+            .update(san)
+            .eq('organization_id', organizationId)
+            .eq('id', id)
+            .select('*')
+            .single()
+      );
+      if (data) {
+        return {
+          ...(data as Conversation),
+          is_read: Boolean((data as Record<string, unknown>).is_read),
+          is_archived: Boolean((data as Record<string, unknown>).is_archived),
+          meeting_booked: Boolean((data as Record<string, unknown>).meeting_booked),
+          meeting_booked_at: (data as Record<string, unknown>).meeting_booked_at
+            ? String((data as Record<string, unknown>).meeting_booked_at)
+            : null,
+          meeting_notes: String((data as Record<string, unknown>).meeting_notes || ''),
+        };
+      }
+      return merged;
     }
     sqlite
       .prepare(
-        `UPDATE conversations SET lead_id=?, campaign_id=?, mailbox_id=?, classification=?, classification_confidence=?, classification_reason=?, is_read=?, is_archived=?, last_message_at=?
+        `UPDATE conversations SET lead_id=?, campaign_id=?, mailbox_id=?, scheduled_email_id=?, classification=?, classification_confidence=?, classification_reason=?, is_read=?, is_archived=?, meeting_booked=?, meeting_booked_at=?, meeting_notes=?, last_message_at=?
          WHERE organization_id=? AND id=?`
       )
       .run(
         merged.lead_id,
         merged.campaign_id,
         merged.mailbox_id,
+        merged.scheduled_email_id ?? null,
         merged.classification,
         merged.classification_confidence,
         merged.classification_reason,
         merged.is_read ? 1 : 0,
         merged.is_archived ? 1 : 0,
+        merged.meeting_booked ? 1 : 0,
+        merged.meeting_booked_at ?? null,
+        merged.meeting_notes ?? '',
         merged.last_message_at,
         organizationId,
         id
@@ -6776,6 +8116,74 @@ export const db = {
         .select('*')
         .eq('organization_id', organizationId)
         .order('version_number', { ascending: false });
+
+      let upgradedAny = false;
+      for (const a of agents || []) {
+        const rawCfg = (configs || []).find((c) => c.agent_id === a.id) as Record<string, unknown> | undefined;
+        if (!rawCfg) continue;
+        const cfg = mapCfg(rawCfg);
+        const tmpl = DEFAULT_AGENTS.find((t) => t.slug === (a.slug as AgentSlug));
+        if (
+          tmpl &&
+          (cfg.active_version === 1 || cfg.active_version === 2) &&
+          cfg.system_instructions !== tmpl.system_instructions &&
+          isLegacyUneditedV1Prompt(a.slug as AgentSlug, cfg.system_instructions)
+        ) {
+          const matchingVer = (versions || []).find((v) => v.agent_id === a.id && v.version_number === cfg.active_version);
+          if (matchingVer?.created_by && matchingVer.created_by !== 'system') continue;
+          const now = nowIso();
+          const nextVersion = cfg.active_version + 1;
+          await supabaseClient.from('ai_agents').update({ description: tmpl.description }).eq('id', a.id);
+          await supabaseClient
+            .from('agent_configurations')
+            .update({
+              system_instructions: tmpl.system_instructions,
+              active_version: nextVersion,
+              updated_at: now,
+            })
+            .eq('agent_id', a.id);
+          await supabaseClient.from('prompt_versions').insert({
+            id: newId(),
+            organization_id: organizationId,
+            agent_id: a.id,
+            version_number: nextVersion,
+            model: cfg.model,
+            system_instructions: tmpl.system_instructions,
+            temperature: cfg.temperature,
+            change_note: 'Upgraded system prompt for GLIDE Expanded Offer, Research & Analytics',
+            created_by: 'system',
+            created_at: now,
+          });
+          upgradedAny = true;
+        }
+      }
+
+      if (upgradedAny) {
+        const { data: agents2 } = await supabaseClient
+          .from('ai_agents')
+          .select('*')
+          .eq('organization_id', organizationId)
+          .order('created_at', { ascending: true });
+        const { data: configs2 } = await supabaseClient
+          .from('agent_configurations')
+          .select('*')
+          .eq('organization_id', organizationId);
+        const { data: versions2 } = await supabaseClient
+          .from('prompt_versions')
+          .select('*')
+          .eq('organization_id', organizationId)
+          .order('version_number', { ascending: false });
+        return (agents2 || []).map((a) => {
+          const rawCfg = (configs2 || []).find((c) => c.agent_id === a.id) as Record<string, unknown>;
+          return {
+            ...(a as AIAgent),
+            is_enabled: Boolean(a.is_enabled),
+            config: mapCfg(rawCfg || {}),
+            versions: (versions2 || []).filter((v) => v.agent_id === a.id) as PromptVersion[],
+          };
+        });
+      }
+
       return (agents || []).map((a) => {
         const rawCfg = (configs || []).find((c) => c.agent_id === a.id) as Record<string, unknown>;
         return {
@@ -6962,6 +8370,30 @@ export const db = {
           now
         );
     }
+  },
+
+  async resetAgentToDefaultPrompt(
+    organizationId: string,
+    agentId: string,
+    updatedBy: string
+  ): Promise<void> {
+    const agents = await this.listAgentsWithConfigs(organizationId);
+    const target = agents.find((a) => a.id === agentId);
+    if (!target || !target.config) throw new Error('Agent not found.');
+    const tmpl = DEFAULT_AGENTS.find((t) => t.slug === target.slug);
+    if (!tmpl) throw new Error('Default template not found for this agent.');
+
+    if (supabaseClient && activeDriver === 'supabase') {
+      await supabaseClient.from('ai_agents').update({ description: tmpl.description }).eq('id', agentId);
+    } else {
+      sqlite.prepare('UPDATE ai_agents SET description = ? WHERE id = ?').run(tmpl.description, agentId);
+    }
+
+    await this.updateAgentConfig(organizationId, agentId, {
+      system_instructions: tmpl.system_instructions,
+      change_note: 'Loaded recommended GLIDE AI Intelligence & Analytics prompt',
+      updated_by: updatedBy,
+    });
   },
 
   // ===== Background Jobs =====
@@ -9053,17 +10485,30 @@ export const db = {
 
     const stats: Record<
       VariantCode,
-      { sent: number; opens: Set<string>; replies: Set<string>; positive: Set<string>; negative: Set<string>; bounces: Set<string> }
+      {
+        sent: number;
+        sentLeads: Set<string>;
+        opens: Set<string>;
+        totalOpens: number;
+        clicks: Set<string>;
+        totalClicks: number;
+        replies: Set<string>;
+        positive: Set<string>;
+        negative: Set<string>;
+        meetings: Set<string>;
+        bounces: Set<string>;
+      }
     > = {
-      A: { sent: 0, opens: new Set(), replies: new Set(), positive: new Set(), negative: new Set(), bounces: new Set() },
-      B: { sent: 0, opens: new Set(), replies: new Set(), positive: new Set(), negative: new Set(), bounces: new Set() },
-      C: { sent: 0, opens: new Set(), replies: new Set(), positive: new Set(), negative: new Set(), bounces: new Set() },
+      A: { sent: 0, sentLeads: new Set(), opens: new Set(), totalOpens: 0, clicks: new Set(), totalClicks: 0, replies: new Set(), positive: new Set(), negative: new Set(), meetings: new Set(), bounces: new Set() },
+      B: { sent: 0, sentLeads: new Set(), opens: new Set(), totalOpens: 0, clicks: new Set(), totalClicks: 0, replies: new Set(), positive: new Set(), negative: new Set(), meetings: new Set(), bounces: new Set() },
+      C: { sent: 0, sentLeads: new Set(), opens: new Set(), totalOpens: 0, clicks: new Set(), totalClicks: 0, replies: new Set(), positive: new Set(), negative: new Set(), meetings: new Set(), bounces: new Set() },
     };
 
     for (const s of scheduled) {
       if (s.status === 'sent') {
         const v = normalizeVariantCode(s.variant_code, 1);
         stats[v].sent += 1;
+        if (s.lead_id) stats[v].sentLeads.add(s.lead_id);
       }
     }
 
@@ -9075,15 +10520,27 @@ export const db = {
         1
       );
       const key = ev.scheduled_email_id || ev.lead_id || ev.id;
-      if (ev.event_type === 'opened') stats[v].opens.add(key);
+      if (ev.event_type === 'opened') {
+        stats[v].opens.add(key);
+        stats[v].totalOpens += 1;
+      }
+      if (ev.event_type === 'clicked') {
+        stats[v].clicks.add(key);
+        stats[v].totalClicks += 1;
+      }
       if (ev.event_type === 'bounced' && ev.lead_id) stats[v].bounces.add(ev.lead_id);
-      if (ev.event_type === 'replied' && ev.lead_id) stats[v].replies.add(ev.lead_id);
+      if (ev.event_type === 'replied' && !ev.is_automated && ev.lead_id) stats[v].replies.add(ev.lead_id);
+      if (ev.event_type === 'meeting_booked') {
+        const convRef = typeof ev.metadata?.conversation_id === 'string' ? ev.metadata.conversation_id : '';
+        stats[v].meetings.add(convRef || ev.lead_id || ev.id);
+      }
     }
 
     for (const c of conversations) {
       if (['Bounce', 'Out of office'].includes(c.classification)) continue;
       if (!c.lead_id) continue;
-      const v = leadLatestVariant.get(c.lead_id);
+      const schedMatch = c.scheduled_email_id ? scheduledMap.get(c.scheduled_email_id) : undefined;
+      const v = schedMatch ? normalizeVariantCode(schedMatch.variant_code, 1) : leadLatestVariant.get(c.lead_id);
       if (!v) continue;
       stats[v].replies.add(c.lead_id);
       if (['Interested', 'Positive', 'Meeting request'].includes(c.classification)) {
@@ -9091,31 +10548,94 @@ export const db = {
       } else if (['Not interested', 'Objection', 'Unsubscribe'].includes(c.classification)) {
         stats[v].negative.add(c.lead_id);
       }
+      if (c.meeting_booked) {
+        stats[v].meetings.add(c.id);
+      }
     }
 
     return (['A', 'B', 'C'] as VariantCode[]).map((code) => {
       const st = stats[code];
-      const delivered = Math.max(0, st.sent - st.bounces.size);
-      const replyRate = delivered > 0 ? Number(((st.replies.size / delivered) * 100).toFixed(1)) : 0;
-      const positiveRate = delivered > 0 ? Number(((st.positive.size / delivered) * 100).toFixed(1)) : 0;
+      const deliveredEmails = Math.max(0, st.sent - st.bounces.size);
+      const nonBouncedRecipients = Array.from(st.sentLeads).filter((lid) => !st.bounces.has(lid)).length;
+      const recipientDenom = nonBouncedRecipients > 0 ? nonBouncedRecipients : deliveredEmails;
+      const replyRate = recipientDenom > 0 ? Number(((st.replies.size / recipientDenom) * 100).toFixed(1)) : 0;
+      const positiveRate = recipientDenom > 0 ? Number(((st.positive.size / recipientDenom) * 100).toFixed(1)) : 0;
+      const meetingRate = recipientDenom > 0 ? Number(((st.meetings.size / recipientDenom) * 100).toFixed(1)) : 0;
       const bounceRate = st.sent > 0 ? Number(((st.bounces.size / st.sent) * 100).toFixed(1)) : 0;
+      const ctr = deliveredEmails > 0 ? Number(((st.clicks.size / deliveredEmails) * 100).toFixed(1)) : 0;
       return {
         variant_code: code,
         framework_name: variantLabels[code],
         sent: st.sent,
-        delivered,
+        delivered: deliveredEmails,
         opens: st.opens.size,
+        unique_opens: st.opens.size,
+        clicks: st.totalClicks,
+        unique_clicks: st.clicks.size,
+        ctr,
         replies: st.replies.size,
         positive_replies: st.positive.size,
         negative_replies: st.negative.size,
+        meetings_booked: st.meetings.size,
         bounces: st.bounces.size,
         reply_rate: replyRate,
         positive_rate: positiveRate,
+        meeting_rate: meetingRate,
         bounce_rate: bounceRate,
-        is_statistically_significant: delivered >= MIN_SAMPLE_SIZE,
+        is_statistically_significant: recipientDenom >= MIN_SAMPLE_SIZE,
         min_sample_size: MIN_SAMPLE_SIZE,
       };
     });
+  },
+
+  async applyGlideOfferKnowledge(organizationId: string): Promise<{ added: number; updated: number; preservedCustom: number }> {
+    const existing = await this.listKnowledge(organizationId);
+    const byTitle = new Map(existing.map((e) => [e.title.trim().toLowerCase(), e]));
+    let added = 0;
+    let updated = 0;
+    let preservedCustom = 0;
+
+    const legacyDefaultSnippets = [
+      'GLIDE Media builds practical after-hours call answering',
+      '1. 24/7 Call Coverage & After-Hours Receptionist:',
+      'Merged Hyper-Personalized Cold Email Playbook',
+      'Subject Line Training (Synthesized from 10M+ Cold Email Data',
+      'Speak directly to operational realities of local trade owners',
+      'Objection: "We already have an office receptionist',
+    ];
+
+    for (const tmpl of DEFAULT_KNOWLEDGE_ENTRIES) {
+      const match = byTitle.get(tmpl.title.trim().toLowerCase());
+      if (!match) {
+        await this.createKnowledgeEntry({
+          organization_id: organizationId,
+          title: tmpl.title,
+          category: tmpl.category,
+          content: tmpl.content,
+          status: 'pending',
+          chunk_count: 0,
+        });
+        added += 1;
+      } else if (match.content.trim() === tmpl.content.trim()) {
+        continue;
+      } else if (legacyDefaultSnippets.some((snip) => match.content.includes(snip))) {
+        await this.updateKnowledgeEntry(organizationId, match.id, {
+          category: tmpl.category,
+          content: tmpl.content,
+          status: 'pending',
+        });
+        updated += 1;
+      } else {
+        preservedCustom += 1;
+      }
+    }
+    const defaultTitleSet = new Set(DEFAULT_KNOWLEDGE_ENTRIES.map((t) => t.title.trim().toLowerCase()));
+    for (const entry of existing) {
+      if (!defaultTitleSet.has(entry.title.trim().toLowerCase())) {
+        preservedCustom += 1;
+      }
+    }
+    return { added, updated, preservedCustom };
   },
 
   // ===== Universal AI API Key Management, Rate Limits & Usage Telemetry =====

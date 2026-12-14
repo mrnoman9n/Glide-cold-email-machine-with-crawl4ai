@@ -10,17 +10,22 @@ export function useRealtimeSocket(
   token: string | null,
   onEvent: (evt: RealtimeEvent) => void,
   enabled = Boolean(token),
-  onUnauthenticated?: () => void
+  onUnauthenticated?: () => void,
+  onReconnect?: () => void
 ): { status: 'connected' | 'connecting' | 'disconnected' } {
   const [status, setStatus] = useState<'connected' | 'connecting' | 'disconnected'>('disconnected');
   const handlerRef = useRef(onEvent);
   handlerRef.current = onEvent;
   const unauthRef = useRef(onUnauthenticated);
   unauthRef.current = onUnauthenticated;
+  const reconnectRef = useRef(onReconnect);
+  reconnectRef.current = onReconnect;
   const unauthNotifiedRef = useRef(false);
+  const hasConnectedOnceRef = useRef(false);
 
   useEffect(() => {
     unauthNotifiedRef.current = false;
+    hasConnectedOnceRef.current = false;
     if (!enabled && !token) {
       setStatus('disconnected');
       return;
@@ -59,6 +64,11 @@ export function useRealtimeSocket(
           if (parsed.event === 'ws:connected') {
             setStatus('connected');
             unauthNotifiedRef.current = false;
+            if (hasConnectedOnceRef.current) {
+              reconnectRef.current?.();
+            } else {
+              hasConnectedOnceRef.current = true;
+            }
             return;
           }
 

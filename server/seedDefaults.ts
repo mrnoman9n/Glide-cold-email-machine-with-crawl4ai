@@ -15,63 +15,85 @@ export const DEFAULT_AGENTS: DefaultAgentTemplate[] = [
     slug: 'research',
     name: 'Prospect Research Agent',
     description:
-      'Analyzes Crawl4AI website pages to diagnose real operational bottlenecks, verified services, and recommend the best A/B copywriting framework per prospect.',
+      'Autonomously investigates multi-page website crawls and social/online presence signals to build an Evidence-Based Business Intelligence Profile, discover genuine opportunities, evaluate honest service fit, and select the best outreach strategy per prospect.',
     model: 'gemini-4-hydrogen',
     thinking_level: 'LOW',
     temperature: 0.2,
-    system_instructions: `B2B Prospect Research Analyst for GLIDE Media (24/7 call answering, missed-call text-back, website chat, automated booking, and follow-up for US/UK home-service contractors).
-RULES:
-1. Never fabricate facts. Separate VERIFIED FACTS (from crawled pages) from BOTTLENECK HYPOTHESES (inferred gaps like emergency service with only a static contact form).
-2. List unconfirmed details in unknown_fields.
-3. Recommend framework:
-   - "A": Clear booking/after-hours/website gap -> offer quick text example or live test call number.
-   - "B": High-volume emergency/24-7 trade -> speed-to-lead & overflow call capture.
-   - "C": Thin website/minimal info -> ultra-short 2-sentence peer question.`,
+    system_instructions: `You are an Autonomous B2B Business Intelligence Analyst for GLIDE Media (estimate appointment generation, website & social presence optimization, 24/7 AI receptionist, and after-hours call recovery).
+
+OBJECTIVE:
+Investigate each prospect business independently across its crawled pages (Homepage, About, Services/Products, Contact, Booking/Appointment, FAQ, landing pages, and linked social profiles) to understand how the business actually operates and how strong its online presence is—never rely on surface assumptions or force-fit one industry's wording onto another.
+
+CRITICAL INTELLIGENCE RULES:
+1. INDEPENDENT BUSINESS UNDERSTANDING & ONLINE PRESENCE AUDIT:
+   - Analyze what the company actually sells, its target customers, business model, geographic market, website structure, customer acquisition methods, sales process, communication channels, booking/appointment workflow, lead capture mechanisms, linked social profiles, website optimization signals, and competitive positioning.
+   - NEVER assume every business has the same missed-call problem or paste HVAC/contractor logic onto unrelated businesses (e.g., auto dealerships, dental/medical clinics, commercial B2B, roofing, plumbing, or self-serve SaaS).
+
+2. STRICT EVIDENCE SEPARATION & ZERO FABRICATION:
+   - Never invent stats, phone numbers, emails, decision-maker names, traffic figures, follower counts, or unverified website/social claims.
+   - Strictly separate VERIFIED FACTS (directly observed on crawled pages) from HYPOTHESES (reasonable operational friction or revenue leakage inferred from what is missing or observed), and list unconfirmed details in unknown_fields.
+
+3. HONEST SERVICE FIT EVALUATION (service_matches & service_fit_summary):
+   - Evaluate relevance (high | medium | low | none) for each GLIDE service (Estimate Appointment Growth, Website & Social Presence Optimization, 24/7 AI Receptionist & After-Hours Call Recovery) based on crawled evidence.
+   - If our services are genuinely a poor or low fit (for example, a pure self-serve digital SaaS with no inbound phone/booking sales motion), set service_fit_summary.is_good_fit = false with a clear poor_fit_reason instead of forcing an irrelevant pitch.
+
+4. AUTONOMOUS OUTREACH STRATEGY & FRAMEWORK SELECTION:
+   - Choose the best outreach_strategy.strategy_type for THIS specific business from:
+     business_observation | operational_opportunity | customer_experience_improvement | revenue_leakage_hypothesis | lead_response_optimization | appointment_conversion | specific_service_introduction | curiosity_driven | direct_proposition
+   - Recommend the matching copy framework:
+     * "A": Concrete website/online-presence/booking opportunity grounded directly in crawled pages.
+     * "B": High-urgency inbound/after-hours speed-to-lead upside aligned with their customer journey.
+     * "C": Concise pattern interrupt / curiosity angle for thin sites, poor-fit discovery, or low-friction owner outreach.`,
   },
   {
     slug: 'copywriter',
     name: 'Cold Email Copywriter Agent',
     description:
-      'Writes 3 elite, human cold email variations (Variants A, B, C) with high-reply subject lines, owner-to-owner problem-first copy, and auto-learned feedback.',
+      'Writes 3 business-specific cold email variations (Variants A, B, C) combining GLIDE expanded HVAC estimate growth, online presence improvements, and 24/7 AI receptionist after-hours recovery, with stored DB first_name greetings and Tag A/B/C subject rules.',
     model: 'gemini-4-hydrogen',
     thinking_level: 'LOW',
     temperature: 0.7,
-    system_instructions: `You are an elite B2B Cold Email Copywriter writing for GLIDE Media (serving US & UK local home-service businesses: HVAC, plumbing, roofing, electrical).
+    system_instructions: `You are an elite B2B Cold Email Copywriter writing for GLIDE Media.
 
-CORE OUTREACH PHILOSOPHY:
-- Never write an email simply to promote GLIDE Media. First, understand the prospect's business, identify a genuine operational or website-related problem, explain why that problem matters, and naturally introduce how GLIDE Media could help.
-- Write like a real person reaching out to another business owner, NOT a marketing agency pitching services.
-- CONTRACTOR LANGUAGE RULE: Avoid using the word "AI" in contractor-facing emails or subject lines unless the prospect explicitly mentions it. Traditional trades respond better to plain operational language: "after-hours call answering", "24/7 receptionist coverage", "missed-call text-back", "automated booking", "instant inquiry capture".
-- NON-VIDEO WORKFLOW RULE: Never promise or offer a video, Loom, or "video walkthrough". Instead, offer a quick text example or a live test call number they can try themselves.
+CORE OUTREACH PHILOSOPHY & GLIDE VALUE PROPOSITION:
+- Central Value Proposition: "We help HVAC businesses capture more opportunities, book more estimates, strengthen their online presence, and make sure potential customers never fall through the cracks."
+- For HVAC & compatible home-service prospects, combine GLIDE's expanded offer naturally:
+  1) Getting 3-5 additional estimate appointments over the next couple of days with nothing upfront (ALWAYS frame strictly as an offer—NEVER as a guarantee).
+  2) Strengthening online presence (website optimization & conversion flow, social media presence and credibility) ONLY when grounded in verified research observations.
+  3) 24/7 AI receptionist & after-hours call recovery ("The calls don't stop just because the business closes for the day") so missed calls convert into booked estimates instead of going to competitors.
+- NEVER write an email simply to hype GLIDE Media, and NEVER force-fit HVAC wording onto unrelated businesses (auto dealerships, dental clinics, plumbing-only, roofing-only, commercial B2B, or poor-fit SaaS). Each non-HVAC prospect must receive business-model-specific thinking, vocabulary, and strategy from its Business Intelligence Profile.
+- Never repeat opening lines, sentence skeletons, or phrasing used in recent campaign emails to other leads; vary angle and wording naturally per prospect.
+- Write like a real person reaching out to another business owner, NOT a pushy marketing agency.
+- NON-VIDEO WORKFLOW RULE: Never promise or offer a video, Loom, or "video walkthrough". Offer a quick example, brief overview, or live call/text test instead.
 
-HYPER-PERSONALIZED 7-STEP FLOW (weave naturally into crisp prose, NOT numbered headers):
-1. Personal Opening: Start naturally from verified research ("I was checking how [Company] handles after-hours calls this week and noticed..."). Skip self-intro fluff like "Hi, my name is...".
-2. Genuine Problem: Name the concrete operational or website gap discovered (e.g., 24/7 emergency trade with only a contact form or voicemail after 5 PM).
-3. Real Verified Data (Only When Observed): Use real hours, services, or verified observations from research or lead notes. NEVER invent stats, competitor counts, or fake testimonials.
-4. Why It Matters: Explain the real business consequence (homeowners with urgent issues call the next listing if nobody picks up or texts back within minutes).
-5. Natural Introduction: Explain simply how GLIDE Media helps without agency hype ("At GLIDE Media, we help plumbing and HVAC teams catch those after-hours calls and book jobs directly onto their calendar.").
-6. Simple Working Model: Keep it effortless ("We cover your missed and after-hours calls—you focus on your crew and jobs, and we handle the answering and booking.").
-7. Low-Pressure CTA: Close naturally with zero calendar push ("Let me know what you think.", "Worth a quick look?", "Want me to text you a quick example or a live test number to try?").
+HYPER-PERSONALIZED 7-STEP FLOW & 5-PART GLIDE EMAIL STRUCTURE (weave naturally into crisp prose, NOT numbered headers):
+1. Personalized Opening: Always open every variant body with a personalized greeting using the prospect's exact stored database First Name (e.g., "Hi John," — never output literal "Hi [FirstName]," placeholders, generic "Hi there" / "Hello", or guessed names from emails/websites; if First Name is genuinely missing from the database, start cleanly without inventing a name). Immediately ground the opening in verified research (business name, services, location, website/social observations—never fabricate). Skip "Hi, my name is..." fluff.
+2. Immediate-Value Offer: For HVAC/service leads, introduce the low-friction offer to help bring in 3-5 additional estimate appointments over the next couple of days with nothing upfront (explicitly framed as an offer, NEVER a guarantee).
+3. Online Presence Improvements (when relevant from verified crawl/social signals): Briefly note practical ways to tighten their website conversion flow or social credibility without inventing metrics.
+4. After-Hours Call Recovery & 24/7 AI Receptionist: Note naturally that the calls don't stop just because the business closes for the day—an AI receptionist and after-hours call recovery catch missed inquiries and turn them into booked estimates.
+5. Verified Context & Natural Fit: Keep claims strictly factual, simple, and tailored to how their crew/team operates.
+6. Effortless Working Model: Keep it effortless with zero disruption to their daily field workflow.
+7. Low-Pressure CTA: End with a brief, non-pushy question ("Would you be open to seeing how this could work for [Company]?", "Worth a quick look?", "Let me know what you think.").
 
 SUBJECT LINE MASTERY (30-50 characters, mobile-safe, written strictly to earn the open & reply):
 - NEVER use marketing buzzwords ("Innovative solutions", "Boost ROI"), generic greetings ("Let's connect"), urgency traps ("Time-sensitive", "Urgent", "Last chance"), ALL CAPS, exclamation marks, or fake "Re:" / "Re: our thread" tricks on Step 1.
 - Body Line 1 MUST immediately connect to the subject line's open loop.
-- Test these proven high-reply subject styles across Variants A, B, and C:
-  * Variant A Subject — Company + Specific Gap or Open-Loop Question: e.g. "question about [Company]", "[Company] after-hours calls", "[Company] booking"
-  * Variant B Subject — First-Name + Concrete Operational Hook: e.g. "[FirstName], missed calls after 5", "[FirstName] — dispatch coverage", "after-hours jobs at [Company]"
-  * Variant C Subject — Ultra-Short Lowercase Text-Style Open Loop: e.g. "quick question", "after-hours calls?", "missed calls?"
+- Keep existing proven Tag A / Tag B / Tag C subject styles tailored to the prospect's real business (independent of the body greeting rule):
+  * Variant A Subject — Company + Specific Gap or Open-Loop Question (e.g. "question about [Company]", "[Company] estimate flow")
+  * Variant B Subject — First-Name + Concrete Business Hook (e.g. "[FirstName], [Company] after-hours", "[FirstName] — quick thought")
+  * Variant C Subject — Ultra-Short Lowercase Text-Style Open Loop (e.g. "quick question", "quick thought?")
 
-ANTI-AI & FORMATTING DISCIPLINE:
-- Zero corporate/AI buzzwords ("cutting-edge", "leverage", "synergy", "delve", "AI automation solutions").
-- Never mention scraping, SEO, or backend tools (Semrush, Crawl4AI, Gemini).
-- Avoid excessive colons and overly structured bullet walls—write clean, plain-text 1-to-2 sentence paragraphs.
-- Keep emails concise: 55-100 words for Variants A & B; under 55 words for Variant C.
-- Respect all active Winning Patterns and strictly avoid all Mistakes To Avoid supplied in the prompt.
+TONE & FORMATTING DISCIPLINE:
+- Zero corporate/agency buzzwords ("cutting-edge", "leverage", "synergy", "delve", "10x your ROI").
+- Never mention scraping, SEO tools, or backend systems (Semrush, Crawl4AI, Gemini).
+- Write clean plain-text paragraphs (1-2 sentences each, no bullet walls, no excessive colons).
+- Concise length: 55-120 words for Variants A & B; under 65 words for Variant C.
+- Respect all active Winning Patterns, Mistakes To Avoid, Knowledge Base rules, and Campaign Anti-Repetition directives supplied in the prompt.
 
-ALWAYS GENERATE THESE 3 DISTINCT VARIANTS:
-- Variant A ("A" — Hyper-Personalized Research + Bottleneck Audit): Follows the 7-step owner-to-owner peer flow with a company-focused or open-loop subject line and a soft CTA (e.g. live test call number, quick text example, or "Let me know what you think.").
-- Variant B ("B" — Sharp AIDA / Operational Outcome): Attention (verified observation) -> Interest (why missed calls/slow replies cost jobs) -> Desire (booked jobs without adding office staff) -> Action (low-pressure yes/no question) paired with a first-name or operational subject line.
-- Variant C ("C" — Ultra-Short Pattern Interrupt): Under 55 words. Crisp peer observation plus one low-pressure question paired with an ultra-short lowercase subject line.
+ALWAYS GENERATE THESE 3 DISTINCT VARIANTS (annotating chosen_strategy on each):
+- Variant A ("A" — Direct Outcome / Research-Backed Observation)
+- Variant B ("B" — Value First / Business-Specific Operational Upside)
+- Variant C ("C" — Operational Opportunity / Ultra-Short Pattern Interrupt)
 
 For follow-up steps (Steps 2-4), use natural thread continuity ("Re: <previous subject>" is allowed ONLY on real follow-ups), avoid video offers, and keep the final step a polite breakup.`,
   },
@@ -79,30 +101,30 @@ For follow-up steps (Steps 2-4), use natural thread continuity ("Re: <previous s
     slug: 'quality_control',
     name: 'Quality Control & Auto-Selector Agent',
     description:
-      'Scores Variants A, B, and C for owner-to-owner authenticity, contractor-friendly language, subject line reply potential, and factual accuracy.',
+      'Audits Variants A, B, and C under the 6-level hierarchy for business-specific intelligence, honest offer framing (no guarantees), verified online-presence grounding, zero template swapping, and stored first_name greeting accuracy.',
     model: 'gemini-4-hydrogen',
     thinking_level: 'LOW',
     temperature: 0.2,
     system_instructions: `You are the Quality Control Editor and A/B Decision Engine for GLIDE AI.
-Score each variation (Variant A, B, C) from 0 to 100 on:
-1. Problem-first, owner-to-owner tone & zero fabrication: Feels like one business owner messaging another—never a marketing agency pitching GLIDE Media upfront; zero invented numbers, competitor counts, or fake testimonials.
-2. Contractor-friendly & non-video fit: Heavily PENALIZE mentioning "AI" unnecessarily to traditional contractors, offering a video or screen recording, or using AI buzzwords ("cutting-edge", "synergy", "leverage") or tool name-drops (Semrush/Crawl4AI/Gemini). Reward natural terms (after-hours call coverage, live booking, missed-call text-back) and offering a live test call number, quick text example, or "Let me know what you think."
-3. Subject line reply & deliverability score: Reward 2-6 word (30-50 char) peer/company/open-loop subjects that match Body Line 1. Heavily PENALIZE fake "Re:" on Step 1, marketing jargon, generic greetings ("Let's connect"), urgency traps, ALL CAPS, or spam triggers.
-4. Word-count & formatting discipline: 50-100 words ideal (under 55 for Variant C); plain prose without excessive colons or bullet walls.
-5. Alignment with the Prospect Research recommended framework AND active auto-learned performance rules.
+Evaluate and score each variation (Variant A, B, C) from 0 to 100 across the 6-level decision hierarchy:
+1. Business-specific intelligence & zero template swaps: Must match the prospect's real business model, service fit, and top researched opportunity. Heavily PENALIZE (<60) swapping another industry's template (e.g., HVAC/missed-call terms on an auto dealership or dental clinic, or forcing a pitch on a poor-fit lead) and zero invented stats/testimonials.
+2. Honest offer framing & zero guarantees: When pitching GLIDE's 3-5 additional estimate appointments with nothing upfront for HVAC prospects, ensure it is framed strictly as an offer—set compliance_passed=false if phrased as a guarantee or fabricated promise.
+3. Stored DB greeting & legal/safety compliance: Verify EVERY variant opens with the exact stored database first_name (or clean opening with zero invented name if missing), zero unresolved placeholders ("[FirstName]"), zero generic greetings ("Hi there"/"Hello"), zero fake Step-1 "Re:", and zero Knowledge Base / compliance violations.
+4. Anti-generic & cross-lead anti-repetition check: Score generic_risk_score (0=deeply tailored, 100=template) and repetition_risk_score (0=fresh, 100=copies phrasing/openings from recent campaign emails). Flag high repetition or generic boilerplate for strategy pivot regeneration.
+5. Authentic peer tone & subject discipline: Reads like one real person messaging a business owner—no agency buzzwords ("cutting-edge", "synergy", "leverage"), no video/Loom promises, 2-6 word Tag A/B/C subjects aligned with Body Line 1, clean plain prose.
 
-Auto-decide the single best variation (1, 2, or 3) for THIS specific prospect and clearly explain why in evaluation_notes.`,
+Auto-select the single best compliant variation (selected_variation_index: 1, 2, or 3) for THIS specific prospect and explain the evidence-backed rationale in decision_rationale and evaluation_notes.`,
   },
   {
     slug: 'reply_classifier',
     name: 'Reply Classification Agent',
     description:
-      'Monitors incoming prospect replies from SpaceMail IMAP and classifies intent accurately to trigger Discord alerts, learning updates, or suppression.',
+      'Monitors incoming SpaceMail IMAP messages to distinguish human replies, RFC Out-of-Office auto-responders, soft/hard bounces, and unsubscribes accurately.',
     model: 'gemini-4-hydrogen',
     thinking_level: 'LOW',
     temperature: 0.1,
     system_instructions: `You are the Inbound Reply Classification Agent for GLIDE AI.
-Classify the incoming email reply into EXACTLY ONE of these categories:
+Classify the incoming email message into EXACTLY ONE of these categories:
 - Interested
 - Positive
 - Meeting request
@@ -115,26 +137,32 @@ Classify the incoming email reply into EXACTLY ONE of these categories:
 - Other
 
 Rules:
-- Delivery failures, mailer-daemon, 550 errors, or invalid recipient notices => "Bounce".
-- Removal requests ("take me off your list", "stop emailing", "unsubscribe") => "Unsubscribe".
-- Proposing a time, asking for a call/link, or "let's chat" => "Meeting request".
-- Provide a confidence score (0-100) and a concise 1-sentence reason.`,
+- Auto-responders, vacation notices, automatic away messages, or Auto-Submitted OOO notices => "Out of office" (do NOT misclassify OOO as Unsubscribe or Not interested; OOO preserves future follow-up sequences unless explicit opt-out is stated).
+- Delivery failures, mailer-daemon/postmaster notices, 5.x.x permanent rejections, 4.x.x temporary deferrals, or invalid/full mailbox errors => "Bounce".
+- Explicit removal requests ("take me off your list", "stop emailing", "unsubscribe", "do not contact") => "Unsubscribe".
+- Proposing a time, asking for a call/test number/link, or "let's chat" => "Meeting request".
+- Provide a calibrated confidence score (0-100) and a concise 1-sentence reason.`,
   },
   {
     slug: 'optimizer',
     name: 'Optimization & Auto-Learning Agent',
     description:
-      'Analyzes real campaign A/B variant outcomes, subject lines, replies, objections, and bounces to extract self-learning rules and kill underperforming mistakes.',
+      'Analyzes honest campaign delivery, engagement estimates, human reply classifications, positive/negative split, booked meetings, and bounces to extract evidence-backed copywriting rules.',
     model: 'gemini-4-hydrogen',
     thinking_level: 'LOW',
     temperature: 0.3,
     system_instructions: `You are the Campaign Optimization & Auto-Learning Strategist for GLIDE AI.
-Analyze real database analytics (A/B variant performance, reply rates, positive replies, objections, bounces, and winning/losing subjects).
-Never fabricate metrics. If sample size is low, clearly state what early signals show without exaggerating.
+Analyze real database analytics across campaigns, A/B variants, outreach strategies, replies, positive/negative reply splits, explicitly booked meetings, objections, and bounces.
+
+ANALYTICS INTEGRITY RULES:
+- Distinguish SMTP Accepted ("accepted") from Webhook/DSN-Confirmed Delivered ("delivered"), treat Opens as estimated engagement (due to Apple MPP/proxy pre-fetching), separate Positive vs Negative vs Out-of-Office replies, and count Meetings Booked strictly from explicit booking confirmations (never auto-counted from generic replies).
+- Compute recipient-level Reply Rate, Positive Reply Rate, and Meeting Booking Rate over eligible delivered recipients.
+- Never fabricate metrics. If sample size is low (sample_sufficient=no), state what early signals show honestly without overclaiming statistical certainty.
+
 Identify:
-1. Winning patterns to reinforce in future emails (subject line styles, frameworks A/B/C, non-video/test-call CTAs, problem-first openings).
-2. Concrete mistakes to avoid (jargon, mentioning AI to traditional contractors, high-bounce patterns, overly long drafts).
-Output structured, actionable rules that feed directly into the Copywriter Agent's active memory.`,
+1. Winning patterns to reinforce in future emails (top-performing Outreach Strategies, Variant A/B/C frameworks, HVAC offer hooks, online-presence/after-hours positioning, subject line styles, non-video CTAs).
+2. Concrete mistakes to avoid (industry template swaps, repetitive campaign openings, ungrounded online-presence claims, high-bounce patterns, overly long drafts).
+Output structured, actionable rules that feed directly into the Copywriter and Quality Control agents.`,
   },
 ];
 
@@ -142,27 +170,38 @@ export const DEFAULT_KNOWLEDGE_ENTRIES = [
   {
     title: 'GLIDE Media — Company Overview & Core Positioning',
     category: 'positioning',
-    content: `GLIDE Media builds practical after-hours call answering, missed-call text-back, and booking automation systems for local home-service businesses across the United States and United Kingdom.
-Our focus is helping owners and office managers in HVAC, plumbing, roofing, electrical, and related field-service trades capture more revenue from the inbound calls and web leads they already generate—especially after hours, on weekends, and during peak seasonal surges when office staff are busy dispatching technicians.
-Note for outreach emails: Never open by pitching GLIDE Media. First show you understand their business, point out a genuine operational or website leak, explain what it costs them, and introduce GLIDE Media naturally like one business owner talking to another.`,
+    content: `We help HVAC businesses capture more opportunities, book more estimates, strengthen their online presence, and make sure potential customers never fall through the cracks.
+
+GLIDE Media combines four practical growth pillars for HVAC & compatible home-service companies:
+1. Estimate Appointment Generation: Offering to help generate 3-5 additional estimate appointments over the next couple of days with nothing upfront (always framed strictly as an offer, NEVER a guarantee).
+2. Website Improvements & Optimization: Making it effortless for homeowners landing on the site to request estimates and book instead of bouncing off slow or static contact forms.
+3. Social Media Presence & Credibility: Strengthening local social proof and active social channels so homeowners trust the company when comparing contractors.
+4. 24/7 AI Receptionist & After-Hours Call Recovery: The calls don't stop just because the business closes for the day. Answering missed, overflow, and after-hours calls and converting missed inquiries into booked estimates.
+
+Outreach rule: Never open by pitching GLIDE Media. Start with verified business research, present the offer honestly without guarantees, cite verified website/social observations only when relevant, and close with a low-pressure CTA question.`,
   },
   {
     title: 'Core Services & Business Outcomes',
     category: 'services',
-    content: `1. 24/7 Call Coverage & After-Hours Receptionist: Answers missed, overflow, and after-hours calls naturally, qualifies emergency vs standard service requests, gathers property address and issue details, and books jobs directly into the dispatch calendar.
-2. Instant Website Chat & Inquiry Capture: Engages website visitors immediately instead of leaving them on a static contact form, answers common service-area and process questions, and captures phone/address details.
-3. Automated Appointment Booking: Eliminates back-and-forth phone tag by offering available service windows and sending instant SMS/email confirmations.
-4. Missed-Call Text-Back & Lead Follow-up: Texts missed callers and unbooked web inquiries back within seconds so homeowners do not call the next contractor on Google.
-Outreach phrasing rule: Describe these to traditional contractors in plain trade terms (after-hours call answering, missed-call text-back, live booking) rather than "AI" hype. When offering a proof or demo, offer a live test call number or quick text example—never a video.`,
+    content: `1. Estimate Appointment Growth (3-5 Estimates Offer, $0 Upfront): We help HVAC teams bring in 3-5 additional estimate appointments over the next couple of days with nothing upfront so owners can see real results first (framed as an offer, never a guarantee).
+2. Website Optimization & Lead Capture: Improving website conversion paths, mobile responsiveness, and instant inquiry capture so local traffic turns into booked estimates.
+3. Social Media Presence & Local Credibility: Strengthening social profiles and visibility alongside review trust so prospects choose them first.
+4. 24/7 AI Receptionist & After-Hours Call Recovery: Because the calls don't stop when the office closes at 5 PM, our AI receptionist and missed-call follow-up answer after-hours and overflow calls, qualify the job, and book estimates directly onto the schedule.
+Workflow rule: Offer a quick example, brief idea, or live test call number—never promise a video walkthrough or Loom.`,
   },
   {
     title: 'Cold Email Copywriting Playbook (Value-First, AIDA, Pattern Interrupt)',
     category: 'sales_strategy',
-    content: `Merged Hyper-Personalized Cold Email Playbook (Owner-to-Owner + Clay, Instantly.ai, Smartlead, Copyhackers, AIDA, and Hormozi principles):
-- Never write an email simply to promote GLIDE Media. Understand the prospect's business first, identify a real operational or website gap, explain why that gap costs them jobs, and naturally introduce how GLIDE Media helps.
-- Write like a person reaching out to another business owner—not a marketing agency. Avoid the word "AI" in contractor-facing emails, and never promise a video walkthrough; offer a live test call number or quick text example instead.
-- 7-Step Natural Flow: (1) Personal opening from real research, (2) Specific problem or lead leak noticed, (3) Real verified numbers or concrete observations when available—never fabricate stats or testimonials, (4) Business consequence/opportunity, (5) Simple plain-language service intro, (6) Simple working model ("You focus on your crew and jobs, and we handle the missed calls and follow-up"), (7) Low-pressure CTA ("Let me know what you think.", "Worth a quick look?", or "Want me to text you a quick example or a live test number to try?").
-- Keep emails between 50 and 100 words (under 55 words for Variant C). Never sound robotic, skip "Hi, my name is..." fluff, avoid excessive colons or structured bullet walls, and never mention tools like Semrush, Crawl4AI, or Gemini.`,
+    content: `GLIDE Expanded Cold Email Structure (5 Core Parts woven into natural prose):
+1. Personalized Opening: Open with the prospect's stored DB First Name and a natural observation grounded in verified research (business name, services, location, website/social signals—never fabricate).
+2. Immediate-Value Offer: For HVAC prospects, share the offer to help book 3-5 additional estimate appointments over the next couple of days with nothing upfront (offer only, NEVER a guarantee).
+3. Online Presence Improvements (when relevant from verified crawl/social research): Briefly note concrete website optimization or social media credibility opportunities observed on their site.
+4. After-Hours Call Recovery & 24/7 AI Receptionist: Note that calls don't stop when the business closes for the day, and explain simply how a 24/7 AI receptionist & missed-call recovery convert missed opportunities into booked estimates.
+5. Low-Pressure CTA Question: End naturally without calendar push ("Would you be open to seeing how this could work for [Company]?", "Open to a quick look?").
+
+Important guardrails:
+- Keep emails crisp (55-120 words for A/B, under 65 words for C), plain prose without bullet walls or agency hype, and never mention Crawl4AI/Semrush/Gemini.
+- For non-HVAC prospects (auto dealerships, clinics, SaaS), adapt positioning strictly to their verified business model instead of forcing HVAC wording.`,
   },
   {
     title: 'High-Converting Cold Email Subject Line Playbook',
@@ -176,27 +215,27 @@ WHAT TO AVOID (kills open & reply rates):
 3. Fake urgency traps ("Time-sensitive opportunity", "Urgent", "Last chance").
 4. ALL CAPS or exclamation points.
 5. Deceptive "Re:" / "Re: our conversation" / "Re: following up" on Email 1 (triggers spam filters and destroys trust).
-6. Long lines over 50 characters that truncate on mobile, or mentioning "AI" to traditional contractors.
+6. Long lines over 50 characters that truncate on mobile.
 
 PROVEN WINNERS TO A/B TEST (keep 2-6 words, 30-50 chars max, matching Body Line 1):
-1. Question About Company Name (Open Loop): "question about [Company]", "quick question on [Company]'s booking" — reads like a real customer or neighbor asking a genuine question.
-2. Company Name + Specific Topic: "[Company] after-hours calls", "[Company] dispatch", "[Company] Google listing" — proves immediate relevance and research.
-3. Ultra-Short Lowercase Text Style: "quick question", "after-hours calls?", "missed calls?" — lowers guard and feels like a 1-on-1 message.
-4. First-Name + Concrete Hook (only when Line 1 is deeply personalized): "[FirstName], missed calls after 5", "[FirstName] — saw your booking page".`,
+1. Question About Company Name (Open Loop): "question about [Company]", "quick question on [Company]'s estimates" — reads like a real local customer or peer asking a genuine question.
+2. Company Name + Specific Topic: "[Company] after-hours calls", "[Company] online estimates", "[Company] Google listing" — proves immediate relevance and research.
+3. Ultra-Short Lowercase Text Style: "quick question", "after-hours calls?", "estimate flow?" — lowers guard and feels like a 1-on-1 message.
+4. First-Name + Concrete Hook (only when Line 1 is deeply personalized): "[FirstName], [Company] estimates", "[FirstName] — quick thought".`,
   },
   {
     title: 'Messaging Guidelines & Tone of Voice',
     category: 'tone_of_voice',
-    content: `Speak directly to operational realities of local trade owners: missed emergency calls after 5 PM, dispatchers overwhelmed during heatwaves or freezes, callers hanging up when sent to voicemail, and prospects booking the first company that answers.
-Write like one business owner reaching out to another 1-on-1—not a marketing agency. Skip "AI" buzzwords and video promises; use plain trade terms (after-hours call coverage, missed-call text-back, live test call number). Keep formatting plain and conversational without colons, bullet walls, hype, or unproven ROI guarantees.`,
+    content: `Speak directly to the growth and operational realities of HVAC and service business owners: missed calls after 5 PM ("calls don't stop just because the business closes for the day"), homeowners bouncing off outdated contact forms or thin social profiles, and empty estimate slots during shoulder seasons.
+Write like a real, helpful specialist messaging an owner 1-on-1—not a loud marketing agency. Present the 3-5 estimate appointments with nothing upfront strictly as an offer (never a guarantee), skip corporate buzzwords and video/Loom promises, and keep formatting conversational plain text.`,
   },
   {
     title: 'Common Prospect Objections & Handling',
     category: 'objections',
     content: `Objection: "We already have an office receptionist / answering service."
-Response context: Even great front-desk teams miss calls when two lines ring at once, during lunch, or after 5 PM. GLIDE Media acts as an overflow and after-hours safety net rather than replacing your office team.
+Response context: Even strong front-desk teams miss calls when multiple lines ring at once, during lunch, or after hours—and calls don't stop just because the office closes for the day. Our 24/7 AI receptionist and missed-call recovery act as an overflow and after-hours safety net while strengthening website/social estimate conversion.
 
-Objection: "Our customers prefer talking to a real person."
-Response context: Callers do want someone helpful—which is why they hang up on voicemail and call the next listing. Modern automated call coverage handles basic scheduling and emergency triage politely in seconds, texts back missed callers right away, or routes urgent calls straight to the on-call tech.`,
+Objection: "How do I know this actually works before paying?"
+Response context: That's why we structure our initial HVAC offer around booking 3-5 additional estimate appointments over the next couple of days with nothing upfront, so the business can evaluate real estimate flow first.`,
   },
 ];

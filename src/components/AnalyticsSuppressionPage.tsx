@@ -1,6 +1,16 @@
 import React, { useEffect, useState } from 'react';
-import { Bar, BarChart, CartesianGrid, ResponsiveContainer, Tooltip, XAxis, YAxis } from 'recharts';
-import { Activity, Brain, Info, Plus, ShieldBan, Sparkles, Trash2 } from 'lucide-react';
+import {
+  Area,
+  AreaChart,
+  Bar,
+  BarChart,
+  CartesianGrid,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
+import { Activity, Brain, Info, Plus, RefreshCw, ShieldBan, Sparkles, Trash2 } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
 import type {
   GeminiUsageResponse,
@@ -9,8 +19,16 @@ import type {
   SuppressionRecord,
   VariantPerformance,
 } from '../types.ts';
+import { AnalyticsDateFilter, type AnalyticsDateFilterValue } from './AnalyticsDateFilter.tsx';
 
-export function AnalyticsPage({ data }: { data: OverviewResponse | null }) {
+interface AnalyticsPageProps {
+  data: OverviewResponse | null;
+  dateFilter: AnalyticsDateFilterValue;
+  onDateFilterChange: (next: AnalyticsDateFilterValue) => void;
+  onRefresh: () => void;
+}
+
+export function AnalyticsPage({ data, dateFilter, onDateFilterChange, onRefresh }: AnalyticsPageProps) {
   const [optimizing, setOptimizing] = useState(false);
   const [insights, setInsights] = useState<{
     headline: string;
@@ -99,16 +117,29 @@ export function AnalyticsPage({ data }: { data: OverviewResponse | null }) {
     }
   };
 
+  const k = data?.kpis;
+  const activeRangeLabel = data?.dateRange?.label || 'All time';
+  const activeVariants =
+    (data?.variantPerformance?.length ? data.variantPerformance : variantStats) || [];
+
   return (
     <div className="space-y-6">
       <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="text-xl font-semibold text-white tracking-tight">Analytics, API Telemetry & Optimization</h1>
+          <h1 className="text-xl font-semibold text-white tracking-tight">Analytics, Campaign Comparison & Optimization</h1>
           <p className="text-sm text-slate-400 mt-0.5">
-            Real delivery, reply, A/B copy performance, multi-provider AI API telemetry, and AI Optimization diagnostics.
+            Event-driven delivery, bounces, reply sentiment, explicit meetings booked, A/B copy performance, and AI telemetry ({activeRangeLabel}).
           </p>
         </div>
-        <div className="flex items-center gap-2.5">
+        <div className="flex flex-wrap items-center gap-2.5">
+          <AnalyticsDateFilter value={dateFilter} onChange={onDateFilterChange} compact />
+          <button
+            onClick={onRefresh}
+            className="px-3 py-2 text-xs font-medium bg-[#0B101E] hover:bg-slate-800 border border-slate-700/80 text-slate-200 rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+            <span>Refresh</span>
+          </button>
           <button
             onClick={runAutoLearn}
             disabled={runningAutoLearn}
@@ -147,6 +178,223 @@ export function AnalyticsPage({ data }: { data: OverviewResponse | null }) {
         </div>
       )}
 
+      {/* Phase 3 Live Campaign Delivery, Engagement & Outcomes KPIs */}
+      <div className="bg-[#0B101E] border border-slate-800/80 rounded-lg p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h2 className="text-sm font-semibold text-white">
+            Accurate Outreach Funnel & Rate Definitions ({activeRangeLabel})
+          </h2>
+          <span className="text-[11px] text-slate-400">
+            Eligible Delivered Recipients:{' '}
+            <span className="font-mono text-white">{k?.eligibleDeliveredRecipients ?? 0}</span> · Total Enrolled:{' '}
+            <span className="font-mono text-white">{k?.totalRecipients ?? 0}</span>
+          </span>
+        </div>
+
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 text-xs">
+          <div className="bg-[#060913] border border-slate-800/70 rounded-lg p-3">
+            <div className="text-slate-400">Emails Sent (SMTP)</div>
+            <div className="text-lg font-mono tabular-nums font-semibold text-white mt-1">
+              {k?.emailsAccepted ?? k?.emailsSent ?? 0}
+            </div>
+            <div className="text-[11px] text-slate-500 mt-0.5">
+              {k?.emailsPending ?? k?.scheduledEmails ?? 0} pending · {k?.deliveryFailures ?? 0} failed
+            </div>
+          </div>
+
+          <div className="bg-[#060913] border border-slate-800/70 rounded-lg p-3">
+            <div className="text-slate-400">Confirmed Delivered</div>
+            <div className="text-lg font-mono tabular-nums font-semibold text-emerald-400 mt-1">
+              {k?.emailsDeliveredConfirmed ?? k?.emailsDelivered ?? 0}{' '}
+              <span className="text-xs text-slate-400">({k?.deliveryRate ?? 0}%)</span>
+            </div>
+            <div className="text-[11px] text-slate-500 mt-0.5">Webhook / DSN confirmed only</div>
+          </div>
+
+          <div className="bg-[#060913] border border-slate-800/70 rounded-lg p-3">
+            <div className="text-slate-400">Hard / Soft Bounces</div>
+            <div className="text-lg font-mono tabular-nums font-semibold text-rose-400 mt-1">
+              {k?.hardBounces ?? 0}{' '}
+              <span className="text-xs text-amber-400">/ {k?.softBounces ?? 0} soft</span>
+            </div>
+            <div className="text-[11px] text-slate-500 mt-0.5">{k?.bounceRate ?? 0}% hard bounce rate</div>
+          </div>
+
+          <div className="bg-[#060913] border border-slate-800/70 rounded-lg p-3">
+            <div className="text-slate-400">Opens (Est.) & Clicks</div>
+            <div className="text-lg font-mono tabular-nums font-semibold text-slate-200 mt-1">
+              {k?.uniqueOpensEstimated ?? 0}{' '}
+              <span className="text-xs text-slate-400">({k?.openRate ?? 0}%)</span>
+            </div>
+            <div className="text-[11px] text-amber-300 mt-0.5">
+              {k?.uniqueClicks ?? 0} unique clicks ({k?.clickRate ?? 0}% CTR)
+            </div>
+          </div>
+
+          <div className="bg-[#060913] border border-slate-800/70 rounded-lg p-3">
+            <div className="text-slate-400">Human Replies</div>
+            <div className="text-lg font-mono tabular-nums font-semibold text-blue-400 mt-1">
+              {k?.humanReplies ?? 0}{' '}
+              <span className="text-xs text-slate-400">({k?.replyRate ?? 0}%)</span>
+            </div>
+            <div className="text-[11px] text-slate-500 mt-0.5">
+              {k?.autoRepliesOoo ?? 0} OOO excluded · {k?.negativeReplies ?? 0} negative
+            </div>
+          </div>
+
+          <div className="bg-[#060913] border border-slate-800/70 rounded-lg p-3">
+            <div className="text-slate-400">Positive & Meetings</div>
+            <div className="text-lg font-mono tabular-nums font-semibold text-cyan-300 mt-1">
+              {k?.meetingsBooked ?? 0} booked{' '}
+              <span className="text-xs text-slate-400">({k?.meetingBookingRate ?? 0}%)</span>
+            </div>
+            <div className="text-[11px] text-emerald-400 mt-0.5">
+              {k?.positiveReplies ?? k?.interestedProspects ?? 0} positive ({k?.positiveReplyRate ?? 0}%) · {k?.meetingsRequested ?? 0} req
+            </div>
+          </div>
+        </div>
+
+        {/* Documented Formulas Strip */}
+        {data?.formulaDefinitions && (
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 text-[11px]">
+            {Object.entries(data.formulaDefinitions).map(([name, formula]) => (
+              <div key={name} className="bg-[#060913] border border-slate-800/70 rounded-lg px-3 py-2">
+                <span className="text-slate-200 font-medium capitalize">{name.replace(/([A-Z])/g, ' $1')}: </span>
+                <span className="text-slate-400">{formula}</span>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <div className="flex items-start gap-2 text-xs text-slate-400 bg-[#060913] border border-slate-800/70 rounded-lg px-3.5 py-2.5">
+          <Info className="w-3.5 h-3.5 text-blue-400 shrink-0 mt-0.5" />
+          <span>
+            {k?.openTrackingDisclaimer ||
+              'Open counts and open rates are estimates affected by Apple MPP, image proxies, and blocked images. Auto-replies (OOO) are excluded from human reply rate, and Meetings Booked counts only explicitly confirmed bookings.'}
+          </span>
+        </div>
+      </div>
+
+      {/* Time-Series Trends */}
+      <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        <div className="bg-[#0B101E] border border-slate-800/80 rounded-lg p-5">
+          <div className="flex items-center justify-between mb-4">
+            <h2 className="text-sm font-semibold text-white">Daily Email Sending & Reply Trends</h2>
+            <span className="text-[11px] text-slate-400">{activeRangeLabel}</span>
+          </div>
+          <div className="h-60">
+            <ResponsiveContainer width="100%" height="100%">
+              <AreaChart data={data?.dailyChart || []}>
+                <CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,0.1)" vertical={false} />
+                <XAxis dataKey="date" stroke="#64748b" fontSize={11} tickLine={false} axisLine={false} />
+                <YAxis stroke="#64748b" fontSize={11} tickLine={false} axisLine={false} allowDecimals={false} />
+                <Tooltip
+                  contentStyle={{
+                    backgroundColor: '#0F1629',
+                    borderColor: 'rgba(148,163,184,0.2)',
+                    borderRadius: '8px',
+                    fontSize: '12px',
+                  }}
+                />
+                <Area type="monotone" dataKey="sent" name="SMTP Accepted" stroke="#3B82F6" fill="#3B82F6" fillOpacity={0.18} />
+                <Area type="monotone" dataKey="delivered" name="Confirmed Delivered" stroke="#10B981" fill="#10B981" fillOpacity={0.12} />
+                <Area type="monotone" dataKey="replies" name="Human Replies" stroke="#F59E0B" fill="none" strokeWidth={2} />
+              </AreaChart>
+            </ResponsiveContainer>
+          </div>
+        </div>
+
+        <div className="bg-[#0B101E] border border-slate-800/80 rounded-lg p-5">
+          <div className="flex items-center justify-between mb-4">
+            <h2 className="text-sm font-semibold text-white">Positive Replies, Negative Replies & Meetings Booked</h2>
+            <span className="text-[11px] text-slate-400">{activeRangeLabel}</span>
+          </div>
+          <div className="h-60">
+            <ResponsiveContainer width="100%" height="100%">
+              <BarChart data={data?.dailyChart || []}>
+                <CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,0.1)" vertical={false} />
+                <XAxis dataKey="date" stroke="#64748b" fontSize={11} tickLine={false} axisLine={false} />
+                <YAxis stroke="#64748b" fontSize={11} tickLine={false} axisLine={false} allowDecimals={false} />
+                <Tooltip
+                  contentStyle={{
+                    backgroundColor: '#0F1629',
+                    borderColor: 'rgba(148,163,184,0.2)',
+                    borderRadius: '8px',
+                    fontSize: '12px',
+                  }}
+                />
+                <Bar dataKey="positiveReplies" name="Positive Replies" fill="#10B981" radius={[3, 3, 0, 0]} />
+                <Bar dataKey="negativeReplies" name="Negative Replies" fill="#EF4444" radius={[3, 3, 0, 0]} />
+                <Bar dataKey="meetingsBooked" name="Meetings Booked" fill="#3B82F6" radius={[3, 3, 0, 0]} />
+              </BarChart>
+            </ResponsiveContainer>
+          </div>
+        </div>
+      </div>
+
+      {/* Phase 4 Full Campaign Comparison Table */}
+      <div className="bg-[#0B101E] border border-slate-800/80 rounded-lg p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 className="text-sm font-semibold text-white">Campaign Performance Comparison ({activeRangeLabel})</h2>
+            <p className="text-xs text-slate-500 mt-0.5">
+              Recipient-level reply, positive reply, and meeting booking percentages alongside email-level delivery, open, and bounce rates.
+            </p>
+          </div>
+        </div>
+        {!data?.campaignBreakdown.length ? (
+          <div className="py-10 text-center text-xs text-slate-500">No campaign metrics recorded yet.</div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs whitespace-nowrap">
+              <thead>
+                <tr className="border-b border-slate-800/80 text-slate-400">
+                  <th className="py-2.5 pr-3 font-medium">Campaign</th>
+                  <th className="py-2.5 px-2 font-medium text-right">Recipients</th>
+                  <th className="py-2.5 px-2 font-medium text-right">Sent</th>
+                  <th className="py-2.5 px-2 font-medium text-right">Delivered</th>
+                  <th className="py-2.5 px-2 font-medium text-right">Bounces</th>
+                  <th className="py-2.5 px-2 font-medium text-right">Opens (Est.)</th>
+                  <th className="py-2.5 px-2 font-medium text-right">Replies</th>
+                  <th className="py-2.5 px-2 font-medium text-right">Positive</th>
+                  <th className="py-2.5 px-2 font-medium text-right">Negative</th>
+                  <th className="py-2.5 px-2 font-medium text-right">Reply %</th>
+                  <th className="py-2.5 px-2 font-medium text-right">Open %</th>
+                  <th className="py-2.5 px-2 font-medium text-right">Delivery %</th>
+                  <th className="py-2.5 px-2 font-medium text-right">Bounce %</th>
+                  <th className="py-2.5 px-2 font-medium text-right">Meetings</th>
+                  <th className="py-2.5 pl-2 font-medium text-right">Meeting %</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-800/60">
+                {data.campaignBreakdown.map((c) => (
+                  <tr key={c.id} className="hover:bg-slate-900/40">
+                    <td className="py-2.5 pr-3">
+                      <div className="text-slate-200 font-medium">{c.name}</div>
+                      <div className="text-[10px] capitalize text-slate-500">{c.status}</div>
+                    </td>
+                    <td className="py-2.5 px-2 text-right font-mono tabular-nums">{c.leadsCount}</td>
+                    <td className="py-2.5 px-2 text-right font-mono tabular-nums">{c.sent}</td>
+                    <td className="py-2.5 px-2 text-right font-mono tabular-nums text-emerald-400">{c.delivered ?? 0}</td>
+                    <td className="py-2.5 px-2 text-right font-mono tabular-nums text-rose-400">{c.bounces}</td>
+                    <td className="py-2.5 px-2 text-right font-mono tabular-nums">{c.opens}</td>
+                    <td className="py-2.5 px-2 text-right font-mono tabular-nums text-blue-400">{c.replies}</td>
+                    <td className="py-2.5 px-2 text-right font-mono tabular-nums text-emerald-400">{c.positiveReplies}</td>
+                    <td className="py-2.5 px-2 text-right font-mono tabular-nums text-rose-300">{c.negativeReplies ?? 0}</td>
+                    <td className="py-2.5 px-2 text-right font-mono tabular-nums text-blue-300">{c.replyRate}%</td>
+                    <td className="py-2.5 px-2 text-right font-mono tabular-nums text-slate-300">{c.openRate ?? 0}%</td>
+                    <td className="py-2.5 px-2 text-right font-mono tabular-nums text-emerald-300">{c.deliveryRate ?? 0}%</td>
+                    <td className="py-2.5 px-2 text-right font-mono tabular-nums text-rose-300">{c.bounceRate ?? 0}%</td>
+                    <td className="py-2.5 px-2 text-right font-mono tabular-nums text-cyan-300">{c.meetingsBooked ?? 0}</td>
+                    <td className="py-2.5 pl-2 text-right font-mono tabular-nums text-cyan-300">{c.meetingBookingRate ?? 0}%</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </div>
+
       {/* Universal AI API Usage & Rate-Limit Dashboard */}
       <div className="bg-[#0B101E] border border-slate-800/80 rounded-lg p-5 space-y-5">
         <div className="flex flex-wrap items-center justify-between gap-3">
@@ -159,7 +407,6 @@ export function AnalyticsPage({ data }: { data: OverviewResponse | null }) {
           </span>
         </div>
 
-        {/* Honest Telemetry vs Provider Quota Notice */}
         <div className="flex items-start gap-2.5 text-xs bg-[#060913] border border-slate-800/80 rounded-lg p-3.5 text-slate-300">
           <Info className="w-4 h-4 text-blue-400 shrink-0 mt-0.5" />
           <div className="leading-relaxed">
@@ -169,7 +416,6 @@ export function AnalyticsPage({ data }: { data: OverviewResponse | null }) {
           </div>
         </div>
 
-        {/* KPI Strip */}
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-3 text-xs">
           <div className="bg-[#060913] border border-slate-800/70 rounded-lg p-3.5">
             <div className="text-slate-400">Requests Today</div>
@@ -209,7 +455,6 @@ export function AnalyticsPage({ data }: { data: OverviewResponse | null }) {
           </div>
         </div>
 
-        {/* Breakdowns: By Agent, By Model, By Google Cloud Project */}
         <div className="grid grid-cols-1 lg:grid-cols-3 gap-4 text-xs">
           <div className="border border-slate-800/70 rounded-lg p-3.5 bg-[#060913]/60">
             <div className="font-semibold text-slate-200 mb-2.5">Requests by AI Agent</div>
@@ -266,7 +511,6 @@ export function AnalyticsPage({ data }: { data: OverviewResponse | null }) {
           </div>
         </div>
 
-        {/* Per-Key Usage Table */}
         <div className="overflow-x-auto border border-slate-800/70 rounded-lg">
           <table className="w-full text-left text-xs">
             <thead>
@@ -289,31 +533,31 @@ export function AnalyticsPage({ data }: { data: OverviewResponse | null }) {
                   </td>
                 </tr>
               ) : (
-                geminiUsage.byKey.map((k) => (
-                  <tr key={k.id}>
+                geminiUsage.byKey.map((kRow) => (
+                  <tr key={kRow.id}>
                     <td className="py-2.5 px-3">
-                      <span className="font-medium text-slate-200">{k.name}</span>
-                      {k.provider && (
+                      <span className="font-medium text-slate-200">{kRow.name}</span>
+                      {kRow.provider && (
                         <span className="ml-1.5 px-1.5 py-0.5 rounded bg-blue-500/15 border border-blue-500/30 text-[10px] font-mono uppercase text-blue-300">
-                          {k.provider}
+                          {kRow.provider}
                         </span>
                       )}
-                      <span className="font-mono text-slate-500 ml-2">{k.key_hint}</span>
+                      <span className="font-mono text-slate-500 ml-2">{kRow.key_hint}</span>
                     </td>
-                    <td className="py-2.5 px-3 font-mono text-slate-400">{k.google_cloud_project}</td>
+                    <td className="py-2.5 px-3 font-mono text-slate-400">{kRow.google_cloud_project}</td>
                     <td className="py-2.5 px-3 capitalize text-slate-300">
-                      {k.status.replace('_', ' ')}
-                      {k.active_cooldowns.length > 0 && (
+                      {kRow.status.replace('_', ' ')}
+                      {kRow.active_cooldowns.length > 0 && (
                         <span className="text-amber-400 ml-1.5 font-mono text-[11px]">
-                          ({k.active_cooldowns.length} cooldown)
+                          ({kRow.active_cooldowns.length} cooldown)
                         </span>
                       )}
                     </td>
-                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-200">{k.requests_today}</td>
-                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-300">{k.total_requests}</td>
-                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-emerald-400">{k.success_count}</td>
-                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-rose-400">{k.error_count}</td>
-                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-amber-400">{k.rate_limit_count}</td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-200">{kRow.requests_today}</td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-slate-300">{kRow.total_requests}</td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-emerald-400">{kRow.success_count}</td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-rose-400">{kRow.error_count}</td>
+                    <td className="py-2.5 px-3 text-right font-mono tabular-nums text-amber-400">{kRow.rate_limit_count}</td>
                   </tr>
                 ))
               )}
@@ -323,12 +567,11 @@ export function AnalyticsPage({ data }: { data: OverviewResponse | null }) {
       </div>
 
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
-        {/* Reply Classification Distribution */}
         <div className="bg-[#0B101E] border border-slate-800/80 rounded-lg p-5">
-          <h2 className="text-sm font-semibold text-white mb-4">AI Reply Classification Breakdown</h2>
+          <h2 className="text-sm font-semibold text-white mb-4">AI Reply Classification Breakdown ({activeRangeLabel})</h2>
           {!data?.classificationBreakdown.length ? (
             <div className="py-16 text-center text-xs text-slate-500">
-              No inbound replies classified yet.
+              No inbound replies classified in this range yet.
             </div>
           ) : (
             <div className="h-60">
@@ -352,7 +595,6 @@ export function AnalyticsPage({ data }: { data: OverviewResponse | null }) {
           )}
         </div>
 
-        {/* Mailbox Performance */}
         <div className="bg-[#0B101E] border border-slate-800/80 rounded-lg p-5">
           <h2 className="text-sm font-semibold text-white mb-4">SpaceMail Mailbox Performance</h2>
           {!data?.mailboxBreakdown.length ? (
@@ -409,30 +651,36 @@ export function AnalyticsPage({ data }: { data: OverviewResponse | null }) {
               <tr className="border-b border-slate-800/80 text-slate-400">
                 <th className="py-2.5 font-medium">Variant</th>
                 <th className="py-2.5 font-medium">Copywriting Framework</th>
-                <th className="py-2.5 font-medium text-right">Sent</th>
-                <th className="py-2.5 font-medium text-right">Delivered</th>
-                <th className="py-2.5 font-medium text-right">Replies</th>
+                <th className="py-2.5 font-medium text-right">Accepted</th>
+                <th className="py-2.5 font-medium text-right">Opens (Est.)</th>
+                <th className="py-2.5 font-medium text-right">Clicks (CTR)</th>
+                <th className="py-2.5 font-medium text-right">Human Replies</th>
                 <th className="py-2.5 font-medium text-right">Positive</th>
-                <th className="py-2.5 font-medium text-right">Negative</th>
+                <th className="py-2.5 font-medium text-right">Meetings</th>
                 <th className="py-2.5 font-medium text-right">Bounces</th>
                 <th className="py-2.5 font-medium text-right">Sample</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/60">
-              {(variantStats.length > 0 ? variantStats : data?.variantPerformance || []).map((v) => (
+              {activeVariants.map((v) => (
                 <tr key={v.variant_code}>
                   <td className="py-2.5 font-mono font-semibold text-blue-400">Variant {v.variant_code}</td>
                   <td className="py-2.5 text-slate-200">{v.framework_name}</td>
                   <td className="py-2.5 text-right font-mono tabular-nums text-slate-300">{v.sent}</td>
-                  <td className="py-2.5 text-right font-mono tabular-nums text-slate-300">{v.delivered ?? v.sent}</td>
+                  <td className="py-2.5 text-right font-mono tabular-nums text-slate-300">
+                    {v.unique_opens ?? v.opens}
+                  </td>
+                  <td className="py-2.5 text-right font-mono tabular-nums text-amber-300">
+                    {v.unique_clicks ?? v.clicks ?? 0} ({v.ctr ?? 0}%)
+                  </td>
                   <td className="py-2.5 text-right font-mono tabular-nums text-blue-400">
                     {v.replies} ({v.reply_rate}%)
                   </td>
                   <td className="py-2.5 text-right font-mono tabular-nums text-emerald-400">
                     {v.positive_replies} ({v.positive_rate}%)
                   </td>
-                  <td className="py-2.5 text-right font-mono tabular-nums text-amber-400">
-                    {v.negative_replies ?? 0}
+                  <td className="py-2.5 text-right font-mono tabular-nums text-cyan-300">
+                    {v.meetings_booked ?? 0} ({v.meeting_rate ?? 0}%)
                   </td>
                   <td className="py-2.5 text-right font-mono tabular-nums text-rose-400">
                     {v.bounces} ({v.bounce_rate ?? 0}%)
@@ -510,45 +758,6 @@ export function AnalyticsPage({ data }: { data: OverviewResponse | null }) {
                 </div>
               </div>
             ))}
-          </div>
-        )}
-      </div>
-
-      {/* Campaign Performance Table */}
-      <div className="bg-[#0B101E] border border-slate-800/80 rounded-lg p-5">
-        <h2 className="text-sm font-semibold text-white mb-4">Campaign Breakdown</h2>
-        {!data?.campaignBreakdown.length ? (
-          <div className="py-10 text-center text-xs text-slate-500">No campaign metrics recorded yet.</div>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead>
-                <tr className="border-b border-slate-800/80 text-slate-400">
-                  <th className="py-2.5 font-medium">Campaign</th>
-                  <th className="py-2.5 font-medium">Status</th>
-                  <th className="py-2.5 font-medium text-right">Leads</th>
-                  <th className="py-2.5 font-medium text-right">Sent</th>
-                  <th className="py-2.5 font-medium text-right">Opens</th>
-                  <th className="py-2.5 font-medium text-right">Replies</th>
-                  <th className="py-2.5 font-medium text-right">Positive</th>
-                  <th className="py-2.5 font-medium text-right">Bounces</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-800/60">
-                {data.campaignBreakdown.map((c) => (
-                  <tr key={c.id}>
-                    <td className="py-2.5 text-slate-200 font-medium">{c.name}</td>
-                    <td className="py-2.5 capitalize text-slate-400">{c.status}</td>
-                    <td className="py-2.5 text-right font-mono tabular-nums">{c.leadsCount}</td>
-                    <td className="py-2.5 text-right font-mono tabular-nums">{c.sent}</td>
-                    <td className="py-2.5 text-right font-mono tabular-nums">{c.opens}</td>
-                    <td className="py-2.5 text-right font-mono tabular-nums text-blue-400">{c.replies}</td>
-                    <td className="py-2.5 text-right font-mono tabular-nums text-emerald-400">{c.positiveReplies}</td>
-                    <td className="py-2.5 text-right font-mono tabular-nums text-rose-400">{c.bounces}</td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
           </div>
         )}
       </div>

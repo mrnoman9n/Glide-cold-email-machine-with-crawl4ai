@@ -426,7 +426,7 @@ function decodeBasicEntities(s: string): string {
     .replace(/&nbsp;/g, ' ');
 }
 
-function extractHtmlStructuredMetaAndMarkdown(
+export function extractHtmlStructuredMetaAndMarkdown(
   pageUrl: string,
   html: string
 ): { markdown: string; internalLinks: string[] } {
@@ -510,11 +510,15 @@ function extractHtmlStructuredMetaAndMarkdown(
     }
   }
 
+  metaLines.push(`[META:PROTOCOL] ${baseParsed.protocol.replace(':', '')}`);
+  const hasViewport = /<meta[^>]+name=["']viewport["']/i.test(html);
+  metaLines.push(`[META:HAS_VIEWPORT] ${hasViewport ? 'true' : 'false'}`);
+
   if (/<form[\s>]/i.test(html)) {
     metaLines.push('[META:HAS_FORM] true');
   }
 
-  // Extract links, mailto, tel, GBP maps URLs
+  // Extract links, mailto, tel, GBP maps URLs, and social profile URLs
   const hrefRe = /href=["']([^"']+)["']/gi;
   let hm: RegExpExecArray | null;
   while ((hm = hrefRe.exec(html)) !== null) {
@@ -526,6 +530,12 @@ function extractHtmlStructuredMetaAndMarkdown(
     }
     if (/google\.com\/maps|maps\.app\.goo\.gl|g\.page\//i.test(href)) {
       metaLines.push(href);
+    }
+    if (
+      /(?:facebook\.com|instagram\.com|linkedin\.com|youtube\.com|tiktok\.com|twitter\.com|x\.com)\//i.test(href) &&
+      !/(?:sharer|intent\/tweet|share\.php|plugins\/)/i.test(href)
+    ) {
+      metaLines.push(`[META:SOCIAL_LINK] ${href}`);
     }
     try {
       const resolved = new URL(href, baseParsed);
@@ -625,12 +635,12 @@ async function directHttpCrawlWebsite(
 }
 
 function getMaxPagesForDepth(depth: ResearchDepth): number {
-  if (depth === 'fast') return 2;
-  if (depth === 'deep') return 6;
-  return 4;
+  if (depth === 'fast') return 3;
+  if (depth === 'deep') return 8;
+  return 5;
 }
 
-function selectRelevantUrls(baseUrl: string, discovered: string[], maxPages = 4): string[] {
+function selectRelevantUrls(baseUrl: string, discovered: string[], maxPages = 5): string[] {
   const priorityKeywords = [
     'about',
     'team',
@@ -639,6 +649,33 @@ function selectRelevantUrls(baseUrl: string, discovered: string[], maxPages = 4)
     'owner',
     'founder',
     'service',
+    'product',
+    'solution',
+    'pricing',
+    'plan',
+    'package',
+    'inventory',
+    'vehicle',
+    'car',
+    'model',
+    'truck',
+    'suv',
+    'financ',
+    'special',
+    'part',
+    'treatment',
+    'patient',
+    'dental',
+    'medical',
+    'insurance',
+    'practice',
+    'provider',
+    'menu',
+    'catalog',
+    'demo',
+    'consultation',
+    'support',
+    'portal',
     'contact',
     'review',
     'testimonial',
@@ -648,16 +685,14 @@ function selectRelevantUrls(baseUrl: string, discovered: string[], maxPages = 4)
     'residential',
     'repair',
     'install',
-    'hvac',
-    'plumb',
-    'roof',
-    'electr',
     'emergency',
     'book',
+    'appointment',
     'schedule',
     'quote',
     'estimate',
     'faq',
+    'how-it-works',
   ];
 
   const seenKeys = new Set<string>();
@@ -1000,6 +1035,7 @@ export async function researchLeadWebsiteWithMeta(
         allowPartialFallback: options?.allowPartialFallback ?? !options?.managedByQueue,
         researchDepth,
         rawContentForSignals: rawCombinedMarkdown,
+        isCrawlPartialFallback: crawlStatus === 'partial_fallback',
       }
     );
 

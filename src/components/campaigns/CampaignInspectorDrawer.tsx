@@ -98,6 +98,11 @@ export function CampaignInspectorDrawer({
                     </span>
                     <span className="text-slate-600" aria-hidden="true">·</span>
                     <span className="font-semibold text-white">{v.angle_name}</span>
+                    {(v.chosen_strategy || v.evaluation_breakdown?.chosen_strategy) && (
+                      <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300 font-mono text-[10px]">
+                        {v.chosen_strategy || v.evaluation_breakdown?.chosen_strategy}
+                      </span>
+                    )}
                     {v.is_selected && (
                       <span className="text-emerald-400 font-medium inline-flex items-center gap-1">
                         <Check className="w-3.5 h-3.5" />
@@ -192,6 +197,25 @@ export function CampaignInspectorDrawer({
                           <span className={v.evaluation_breakdown.compliance_passed ? 'text-emerald-400' : 'text-rose-400'}>
                             Compliance: {v.evaluation_breakdown.compliance_passed ? 'PASS' : 'FAIL'}
                           </span>
+                          {typeof v.evaluation_breakdown.evidence_accuracy === 'number' && (
+                            <span>Evid: {v.evaluation_breakdown.evidence_accuracy}</span>
+                          )}
+                          {typeof v.evaluation_breakdown.opportunity_relevance === 'number' && (
+                            <span>OppRel: {v.evaluation_breakdown.opportunity_relevance}</span>
+                          )}
+                          {typeof v.evaluation_breakdown.generic_risk_score === 'number' && (
+                            <span className={v.evaluation_breakdown.generic_risk_score >= 50 ? 'text-amber-400' : ''}>
+                              GenRisk: {v.evaluation_breakdown.generic_risk_score}
+                            </span>
+                          )}
+                          {typeof v.evaluation_breakdown.repetition_risk_score === 'number' && (
+                            <span className={v.evaluation_breakdown.repetition_risk_score >= 50 ? 'text-amber-400' : ''}>
+                              RepRisk: {v.evaluation_breakdown.repetition_risk_score}
+                            </span>
+                          )}
+                          {v.evaluation_breakdown.template_swap_detected && (
+                            <span className="text-rose-400">TemplateSwap</span>
+                          )}
                         </div>
                         {v.evaluation_breakdown.issues?.length > 0 && (
                           <div className="text-amber-300">

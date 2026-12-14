@@ -1,4 +1,4 @@
-import { generateAndScoreVariations } from './ai.ts';
+import { evaluateResearchSufficiency, generateAndScoreVariations } from './ai.ts';
 import { newId } from './crypto.ts';
 import { db } from './db.ts';
 import { sendDiscordNotification } from './discord.ts';
@@ -201,33 +201,64 @@ export async function generateStepForCampaignLead(
     return;
   }
 
-  // Prevent duplicating an already active or sent step
+  // Never regenerate or overwrite an already sent, processing, or approved step email
   const existingStepEmail = existingLeadEmails.find(
     (s) =>
       s.step_number === stepNumber &&
       (s.status === 'sent' || s.status === 'pending' || s.status === 'processing')
   );
-  if (existingStepEmail && scheduleSendAfter) {
-    if (existingStepEmail.status === 'sent') {
-      await db.updateCampaignLead(organizationId, campaignLeadId, {
-        current_step: stepNumber,
-        status: stepNumber >= 4 ? 'completed' : 'in_sequence',
-        last_sent_at: existingStepEmail.sent_at || campLead.last_sent_at,
-        next_send_at: stepNumber >= 4 ? null : campLead.next_send_at,
-      });
-      if (stepNumber >= 4) {
-        await checkCampaignCompletion(organizationId, campaign);
+  if (
+    existingStepEmail &&
+    (existingStepEmail.status === 'sent' ||
+      existingStepEmail.status === 'processing' ||
+      existingStepEmail.approval_status === 'approved')
+  ) {
+    if (scheduleSendAfter) {
+      if (existingStepEmail.status === 'sent') {
+        await db.updateCampaignLead(organizationId, campaignLeadId, {
+          current_step: stepNumber,
+          status: stepNumber >= 4 ? 'completed' : 'in_sequence',
+          last_sent_at: existingStepEmail.sent_at || campLead.last_sent_at,
+          next_send_at: stepNumber >= 4 ? null : campLead.next_send_at,
+        });
+        if (stepNumber >= 4) {
+          await checkCampaignCompletion(organizationId, campaign);
+        }
+      } else {
+        await db.updateCampaignLead(organizationId, campaignLeadId, {
+          current_step: stepNumber,
+          status: existingStepEmail.approval_status === 'pending_review' ? 'waiting_eligibility' : 'scheduled',
+          assigned_mailbox_id: existingStepEmail.mailbox_id || campLead.assigned_mailbox_id,
+          next_send_at: existingStepEmail.scheduled_for_utc,
+          attention_reason: '',
+        });
       }
-    } else {
-      await db.updateCampaignLead(organizationId, campaignLeadId, {
-        current_step: stepNumber,
-        status: existingStepEmail.approval_status === 'pending_review' ? 'waiting_eligibility' : 'scheduled',
-        assigned_mailbox_id: existingStepEmail.mailbox_id || campLead.assigned_mailbox_id,
-        next_send_at: existingStepEmail.scheduled_for_utc,
-        attention_reason: '',
-      });
     }
     return;
+  }
+  if (existingStepEmail && scheduleSendAfter) {
+    await db.updateCampaignLead(organizationId, campaignLeadId, {
+      current_step: stepNumber,
+      status: existingStepEmail.approval_status === 'pending_review' ? 'waiting_eligibility' : 'scheduled',
+      assigned_mailbox_id: existingStepEmail.mailbox_id || campLead.assigned_mailbox_id,
+      next_send_at: existingStepEmail.scheduled_for_utc,
+      attention_reason: '',
+    });
+    return;
+  }
+
+  // Flag missing database first_name explicitly instead of inventing or guessing a name
+  if (!(lead.first_name || '').trim()) {
+    const missingNameLog = await db.logActivity({
+      organization_id: organizationId,
+      actor_id: null,
+      entity_type: 'lead',
+      entity_id: lead.id,
+      action: 'missing_first_name',
+      summary: `Step ${stepNumber} copy generated without personalized greeting because first_name is missing for ${lead.email}.`,
+      level: 'warning',
+    });
+    broadcastToOrg(organizationId, 'activity:logged', missingNameLog);
   }
 
   // Automatic research if pending/failed; NEVER re-crawl if already completed
@@ -238,17 +269,47 @@ export async function generateStepForCampaignLead(
     try {
       await researchLeadWebsite(organizationId, lead.id);
     } catch {
-      // Proceed cleanly even if website research fails or is offline; copywriter respects missing verified facts
+      // Handled deterministically by the Research Dependency Gate below
     }
   }
 
-  const [research, sequences, existingVars] = await Promise.all([
+  const [freshLead, research, sequences, existingVars, recentCampaignEmails] = await Promise.all([
+    db.getLead(organizationId, lead.id),
     db.getLeadResearch(organizationId, lead.id),
     db.listCampaignSequences(organizationId, campaignId),
     db.listEmailVariations(organizationId, campaignLeadId),
+    db.listRecentCampaignOutboundBodies(organizationId, campaignId, lead.id, 8),
   ]);
+  const activeLead = freshLead || lead;
   const stepCfg: EmailSequenceStep | undefined = sequences.find((s) => s.step_number === stepNumber);
   if (!stepCfg) return;
+
+  // Research Dependency Gate: block fake website personalization when a website lead lacks sufficient verified intelligence
+  const sufficiency = evaluateResearchSufficiency(activeLead, research);
+  if (!sufficiency.can_personalize_safely) {
+    const reason = `insufficient_research (${sufficiency.status}): ${sufficiency.reasons.join('; ') || 'Insufficient verified website intelligence to personalize safely.'}`;
+    await db.updateCampaignLead(organizationId, campaignLeadId, {
+      status: 'needs_attention',
+      attention_reason: reason.slice(0, 500),
+    });
+    const gateLog = await db.logActivity({
+      organization_id: organizationId,
+      actor_id: null,
+      entity_type: 'campaign_lead',
+      entity_id: campaignLeadId,
+      action: 'insufficient_research_blocked',
+      summary: `Blocked Step ${stepNumber} generation for ${activeLead.email}: ${reason.slice(0, 200)}`,
+      level: 'warning',
+    });
+    broadcastToOrg(organizationId, 'campaign_lead:attention', {
+      campaignId,
+      campaignLeadId,
+      leadId: activeLead.id,
+      reason,
+    });
+    broadcastToOrg(organizationId, 'activity:logged', gateLog);
+    return;
+  }
 
   await db.updateCampaignLead(organizationId, campaignLeadId, {
     status: 'copy_generating',
@@ -279,12 +340,14 @@ export async function generateStepForCampaignLead(
   for (let attempt = 0; attempt <= maxRegen; attempt++) {
     attemptsUsed = attempt;
     const generated = await generateAndScoreVariations(organizationId, {
-      lead,
+      lead: activeLead,
       research,
       campaign,
       step: stepCfg,
       previousEmails,
       previousCritique,
+      recentCampaignEmails,
+      attemptNumber: attempt,
     });
 
     const savedAll = await db.saveEmailVariations(organizationId, campaignLeadId, stepNumber, generated);
@@ -878,7 +941,11 @@ export async function processDueEmails(now: Date = new Date()): Promise<number> 
         bodyText: emailRow.body,
         unsubscribeToken: emailRow.unsubscribe_token,
         scheduledEmailId: emailRow.id,
+        organizationId: emailRow.organization_id,
+        campaignId: campaign.id,
+        leadId: lead.id,
         trackOpens: campaign.track_opens,
+        trackClicks: true,
         inReplyTo: lastOutbound?.message_id,
       });
 
@@ -917,12 +984,29 @@ export async function processDueEmails(now: Date = new Date()): Promise<number> 
         campaign_id: campaign.id,
         lead_id: lead.id,
         mailbox_id: mailbox.id,
-        event_type: 'sent',
+        event_type: 'accepted',
+        email_step: emailRow.step_number,
+        idempotency_key: `accepted:${emailRow.id}`,
+        occurred_at: sentAt,
         metadata: {
+          smtp_accepted: true,
+          delivery_confirmed: false,
           step_number: emailRow.step_number,
           variant_code: emailRow.variant_code,
           subject: emailRow.subject,
+          message_id: sendRes.messageId,
         },
+      });
+      broadcastToOrg(emailRow.organization_id, 'email:accepted', {
+        campaignId: campaign.id,
+        leadId: lead.id,
+        scheduledEmailId: emailRow.id,
+        stepNumber: emailRow.step_number,
+      });
+      broadcastToOrg(emailRow.organization_id, 'analytics:updated', {
+        event: 'accepted',
+        campaignId: campaign.id,
+        leadId: lead.id,
       });
 
       await db.addMessage({
@@ -941,6 +1025,7 @@ export async function processDueEmails(now: Date = new Date()): Promise<number> 
       await db.updateConversation(emailRow.organization_id, conv.id, {
         campaign_id: campaign.id,
         mailbox_id: mailbox.id,
+        scheduled_email_id: emailRow.id,
         last_message_at: sentAt,
       });
 

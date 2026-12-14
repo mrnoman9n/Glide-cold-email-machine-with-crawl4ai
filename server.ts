@@ -18,6 +18,7 @@ import {
   toSafeGeminiKey,
   verifyAgentModels,
 } from './server/ai.ts';
+import crypto from 'node:crypto';
 import {
   canDecryptSecret,
   decryptSecret,
@@ -29,6 +30,8 @@ import {
   newId,
   parseSessionCookie,
   verifyPassword,
+  verifyTrackingToken,
+  validateSafeRedirectUrl,
 } from './server/crypto.ts';
 import { db, getDatabaseStatus, initSupabaseIfAvailable, saveRuntimeSupabaseConfig } from './server/db.ts';
 import { getDiscordWebhookUrl, sendDiscordNotification } from './server/discord.ts';
@@ -49,6 +52,8 @@ import { buildResearchDashboardData, runResearchWorkerCycle, triggerResearchWork
 import type {
   AgentProviderSetting,
   AIProvider,
+  AnalyticsDateRangeInfo,
+  AnalyticsDateRangePreset,
   Conversation,
   KnowledgeEntry,
   Lead,
@@ -203,7 +208,14 @@ async function startServer() {
 
   const app = express();
   app.set('trust proxy', true);
-  app.use(express.json({ limit: '6mb' }));
+  app.use(
+    express.json({
+      limit: '6mb',
+      verify: (req, _res, buf) => {
+        (req as Request & { rawBody?: Buffer }).rawBody = buf;
+      },
+    })
+  );
 
   const server = http.createServer(app);
   attachWebSocketServer(server);
@@ -266,28 +278,69 @@ async function startServer() {
     }
   });
 
-  // Optional 1x1 open tracking pixel (only embedded when campaign.track_opens === true)
+  // Optional 1x1 open tracking pixel (HMAC-signed token or legacy UUID fallback)
   const TRANSPARENT_PNG = Buffer.from(
     'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNkYAAAAAYAAjCB0C8AAAAASUVORK5CYII=',
     'base64'
   );
-  app.get('/api/track/open/:id.png', async (req, res) => {
+  const AUTOMATED_OPEN_UA_RE =
+    /AppleImageProxy|GoogleImageProxy|ggpht\.com|barracuda|proofpoint|mimecast|bot|crawler|spider|headless|curl|wget|outlook-ios|yahoo!|slurp/i;
+
+  app.get('/api/track/open/:token.png', async (req, res) => {
     try {
-      const id = String(req.params.id || '').trim();
-      const scheduled = await db.findScheduledEmailById(id);
-      if (scheduled) {
-        const campaign = await db.getCampaign(scheduled.organization_id, scheduled.campaign_id);
-        if (campaign?.track_opens) {
-          await db.recordEmailEvent({
-            organization_id: scheduled.organization_id,
-            scheduled_email_id: scheduled.id,
-            campaign_id: scheduled.campaign_id,
-            lead_id: scheduled.lead_id,
-            mailbox_id: scheduled.mailbox_id,
-            event_type: 'opened',
-            metadata: { step_number: scheduled.step_number },
-          });
-          broadcastToOrg(scheduled.organization_id, 'analytics:updated', { event: 'opened', campaignId: scheduled.campaign_id });
+      const rawToken = decodeURIComponent(String(req.params.token || '').trim());
+      let scheduledId = '';
+      if (rawToken.includes('.')) {
+        const verified = verifyTrackingToken(rawToken);
+        if (verified && verified.startsWith('open:')) {
+          scheduledId = verified.slice('open:'.length);
+        }
+      } else if (/^[0-9a-f-]{16,}$/i.test(rawToken)) {
+        // Legacy unsigned ID backward compatibility
+        scheduledId = rawToken;
+      }
+
+      if (scheduledId) {
+        const scheduled = await db.findScheduledEmailById(scheduledId);
+        if (scheduled) {
+          const campaign = await db.getCampaign(scheduled.organization_id, scheduled.campaign_id);
+          if (campaign?.track_opens) {
+            const ua = String(req.headers['user-agent'] || '');
+            const isAutomated = AUTOMATED_OPEN_UA_RE.test(ua);
+            const bucket = Math.floor(Date.now() / 15000);
+            const uaDigest = crypto.createHash('sha1').update(ua).digest('hex').slice(0, 8);
+            const ev = await db.recordEmailEvent({
+              organization_id: scheduled.organization_id,
+              scheduled_email_id: scheduled.id,
+              campaign_id: scheduled.campaign_id,
+              lead_id: scheduled.lead_id,
+              mailbox_id: scheduled.mailbox_id,
+              event_type: 'opened',
+              email_step: scheduled.step_number,
+              is_automated: isAutomated,
+              idempotency_key: `open:${scheduled.id}:${bucket}:${uaDigest}`,
+              metadata: {
+                step_number: scheduled.step_number,
+                variant_code: scheduled.variant_code,
+                user_agent: ua.slice(0, 200),
+                proxy_suspected: isAutomated,
+                estimated_open: true,
+              },
+            });
+            if (!ev.deduplicated) {
+              broadcastToOrg(scheduled.organization_id, 'email:opened', {
+                campaignId: scheduled.campaign_id,
+                leadId: scheduled.lead_id,
+                scheduledEmailId: scheduled.id,
+                isAutomated,
+              });
+              broadcastToOrg(scheduled.organization_id, 'analytics:updated', {
+                event: 'opened',
+                campaignId: scheduled.campaign_id,
+                leadId: scheduled.lead_id,
+              });
+            }
+          }
         }
       }
     } catch {
@@ -296,6 +349,247 @@ async function startServer() {
     res.setHeader('Content-Type', 'image/png');
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
     res.send(TRANSPARENT_PNG);
+  });
+
+  // Signed click tracking redirect backed strictly by server-side tracked_links table (no arbitrary ?url= open redirects)
+  const AUTOMATED_CLICK_UA_RE = /barracuda|proofpoint|mimecast|safelinks|bot|crawler|spider|scanner|headless/i;
+  app.get('/api/track/click/:token', async (req, res) => {
+    try {
+      const rawToken = decodeURIComponent(String(req.params.token || '').trim());
+      const verified = verifyTrackingToken(rawToken);
+      if (!verified || !verified.startsWith('click:')) {
+        res.status(400).send('Invalid or tampered tracking link.');
+        return;
+      }
+      const linkKey = verified.slice('click:'.length);
+      const link = await db.getTrackedLinkByTokenHash(hashToken(linkKey));
+      if (!link) {
+        res.status(404).send('Tracked link not found.');
+        return;
+      }
+      const safeDest = validateSafeRedirectUrl(link.destination_url);
+      if (!safeDest) {
+        res.status(400).send('Destination URL failed safety validation.');
+        return;
+      }
+      const scheduled = await db.findScheduledEmailById(link.scheduled_email_id);
+      const ua = String(req.headers['user-agent'] || '');
+      const isAutomated = AUTOMATED_CLICK_UA_RE.test(ua);
+      const bucket = Math.floor(Date.now() / 15000);
+      const ev = await db.recordEmailEvent({
+        organization_id: link.organization_id,
+        scheduled_email_id: link.scheduled_email_id,
+        campaign_id: link.campaign_id,
+        lead_id: link.lead_id,
+        mailbox_id: scheduled?.mailbox_id ?? null,
+        event_type: 'clicked',
+        email_step: scheduled?.step_number ?? null,
+        is_automated: isAutomated,
+        idempotency_key: `click:${link.id}:${bucket}`,
+        metadata: {
+          link_id: link.id,
+          destination_url: safeDest,
+          step_number: scheduled?.step_number ?? null,
+          variant_code: scheduled?.variant_code ?? null,
+          user_agent: ua.slice(0, 200),
+          scanner_suspected: isAutomated,
+        },
+      });
+      if (!ev.deduplicated) {
+        broadcastToOrg(link.organization_id, 'email:clicked', {
+          campaignId: link.campaign_id,
+          leadId: link.lead_id,
+          scheduledEmailId: link.scheduled_email_id,
+          destinationUrl: safeDest,
+        });
+        broadcastToOrg(link.organization_id, 'analytics:updated', {
+          event: 'clicked',
+          campaignId: link.campaign_id,
+          leadId: link.lead_id,
+        });
+      }
+      res.redirect(302, safeDest);
+    } catch {
+      res.status(500).send('Unable to process tracking redirect.');
+    }
+  });
+
+  // Signed webhook receiver for confirmed delivery, hard/soft bounces, and spam complaints
+  app.post('/api/webhooks/email/:provider', async (req, res) => {
+    try {
+      const configuredSecret = process.env.EMAIL_WEBHOOK_SECRET?.trim() || '';
+      if (!configuredSecret) {
+        res.status(503).json({ error: 'EMAIL_WEBHOOK_SECRET is not configured on the server.' });
+        return;
+      }
+
+      const authBearer = String(req.headers.authorization || '').replace(/^Bearer\s+/i, '').trim();
+      const headerSecret = String(req.headers['x-webhook-secret'] || '').trim();
+      const sigHeader = String(req.headers['x-webhook-signature'] || '').trim().replace(/^sha256=/i, '');
+      const rawBuf = (req as Request & { rawBody?: Buffer }).rawBody || Buffer.from(JSON.stringify(req.body || {}));
+
+      const safeEqualStr = (a: string, b: string) => {
+        if (!a || !b) return false;
+        const ba = Buffer.from(a, 'utf8');
+        const bb = Buffer.from(b, 'utf8');
+        return ba.length === bb.length && crypto.timingSafeEqual(ba, bb);
+      };
+
+      const expectedHmac = crypto.createHmac('sha256', configuredSecret).update(rawBuf).digest('hex');
+      const authorized =
+        safeEqualStr(authBearer, configuredSecret) ||
+        safeEqualStr(headerSecret, configuredSecret) ||
+        safeEqualStr(sigHeader.toLowerCase(), expectedHmac.toLowerCase());
+
+      if (!authorized) {
+        res.status(401).json({ error: 'Invalid or missing webhook signature.' });
+        return;
+      }
+
+      const provider = String(req.params.provider || 'generic').toLowerCase().trim();
+      const bodyAny = req.body as Record<string, unknown> | Array<Record<string, unknown>>;
+      const rawEvents: Array<Record<string, unknown>> = Array.isArray(bodyAny)
+        ? bodyAny
+        : Array.isArray((bodyAny as Record<string, unknown>)?.events)
+        ? ((bodyAny as Record<string, unknown>).events as Array<Record<string, unknown>>)
+        : [bodyAny as Record<string, unknown>];
+
+      let processed = 0;
+      let deduplicatedCount = 0;
+
+      for (const item of rawEvents) {
+        const rawType = String(item.event_type || item.event || item.type || '').toLowerCase().trim();
+        const bounceKind = String(item.bounce_type || item.classification || '').toLowerCase().trim();
+        let eventType: 'delivered' | 'bounced' | 'soft_bounced' | 'complained' | 'opened' | 'clicked' | null = null;
+        if (rawType === 'delivered' || rawType === 'delivery') eventType = 'delivered';
+        else if (rawType === 'soft_bounce' || rawType === 'soft_bounced' || rawType === 'deferred' || (rawType === 'bounce' && bounceKind === 'soft')) {
+          eventType = 'soft_bounced';
+        } else if (rawType === 'bounce' || rawType === 'bounced' || rawType === 'hard_bounce') eventType = 'bounced';
+        else if (rawType === 'complaint' || rawType === 'complained' || rawType === 'spam' || rawType === 'spam_complaint') eventType = 'complained';
+        else if (rawType === 'open' || rawType === 'opened') eventType = 'opened';
+        else if (rawType === 'click' || rawType === 'clicked') eventType = 'clicked';
+        if (!eventType) continue;
+
+        const scheduledEmailId = typeof item.scheduled_email_id === 'string' ? item.scheduled_email_id.trim() : '';
+        const messageId = typeof item.message_id === 'string' ? item.message_id.trim() : '';
+        const recipientEmail = String(item.email || item.recipient || '').trim().toLowerCase();
+        const occurredAt = typeof item.occurred_at === 'string' ? item.occurred_at : new Date().toISOString();
+        const providerEventId = typeof item.event_id === 'string' ? item.event_id.trim() : typeof item.id === 'string' ? item.id.trim() : '';
+
+        let scheduled = scheduledEmailId
+          ? await db.findScheduledEmailById(scheduledEmailId)
+          : messageId
+          ? await db.findScheduledEmailByMessageIdGlobal(messageId)
+          : null;
+
+        let orgId = scheduled?.organization_id || '';
+        let leadId = scheduled?.lead_id || null;
+        let campaignId = scheduled?.campaign_id || null;
+        let mailboxId = scheduled?.mailbox_id || null;
+
+        if (!orgId && recipientEmail) {
+          const matchedLeads = await db.findLeadsByEmailGlobal(recipientEmail);
+          if (matchedLeads.length > 0) {
+            orgId = matchedLeads[0].organization_id;
+            leadId = matchedLeads[0].id;
+          }
+        }
+        if (!orgId) continue;
+
+        const idempKey = providerEventId
+          ? `webhook:${provider}:${providerEventId}`
+          : `webhook:${provider}:${eventType}:${scheduled?.id || leadId || recipientEmail}:${occurredAt}`;
+
+        const ev = await db.recordEmailEvent({
+          organization_id: orgId,
+          scheduled_email_id: scheduled?.id ?? null,
+          campaign_id: campaignId,
+          lead_id: leadId,
+          mailbox_id: mailboxId,
+          event_type: eventType,
+          email_step: scheduled?.step_number ?? null,
+          idempotency_key: idempKey,
+          occurred_at: occurredAt,
+          metadata: {
+            provider,
+            delivery_confirmed: eventType === 'delivered',
+            reason: item.reason || item.description || item.smtp_code || '',
+            recipient: recipientEmail || undefined,
+            message_id: messageId || undefined,
+          },
+        });
+
+        if (ev.deduplicated) {
+          deduplicatedCount++;
+          continue;
+        }
+        processed++;
+
+        if (leadId) {
+          if (eventType === 'bounced') {
+            await db.updateLead(orgId, leadId, { outreach_status: 'bounced' });
+            await db.markLeadCampaignsStatusByLead(orgId, leadId, 'bounced');
+            await db.cancelPendingEmailsForLead(orgId, leadId);
+            const leadRec = await db.getLead(orgId, leadId);
+            if (leadRec) {
+              await db.addSuppressionRecord(orgId, {
+                email: leadRec.email,
+                scope: 'global',
+                campaign_id: null,
+                reason: 'bounce',
+                source: `webhook_${provider}`,
+                notes: String(item.reason || 'Confirmed hard bounce webhook'),
+              });
+            }
+            const enrollments = await db.listCampaignLeadsByLead(orgId, leadId);
+            for (const cl of enrollments) await checkCampaignCompletion(orgId, cl.campaign_id);
+          } else if (eventType === 'complained') {
+            await db.updateLead(orgId, leadId, { outreach_status: 'suppressed' });
+            await db.markLeadCampaignsStatusByLead(orgId, leadId, 'suppressed');
+            await db.cancelPendingEmailsForLead(orgId, leadId);
+            const leadRec = await db.getLead(orgId, leadId);
+            if (leadRec) {
+              await db.addSuppressionRecord(orgId, {
+                email: leadRec.email,
+                scope: 'global',
+                campaign_id: null,
+                reason: 'complaint',
+                source: `webhook_${provider}`,
+                notes: String(item.reason || 'Spam complaint webhook'),
+              });
+            }
+            const enrollments = await db.listCampaignLeadsByLead(orgId, leadId);
+            for (const cl of enrollments) await checkCampaignCompletion(orgId, cl.campaign_id);
+          }
+        }
+
+        const wsEvent =
+          eventType === 'delivered'
+            ? 'email:delivered'
+            : eventType === 'bounced'
+            ? 'email:bounced'
+            : eventType === 'opened'
+            ? 'email:opened'
+            : eventType === 'clicked'
+            ? 'email:clicked'
+            : 'analytics:updated';
+        broadcastToOrg(orgId, wsEvent, {
+          campaignId,
+          leadId,
+          scheduledEmailId: scheduled?.id ?? null,
+          eventType,
+        });
+        broadcastToOrg(orgId, 'analytics:updated', {
+          event: eventType,
+          campaignId,
+          leadId,
+        });
+      }
+
+      res.json({ ok: true, processed, deduplicated: deduplicatedCount });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Webhook processing failed.' });
+    }
   });
 
   // Vercel / external cron hook
@@ -424,9 +718,86 @@ async function startServer() {
   const OVERVIEW_CACHE_TTL_MS = 5000;
   registerBroadcastListener((orgId, event) => {
     if (!event.startsWith('research:')) {
-      overviewCache.delete(orgId);
+      for (const k of overviewCache.keys()) {
+        if (k === orgId || k.startsWith(`${orgId}:`)) {
+          overviewCache.delete(k);
+        }
+      }
     }
   });
+
+  function parseAnalyticsDateRange(query: Record<string, unknown>): AnalyticsDateRangeInfo {
+    const rawRange = typeof query.range === 'string' ? query.range.trim().toLowerCase() : 'all';
+    const validRanges: AnalyticsDateRangePreset[] = ['today', '7d', '30d', 'all', 'custom'];
+    const range: AnalyticsDateRangePreset = validRanges.includes(rawRange as AnalyticsDateRangePreset)
+      ? (rawRange as AnalyticsDateRangePreset)
+      : 'all';
+
+    const todayStr = new Date().toISOString().slice(0, 10);
+    const isoDateRe = /^\d{4}-\d{2}-\d{2}$/;
+
+    if (range === 'today') {
+      return {
+        range: 'today',
+        startDate: todayStr,
+        endDate: todayStr,
+        startIso: `${todayStr}T00:00:00.000Z`,
+        endIso: `${todayStr}T23:59:59.999Z`,
+        label: 'Today',
+      };
+    }
+    if (range === '7d') {
+      const startDate = new Date(Date.now() - 6 * 86_400_000).toISOString().slice(0, 10);
+      return {
+        range: '7d',
+        startDate,
+        endDate: todayStr,
+        startIso: `${startDate}T00:00:00.000Z`,
+        endIso: `${todayStr}T23:59:59.999Z`,
+        label: 'Last 7 days',
+      };
+    }
+    if (range === '30d') {
+      const startDate = new Date(Date.now() - 29 * 86_400_000).toISOString().slice(0, 10);
+      return {
+        range: '30d',
+        startDate,
+        endDate: todayStr,
+        startIso: `${startDate}T00:00:00.000Z`,
+        endIso: `${todayStr}T23:59:59.999Z`,
+        label: 'Last 30 days',
+      };
+    }
+    if (range === 'custom') {
+      let s = typeof query.startDate === 'string' && isoDateRe.test(query.startDate.trim()) ? query.startDate.trim() : '';
+      let e = typeof query.endDate === 'string' && isoDateRe.test(query.endDate.trim()) ? query.endDate.trim() : '';
+      if (s && !e) e = todayStr;
+      if (!s && e) s = e;
+      if (s && e) {
+        if (s > e) {
+          const tmp = s;
+          s = e;
+          e = tmp;
+        }
+        return {
+          range: 'custom',
+          startDate: s,
+          endDate: e,
+          startIso: `${s}T00:00:00.000Z`,
+          endIso: `${e}T23:59:59.999Z`,
+          label: `${s} to ${e}`,
+        };
+      }
+    }
+    return {
+      range: 'all',
+      startDate: null,
+      endDate: null,
+      startIso: null,
+      endIso: null,
+      label: 'All time',
+    };
+  }
 
   app.get('/api/analytics/badges', requireAuth, async (req: AuthedRequest, res) => {
     try {
@@ -440,8 +811,10 @@ async function startServer() {
   app.get('/api/analytics/overview', requireAuth, async (req: AuthedRequest, res) => {
     try {
       const orgId = req.user!.organization_id;
+      const dateRange = parseAnalyticsDateRange(req.query as Record<string, unknown>);
+      const cacheKey = `${orgId}:${dateRange.range}:${dateRange.startDate || ''}:${dateRange.endDate || ''}`;
       const forceFresh = req.query.fresh === '1';
-      const cached = !forceFresh ? overviewCache.get(orgId) : undefined;
+      const cached = !forceFresh ? overviewCache.get(cacheKey) : undefined;
       if (cached && Date.now() - cached.ts < OVERVIEW_CACHE_TTL_MS) {
         res.json(cached.data);
         return;
@@ -455,98 +828,349 @@ async function startServer() {
         hasAvailableGeminiKey(orgId),
       ]);
 
-      const { campaigns, mailboxes, events, scheduledSlim, conversations, leadCountsByCampaign } = light;
+      const { campaigns, mailboxes, events: allEvents, scheduledSlim, conversations: allConversations, leadCountsByCampaign } = light;
+      const inRange = (iso: string | null | undefined): boolean => {
+        if (!dateRange.startIso && !dateRange.endIso) return true;
+        if (!iso) return false;
+        if (dateRange.startIso && iso < dateRange.startIso) return false;
+        if (dateRange.endIso && iso > dateRange.endIso) return false;
+        return true;
+      };
+
+      const events = allEvents.filter((e) => inRange(e.occurred_at || e.created_at));
+      const conversations = allConversations.filter((c) => inRange(c.last_message_at || c.created_at));
+      const scheduledInRange = scheduledSlim.filter((s) => {
+        if (!dateRange.startIso && !dateRange.endIso) return true;
+        const ts = s.status === 'sent' ? s.sent_at || s.updated_at : s.status === 'pending' ? s.scheduled_for_utc : s.updated_at;
+        return inRange(ts);
+      });
+
       const variantPerformance = await db.getVariantPerformance(orgId, {
-        scheduled: scheduledSlim,
+        scheduled: scheduledInRange,
         events,
         conversations,
       });
 
-      const sentEvents = events.filter((e) => e.event_type === 'sent');
+      const scheduledToLead = new Map(scheduledSlim.map((s) => [s.id, s.lead_id]));
+      const resolveLeadId = (ev: (typeof events)[number]): string | null =>
+        ev.lead_id || (ev.scheduled_email_id ? scheduledToLead.get(ev.scheduled_email_id) || null : null);
+
+      const acceptedEvents = events.filter((e) => e.event_type === 'accepted' || e.event_type === 'sent');
+      const confirmedDeliveredEvents = events.filter((e) => e.event_type === 'delivered');
       const failedEvents = events.filter((e) => e.event_type === 'failed');
       const openEvents = events.filter((e) => e.event_type === 'opened');
-      const replyEvents = events.filter((e) => e.event_type === 'replied');
-      const bounceEvents = events.filter((e) => e.event_type === 'bounced');
+      const clickEvents = events.filter((e) => e.event_type === 'clicked');
+      const humanReplyEvents = events.filter((e) => e.event_type === 'replied' && !e.is_automated);
+      const autoReplyOooEvents = events.filter((e) => e.event_type === 'auto_replied');
+      const hardBounceEvents = events.filter((e) => e.event_type === 'bounced');
+      const softBounceEvents = events.filter((e) => e.event_type === 'soft_bounced');
+      const complaintEvents = events.filter((e) => e.event_type === 'complained');
+      const meetingBookedEvents = events.filter((e) => e.event_type === 'meeting_booked');
 
-      const emailsSent = sentEvents.length;
-      const emailsBounced = bounceEvents.length;
-      const emailsDelivered = Math.max(0, emailsSent - emailsBounced);
-      const uniqueOpened = new Set(openEvents.map((e) => e.scheduled_email_id || e.lead_id)).size;
-      const uniqueReplied = Math.max(
-        new Set(replyEvents.map((e) => e.lead_id)).size,
-        conversations.filter((c) => !['Bounce', 'Out of office'].includes(c.classification)).length
+      const sentScheduledCount = scheduledInRange.filter((s) => s.status === 'sent').length;
+      const emailsAccepted = acceptedEvents.length > 0 ? acceptedEvents.length : sentScheduledCount;
+      const emailsSent = emailsAccepted;
+      const emailsDeliveredConfirmed = new Set(
+        confirmedDeliveredEvents.map((e) => e.scheduled_email_id || e.lead_id || e.id)
+      ).size;
+      const emailsDelivered = emailsDeliveredConfirmed;
+      const hardBounces = new Set(hardBounceEvents.map((e) => e.scheduled_email_id || e.lead_id || e.id)).size;
+      const softBounces = new Set(softBounceEvents.map((e) => e.scheduled_email_id || e.lead_id || e.id)).size;
+      const spamComplaints = new Set(complaintEvents.map((e) => e.scheduled_email_id || e.lead_id || e.id)).size;
+      const emailsBounced = hardBounces;
+
+      const sentLeadSet = new Set<string>();
+      for (const s of scheduledInRange) {
+        if (s.status === 'sent' && s.lead_id) sentLeadSet.add(s.lead_id);
+      }
+      for (const ev of acceptedEvents) {
+        const lid = resolveLeadId(ev);
+        if (lid) sentLeadSet.add(lid);
+      }
+      const deliveredLeadSet = new Set<string>();
+      for (const ev of confirmedDeliveredEvents) {
+        const lid = resolveLeadId(ev);
+        if (lid) {
+          deliveredLeadSet.add(lid);
+          sentLeadSet.add(lid);
+        }
+      }
+      const hardBounceLeadSet = new Set<string>();
+      for (const ev of hardBounceEvents) {
+        const lid = resolveLeadId(ev);
+        if (lid) hardBounceLeadSet.add(lid);
+      }
+
+      const eligibleDeliveredEmails = Math.max(emailsDeliveredConfirmed, Math.max(0, emailsAccepted - hardBounces));
+      const nonBouncedSentRecipients = Array.from(sentLeadSet).filter((lid) => !hardBounceLeadSet.has(lid)).length;
+      const eligibleDeliveredRecipients = Math.max(
+        deliveredLeadSet.size,
+        nonBouncedSentRecipients > 0 ? nonBouncedSentRecipients : Math.max(0, emailsAccepted - hardBounces)
       );
-      const positiveConversations = conversations.filter((c) =>
-        ['Interested', 'Positive', 'Meeting request'].includes(c.classification)
+
+      const uniqueOpensEstimated = new Set(openEvents.map((e) => e.scheduled_email_id || e.lead_id || e.id)).size;
+      const totalOpens = openEvents.length;
+      const uniqueClicks = new Set(clickEvents.map((e) => e.scheduled_email_id || e.lead_id || e.id)).size;
+      const totalClicks = clickEvents.length;
+
+      const humanConvs = conversations.filter((c) => !['Bounce', 'Out of office'].includes(c.classification));
+      const humanReplyRecipientSet = new Set<string>();
+      const positiveRecipientSet = new Set<string>();
+      const negativeRecipientSet = new Set<string>();
+      const neutralRecipientSet = new Set<string>();
+      const bookedMeetingSet = new Set<string>();
+
+      for (const c of humanConvs) {
+        const rKey = c.lead_id || c.prospect_email || c.id;
+        humanReplyRecipientSet.add(rKey);
+        if (['Interested', 'Positive', 'Meeting request'].includes(c.classification)) {
+          positiveRecipientSet.add(rKey);
+        } else if (['Not interested', 'Objection', 'Unsubscribe'].includes(c.classification)) {
+          negativeRecipientSet.add(rKey);
+        } else {
+          neutralRecipientSet.add(rKey);
+        }
+        if (c.meeting_booked) {
+          bookedMeetingSet.add(c.id);
+        }
+      }
+      for (const ev of humanReplyEvents) {
+        const lid = resolveLeadId(ev);
+        humanReplyRecipientSet.add(lid || ev.id);
+      }
+      for (const ev of meetingBookedEvents) {
+        const convRef = typeof ev.metadata?.conversation_id === 'string' ? ev.metadata.conversation_id : '';
+        bookedMeetingSet.add(convRef || resolveLeadId(ev) || ev.id);
+      }
+
+      const humanReplies = humanReplyRecipientSet.size;
+      const autoRepliesOoo = Math.max(
+        autoReplyOooEvents.length,
+        conversations.filter((c) => c.classification === 'Out of office').length
       );
+      const positiveReplies = positiveRecipientSet.size;
+      const negativeReplies = negativeRecipientSet.size;
+      const neutralReplies = neutralRecipientSet.size;
       const meetingsRequested = conversations.filter((c) => c.classification === 'Meeting request').length;
+      const meetingsBooked = bookedMeetingSet.size;
 
-      const openRate = emailsDelivered > 0 ? Number(((uniqueOpened / emailsDelivered) * 100).toFixed(1)) : 0;
-      const replyRate = emailsDelivered > 0 ? Number(((uniqueReplied / emailsDelivered) * 100).toFixed(1)) : 0;
+      const deliveryRate = emailsAccepted > 0 ? Number(((emailsDeliveredConfirmed / emailsAccepted) * 100).toFixed(1)) : 0;
+      const bounceRate = emailsAccepted > 0 ? Number(((emailsBounced / emailsAccepted) * 100).toFixed(1)) : 0;
+      const openRate = eligibleDeliveredEmails > 0 ? Number(((uniqueOpensEstimated / eligibleDeliveredEmails) * 100).toFixed(1)) : 0;
+      const clickRate = eligibleDeliveredEmails > 0 ? Number(((uniqueClicks / eligibleDeliveredEmails) * 100).toFixed(1)) : 0;
+      const replyRate = eligibleDeliveredRecipients > 0 ? Number(((humanReplies / eligibleDeliveredRecipients) * 100).toFixed(1)) : 0;
       const positiveReplyRate =
-        emailsDelivered > 0 ? Number(((positiveConversations.length / emailsDelivered) * 100).toFixed(1)) : 0;
-      const bounceRate = emailsSent > 0 ? Number(((emailsBounced / emailsSent) * 100).toFixed(1)) : 0;
+        eligibleDeliveredRecipients > 0 ? Number(((positiveReplies / eligibleDeliveredRecipients) * 100).toFixed(1)) : 0;
+      const meetingBookingRate =
+        eligibleDeliveredRecipients > 0 ? Number(((meetingsBooked / eligibleDeliveredRecipients) * 100).toFixed(1)) : 0;
 
-      // Build 14-day time series strictly from actual DB events
-      const dayBuckets = new Map<string, { date: string; sent: number; opens: number; replies: number; bounces: number }>();
-      for (let d = 13; d >= 0; d--) {
-        const dt = new Date(Date.now() - d * 86_400_000).toISOString().slice(0, 10);
-        dayBuckets.set(dt, { date: dt.slice(5), sent: 0, opens: 0, replies: 0, bounces: 0 });
+      // Build daily time series strictly from actual DB events & conversations in the active range
+      const dayBuckets = new Map<
+        string,
+        {
+          date: string;
+          isoDate: string;
+          sent: number;
+          delivered: number;
+          opens: number;
+          clicks: number;
+          replies: number;
+          positiveReplies: number;
+          negativeReplies: number;
+          meetingsBooked: number;
+          bounces: number;
+        }
+      >();
+      const ensureDayBucket = (isoDay: string) => {
+        let b = dayBuckets.get(isoDay);
+        if (!b) {
+          b = {
+            date: isoDay.slice(5),
+            isoDate: isoDay,
+            sent: 0,
+            delivered: 0,
+            opens: 0,
+            clicks: 0,
+            replies: 0,
+            positiveReplies: 0,
+            negativeReplies: 0,
+            meetingsBooked: 0,
+            bounces: 0,
+          };
+          dayBuckets.set(isoDay, b);
+        }
+        return b;
+      };
+
+      const seedDays = dateRange.range === 'today' ? 1 : dateRange.range === '7d' ? 7 : dateRange.range === '30d' ? 30 : 14;
+      if (dateRange.range === 'custom' && dateRange.startDate && dateRange.endDate) {
+        const startMs = Date.parse(`${dateRange.startDate}T00:00:00.000Z`);
+        const endMs = Date.parse(`${dateRange.endDate}T00:00:00.000Z`);
+        const spanDays = Math.min(90, Math.max(1, Math.round((endMs - startMs) / 86_400_000) + 1));
+        for (let i = 0; i < spanDays; i++) {
+          const dt = new Date(startMs + i * 86_400_000).toISOString().slice(0, 10);
+          ensureDayBucket(dt);
+        }
+      } else {
+        for (let d = seedDays - 1; d >= 0; d--) {
+          const dt = new Date(Date.now() - d * 86_400_000).toISOString().slice(0, 10);
+          ensureDayBucket(dt);
+        }
       }
       for (const ev of events) {
-        const day = ev.created_at.slice(0, 10);
-        const bucket = dayBuckets.get(day);
+        const day = (ev.occurred_at || ev.created_at).slice(0, 10);
+        const bucket = dateRange.range === 'all' ? ensureDayBucket(day) : dayBuckets.get(day);
         if (!bucket) continue;
-        if (ev.event_type === 'sent') bucket.sent++;
+        if (ev.event_type === 'accepted' || ev.event_type === 'sent') bucket.sent++;
+        if (ev.event_type === 'delivered') bucket.delivered++;
         if (ev.event_type === 'opened') bucket.opens++;
-        if (ev.event_type === 'replied') bucket.replies++;
+        if (ev.event_type === 'clicked') bucket.clicks++;
+        if (ev.event_type === 'replied' && !ev.is_automated) bucket.replies++;
         if (ev.event_type === 'bounced') bucket.bounces++;
+        if (ev.event_type === 'meeting_booked') bucket.meetingsBooked++;
       }
-
-      const sentByCamp = new Map<string, number>();
-      const opensByCamp = new Map<string, number>();
-      const bouncesByCamp = new Map<string, number>();
-      const bouncesByMb = new Map<string, number>();
-      for (const e of events) {
-        if (e.event_type === 'sent' && e.campaign_id) sentByCamp.set(e.campaign_id, (sentByCamp.get(e.campaign_id) || 0) + 1);
-        if (e.event_type === 'opened' && e.campaign_id) opensByCamp.set(e.campaign_id, (opensByCamp.get(e.campaign_id) || 0) + 1);
-        if (e.event_type === 'bounced') {
-          if (e.campaign_id) bouncesByCamp.set(e.campaign_id, (bouncesByCamp.get(e.campaign_id) || 0) + 1);
-          if (e.mailbox_id) bouncesByMb.set(e.mailbox_id, (bouncesByMb.get(e.mailbox_id) || 0) + 1);
+      for (const cv of humanConvs) {
+        const day = (cv.last_message_at || cv.created_at).slice(0, 10);
+        const bucket = dateRange.range === 'all' ? ensureDayBucket(day) : dayBuckets.get(day);
+        if (!bucket) continue;
+        if (['Interested', 'Positive', 'Meeting request'].includes(cv.classification)) {
+          bucket.positiveReplies++;
+        } else if (['Not interested', 'Objection', 'Unsubscribe'].includes(cv.classification)) {
+          bucket.negativeReplies++;
         }
       }
 
-      const repliesByCamp = new Map<string, number>();
-      const posByCamp = new Map<string, number>();
+      const sentByCamp = new Map<string, number>();
+      const deliveredByCamp = new Map<string, Set<string>>();
+      const opensByCamp = new Map<string, Set<string>>();
+      const bouncesByCamp = new Map<string, Set<string>>();
+      const sentLeadsByCamp = new Map<string, Set<string>>();
+      const deliveredLeadsByCamp = new Map<string, Set<string>>();
+      const bouncedLeadsByCamp = new Map<string, Set<string>>();
+      const bookedByCamp = new Map<string, Set<string>>();
+      const bouncesByMb = new Map<string, number>();
+
+      for (const e of events) {
+        const cid = e.campaign_id;
+        const key = e.scheduled_email_id || e.lead_id || e.id;
+        const lid = resolveLeadId(e);
+        if ((e.event_type === 'accepted' || e.event_type === 'sent') && cid) {
+          sentByCamp.set(cid, (sentByCamp.get(cid) || 0) + 1);
+          if (lid) {
+            const set = sentLeadsByCamp.get(cid) || new Set<string>();
+            set.add(lid);
+            sentLeadsByCamp.set(cid, set);
+          }
+        }
+        if (e.event_type === 'delivered' && cid) {
+          const set = deliveredByCamp.get(cid) || new Set<string>();
+          set.add(key);
+          deliveredByCamp.set(cid, set);
+          if (lid) {
+            const lset = deliveredLeadsByCamp.get(cid) || new Set<string>();
+            lset.add(lid);
+            deliveredLeadsByCamp.set(cid, lset);
+          }
+        }
+        if (e.event_type === 'opened' && cid) {
+          const set = opensByCamp.get(cid) || new Set<string>();
+          set.add(key);
+          opensByCamp.set(cid, set);
+        }
+        if (e.event_type === 'bounced') {
+          if (cid) {
+            const set = bouncesByCamp.get(cid) || new Set<string>();
+            set.add(key);
+            bouncesByCamp.set(cid, set);
+            if (lid) {
+              const lset = bouncedLeadsByCamp.get(cid) || new Set<string>();
+              lset.add(lid);
+              bouncedLeadsByCamp.set(cid, lset);
+            }
+          }
+          if (e.mailbox_id) bouncesByMb.set(e.mailbox_id, (bouncesByMb.get(e.mailbox_id) || 0) + 1);
+        }
+        if (e.event_type === 'meeting_booked' && cid) {
+          const convRef = typeof e.metadata?.conversation_id === 'string' ? e.metadata.conversation_id : '';
+          const set = bookedByCamp.get(cid) || new Set<string>();
+          set.add(convRef || lid || e.id);
+          bookedByCamp.set(cid, set);
+        }
+      }
+
+      const repliesByCamp = new Map<string, Set<string>>();
+      const posByCamp = new Map<string, Set<string>>();
+      const negByCamp = new Map<string, Set<string>>();
       const repliesByMb = new Map<string, number>();
       const classificationCounts: Record<string, number> = {};
       for (const cv of conversations) {
         classificationCounts[cv.classification] = (classificationCounts[cv.classification] || 0) + 1;
-        if (cv.campaign_id) {
-          repliesByCamp.set(cv.campaign_id, (repliesByCamp.get(cv.campaign_id) || 0) + 1);
-          if (['Interested', 'Positive', 'Meeting request'].includes(cv.classification)) {
-            posByCamp.set(cv.campaign_id, (posByCamp.get(cv.campaign_id) || 0) + 1);
+        if (!['Bounce', 'Out of office'].includes(cv.classification)) {
+          const rKey = cv.lead_id || cv.prospect_email || cv.id;
+          if (cv.campaign_id) {
+            const rset = repliesByCamp.get(cv.campaign_id) || new Set<string>();
+            rset.add(rKey);
+            repliesByCamp.set(cv.campaign_id, rset);
+            if (['Interested', 'Positive', 'Meeting request'].includes(cv.classification)) {
+              const pset = posByCamp.get(cv.campaign_id) || new Set<string>();
+              pset.add(rKey);
+              posByCamp.set(cv.campaign_id, pset);
+            } else if (['Not interested', 'Objection', 'Unsubscribe'].includes(cv.classification)) {
+              const nset = negByCamp.get(cv.campaign_id) || new Set<string>();
+              nset.add(rKey);
+              negByCamp.set(cv.campaign_id, nset);
+            }
+            if (cv.meeting_booked) {
+              const bset = bookedByCamp.get(cv.campaign_id) || new Set<string>();
+              bset.add(cv.id);
+              bookedByCamp.set(cv.campaign_id, bset);
+            }
           }
-        }
-        if (cv.mailbox_id) {
-          repliesByMb.set(cv.mailbox_id, (repliesByMb.get(cv.mailbox_id) || 0) + 1);
+          if (cv.mailbox_id) {
+            repliesByMb.set(cv.mailbox_id, (repliesByMb.get(cv.mailbox_id) || 0) + 1);
+          }
         }
       }
 
       const campaignBreakdown = campaigns.map((c) => {
         const cSent = sentByCamp.get(c.id) || 0;
-        const cReplies = repliesByCamp.get(c.id) || 0;
+        const cDelivered = deliveredByCamp.get(c.id)?.size || 0;
+        const cOpens = opensByCamp.get(c.id)?.size || 0;
+        const cBounces = bouncesByCamp.get(c.id)?.size || 0;
+        const cReplies = repliesByCamp.get(c.id)?.size || 0;
+        const cPositive = posByCamp.get(c.id)?.size || 0;
+        const cNegative = negByCamp.get(c.id)?.size || 0;
+        const cMeetings = bookedByCamp.get(c.id)?.size || 0;
+
+        const cSentLeads = sentLeadsByCamp.get(c.id) || new Set<string>();
+        const cDeliveredLeads = deliveredLeadsByCamp.get(c.id) || new Set<string>();
+        const cBouncedLeads = bouncedLeadsByCamp.get(c.id) || new Set<string>();
+        const cNonBouncedRecipients = Array.from(cSentLeads).filter((lid) => !cBouncedLeads.has(lid)).length;
+        const cEligibleEmails = Math.max(cDelivered, Math.max(0, cSent - cBounces));
+        const cEligibleRecipients = Math.max(
+          cDeliveredLeads.size,
+          cNonBouncedRecipients > 0 ? cNonBouncedRecipients : cEligibleEmails
+        );
+
         return {
           id: c.id,
           name: c.name,
           status: c.status,
           leadsCount: leadCountsByCampaign.get(c.id) || 0,
           sent: cSent,
-          opens: opensByCamp.get(c.id) || 0,
+          delivered: cDelivered,
+          opens: cOpens,
           replies: cReplies,
-          positiveReplies: posByCamp.get(c.id) || 0,
-          bounces: bouncesByCamp.get(c.id) || 0,
-          replyRate: cSent > 0 ? Number(((cReplies / cSent) * 100).toFixed(1)) : 0,
+          positiveReplies: cPositive,
+          negativeReplies: cNegative,
+          meetingsBooked: cMeetings,
+          bounces: cBounces,
+          deliveryRate: cSent > 0 ? Number(((cDelivered / cSent) * 100).toFixed(1)) : 0,
+          bounceRate: cSent > 0 ? Number(((cBounces / cSent) * 100).toFixed(1)) : 0,
+          openRate: cEligibleEmails > 0 ? Number(((cOpens / cEligibleEmails) * 100).toFixed(1)) : 0,
+          replyRate: cEligibleRecipients > 0 ? Number(((cReplies / cEligibleRecipients) * 100).toFixed(1)) : 0,
+          positiveReplyRate: cEligibleRecipients > 0 ? Number(((cPositive / cEligibleRecipients) * 100).toFixed(1)) : 0,
+          meetingBookingRate: cEligibleRecipients > 0 ? Number(((cMeetings / cEligibleRecipients) * 100).toFixed(1)) : 0,
         };
       });
 
@@ -562,26 +1186,63 @@ async function startServer() {
         replies: repliesByMb.get(m.id) || 0,
       }));
 
+      const totalRecipients = Array.from(leadCountsByCampaign.values()).reduce((sum, n) => sum + n, 0);
+      const pendingScheduledCount = scheduledSlim.filter((s) => s.status === 'pending' || s.status === 'processing').length;
+      const failedScheduledCount = scheduledInRange.filter((s) => s.status === 'failed').length;
+
       const payload = {
+        dateRange,
+        formulaDefinitions: {
+          deliveryRate: 'Confirmed Delivered Emails (webhook/DSN) / Emails Sent × 100',
+          bounceRate: 'Hard Bounced Emails / Emails Sent × 100',
+          openRate: 'Unique Tracked Opens / Eligible Delivered Emails × 100 (estimate due to Apple MPP/proxies)',
+          replyRate: 'Unique Human Replied Recipients (excluding OOO & bounces) / Eligible Delivered Recipients × 100',
+          positiveReplyRate: 'Unique Positive Replied Recipients / Eligible Delivered Recipients × 100',
+          meetingBookingRate: 'Explicitly Booked Meetings / Eligible Delivered Recipients × 100',
+        },
         kpis: {
           totalLeads: light.totalLeads,
+          totalRecipients,
           researchedLeads: light.researchedLeads,
           totalCampaigns: campaigns.length,
           activeCampaigns: campaigns.filter((c) => c.status === 'active').length,
           emailsSent,
+          emailsAccepted,
           emailsDelivered,
-          deliveryFailures: failedEvents.length,
+          emailsDeliveredConfirmed,
+          emailsPending: pendingScheduledCount,
+          deliveryFailures: Math.max(failedEvents.length, failedScheduledCount),
+          eligibleDeliveredEmails,
+          eligibleDeliveredRecipients,
+          deliveryRate,
           openRate,
+          uniqueOpensEstimated,
+          totalOpens,
+          clickRate,
+          uniqueClicks,
+          totalClicks,
           replyRate,
+          humanReplies,
+          autoRepliesOoo,
           positiveReplyRate,
+          positiveReplies,
+          negativeReplies,
+          neutralReplies,
           bounceRate,
-          interestedProspects: positiveConversations.length,
+          hardBounces,
+          softBounces,
+          spamComplaints,
+          interestedProspects: positiveReplies,
           meetingsRequested,
+          meetingsBooked,
+          meetingBookingRate,
           activeMailboxes: mailboxes.filter((m) => m.is_enabled).length,
           totalMailboxes: mailboxes.length,
-          scheduledEmails: scheduledSlim.filter((s) => s.status === 'pending').length,
+          scheduledEmails: pendingScheduledCount,
+          openTrackingDisclaimer:
+            'Open rates are estimates affected by Apple MPP, image proxies, and blocked images. SMTP acceptance differs from webhook/DSN-confirmed inbox delivery. Meetings Booked counts only explicitly confirmed bookings.',
         },
-        dailyChart: Array.from(dayBuckets.values()),
+        dailyChart: Array.from(dayBuckets.values()).sort((a, b) => a.isoDate.localeCompare(b.isoDate)),
         campaignBreakdown,
         mailboxBreakdown,
         variantPerformance,
@@ -598,7 +1259,7 @@ async function startServer() {
         },
       };
 
-      overviewCache.set(orgId, { ts: Date.now(), data: payload });
+      overviewCache.set(cacheKey, { ts: Date.now(), data: payload });
       res.json(payload);
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load analytics.' });
@@ -1023,6 +1684,56 @@ async function startServer() {
     }
   });
 
+  function normalizeLeadInputFields(raw: Record<string, unknown>, isPatch = false): Partial<Lead> {
+    const lowerMap = new Map<string, unknown>();
+    for (const [k, v] of Object.entries(raw || {})) {
+      lowerMap.set(k.trim().toLowerCase(), v);
+    }
+    const pickStr = (...keys: string[]): string | undefined => {
+      for (const k of keys) {
+        const val = lowerMap.get(k);
+        if (val !== undefined && val !== null) {
+          const s = String(val).trim();
+          if (s || isPatch) return s;
+        }
+      }
+      return undefined;
+    };
+
+    let firstName = pickStr('first_name', 'firstname', 'first name', 'first', 'fname');
+    let lastName = pickStr('last_name', 'lastname', 'last name', 'last', 'lname');
+    const fullName = pickStr('full_name', 'fullname', 'full name', 'contact_name', 'contact name', 'name');
+    if ((!firstName || !firstName.trim()) && fullName && fullName.trim()) {
+      const parts = fullName.trim().split(/\s+/);
+      firstName = parts[0] || '';
+      if ((!lastName || !lastName.trim()) && parts.length > 1) {
+        lastName = parts.slice(1).join(' ');
+      }
+    }
+
+    const out: Partial<Lead> = {};
+    if (firstName !== undefined) out.first_name = firstName;
+    if (lastName !== undefined) out.last_name = lastName;
+    const companyName = pickStr('company_name', 'companyname', 'company name', 'company', 'business');
+    if (companyName !== undefined) out.company_name = companyName;
+    const jobTitle = pickStr('job_title', 'jobtitle', 'job title', 'title', 'role', 'position');
+    if (jobTitle !== undefined) out.job_title = jobTitle;
+    const website = pickStr('website', 'url', 'domain', 'site');
+    if (website !== undefined) out.website = website;
+    const industry = pickStr('industry', 'trade', 'niche', 'category');
+    if (industry !== undefined) out.industry = industry;
+    const location = pickStr('location', 'city', 'state', 'area');
+    if (location !== undefined) out.location = location;
+    const country = pickStr('country');
+    if (country !== undefined) out.country = country;
+    const timezone = pickStr('timezone', 'tz');
+    if (timezone !== undefined) out.timezone = timezone;
+    const phone = pickStr('phone', 'telephone', 'mobile');
+    if (phone !== undefined) out.phone = phone;
+    if (raw.custom_notes !== undefined) out.custom_notes = String(raw.custom_notes);
+    return out;
+  }
+
   app.post('/api/leads', requireAuth, async (req: AuthedRequest, res) => {
     try {
       const orgId = req.user!.organization_id;
@@ -1037,8 +1748,10 @@ async function startServer() {
         : typeof body.tags === 'string'
         ? body.tags.split(',').map((t) => t.trim()).filter(Boolean)
         : [];
+      const normalizedFields = normalizeLeadInputFields(body, false);
       const { lead, duplicate } = await db.createLead(orgId, {
         ...(body as Record<string, string>),
+        ...normalizedFields,
         tags: rawTags,
         email: emailStr,
       });
@@ -1145,7 +1858,8 @@ async function startServer() {
           : Array.isArray(raw.tags)
           ? (raw.tags as string[]).map(String).filter(Boolean)
           : [];
-        const { lead, duplicate } = await db.createLead(orgId, { ...raw, tags: rawTags, email });
+        const normalizedRow = normalizeLeadInputFields(raw as Record<string, unknown>, false);
+        const { lead, duplicate } = await db.createLead(orgId, { ...raw, ...normalizedRow, tags: rawTags, email });
         listCandidateLeadIds.push(lead.id);
         if (duplicate) {
           duplicateCount++;
@@ -1244,16 +1958,7 @@ async function startServer() {
       const orgId = req.user!.organization_id;
       const leadId = String(req.params.id);
       const body = (req.body || {}) as Record<string, unknown>;
-      const patch: Partial<Lead> = {};
-      if (body.first_name !== undefined) patch.first_name = String(body.first_name).trim();
-      if (body.last_name !== undefined) patch.last_name = String(body.last_name).trim();
-      if (body.company_name !== undefined) patch.company_name = String(body.company_name).trim();
-      if (body.website !== undefined) patch.website = String(body.website).trim();
-      if (body.industry !== undefined) patch.industry = String(body.industry).trim();
-      if (body.location !== undefined) patch.location = String(body.location).trim();
-      if (body.country !== undefined) patch.country = String(body.country).trim();
-      if (body.timezone !== undefined) patch.timezone = String(body.timezone).trim();
-      if (body.phone !== undefined) patch.phone = String(body.phone).trim();
+      const patch: Partial<Lead> = normalizeLeadInputFields(body, true);
       if (body.custom_notes !== undefined) patch.custom_notes = String(body.custom_notes);
       if (body.tags !== undefined) {
         patch.tags = Array.isArray(body.tags)
@@ -2124,6 +2829,22 @@ async function startServer() {
     }
   });
 
+  app.get('/api/campaigns/:id/analytics', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const campaignId = String(req.params.id);
+      const dateRange = parseAnalyticsDateRange(req.query as Record<string, unknown>);
+      const analytics = await db.getCampaignDetailedAnalytics(orgId, campaignId, dateRange);
+      if (!analytics) {
+        res.status(404).json({ error: 'Campaign not found.' });
+        return;
+      }
+      res.json(analytics);
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load campaign analytics.' });
+    }
+  });
+
   app.post('/api/campaigns/:id/duplicate', requireAuth, async (req: AuthedRequest, res) => {
     try {
       const orgId = req.user!.organization_id;
@@ -2671,11 +3392,39 @@ async function startServer() {
         return;
       }
 
+      const existingScheduled = await db.listScheduledEmailsForCampaignLead(orgId, campaignLeadId);
+      const lockedEmail = existingScheduled.find(
+        (s) =>
+          s.step_number === stepNumber &&
+          (s.status === 'sent' ||
+            s.status === 'processing' ||
+            (s.status === 'pending' && s.approval_status === 'approved'))
+      );
+      if (lockedEmail) {
+        res.status(409).json({
+          error: `Step ${stepNumber} already has an ${lockedEmail.status === 'sent' ? 'already sent' : 'approved'} email and cannot be overwritten.`,
+        });
+        return;
+      }
+
       const existingVars = await db.listEmailVariations(orgId, campaignLeadId);
       const previousEmails = [];
       for (let s = 1; s < stepNumber; s++) {
         const win = existingVars.find((v) => v.step_number === s && v.is_selected);
         if (win) previousEmails.push({ step_number: s, subject: win.subject, body: win.body });
+      }
+
+      if (!(lead.first_name || '').trim()) {
+        const missingNameLog = await db.logActivity({
+          organization_id: orgId,
+          actor_id: req.user!.id,
+          entity_type: 'lead',
+          entity_id: lead.id,
+          action: 'missing_first_name',
+          summary: `Manual Step ${stepNumber} generation flagged missing first_name for ${lead.email}.`,
+          level: 'warning',
+        });
+        broadcastToOrg(orgId, 'activity:logged', missingNameLog);
       }
 
       const variations = await generateAndScoreVariations(orgId, {
@@ -2860,6 +3609,66 @@ async function startServer() {
       res.json({ ok: true, email: await db.findScheduledEmailById(emailId) });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Email retry failed.' });
+    }
+  });
+
+  app.patch('/api/scheduled-emails/:id', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const emailId = String(req.params.id);
+      const emailRow = await db.findScheduledEmailById(emailId);
+      if (!emailRow || emailRow.organization_id !== orgId) {
+        res.status(404).json({ error: 'Scheduled email not found.' });
+        return;
+      }
+      if (emailRow.status === 'sent' || emailRow.status === 'processing') {
+        res.status(409).json({
+          error: `Emails with status "${emailRow.status}" are immutable and cannot be edited.`,
+          code: 'EMAIL_IMMUTABLE',
+        });
+        return;
+      }
+
+      const body = (req.body || {}) as { subject?: unknown; body?: unknown };
+      const nextSubject = typeof body.subject === 'string' ? body.subject.trim() : emailRow.subject;
+      const nextBody = typeof body.body === 'string' ? body.body.trim() : emailRow.body;
+      if (!nextSubject || !nextBody) {
+        res.status(400).json({ error: 'Subject and email body cannot be empty.' });
+        return;
+      }
+
+      await db.updateScheduledEmail(emailId, {
+        subject: nextSubject,
+        body: nextBody,
+      });
+
+      const variations = await db.listEmailVariations(orgId, emailRow.campaign_lead_id);
+      const matchingVar =
+        variations.find((v) => v.step_number === emailRow.step_number && v.is_selected) ||
+        variations.find((v) => v.step_number === emailRow.step_number && v.variant_code === emailRow.variant_code);
+      if (matchingVar) {
+        await db.selectVariation(orgId, matchingVar.id, nextSubject, nextBody);
+      }
+
+      const updated = await db.findScheduledEmailById(emailId);
+      for (const k of overviewCache.keys()) {
+        if (k === orgId || k.startsWith(`${orgId}:`)) overviewCache.delete(k);
+      }
+      const log = await db.logActivity({
+        organization_id: orgId,
+        actor_id: req.user!.id,
+        entity_type: 'email',
+        entity_id: emailId,
+        action: 'scheduled_email_edited',
+        summary: `Edited pre-send email copy for Step ${emailRow.step_number} (${nextSubject})`,
+        level: 'info',
+      });
+      broadcastToOrg(orgId, 'campaign:updated', { campaignId: emailRow.campaign_id });
+      broadcastToOrg(orgId, 'analytics:updated', { campaignId: emailRow.campaign_id });
+      broadcastToOrg(orgId, 'activity:logged', log);
+      res.json({ email: updated });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update scheduled email.' });
     }
   });
 
@@ -3184,6 +3993,73 @@ async function startServer() {
     }
   });
 
+  app.post('/api/inbox/conversations/:id/meeting', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const convId = String(req.params.id);
+      const conv = await db.getConversation(orgId, convId);
+      if (!conv) {
+        res.status(404).json({ error: 'Conversation not found.' });
+        return;
+      }
+      const body = (req.body || {}) as { booked?: unknown; notes?: unknown };
+      const booked = body.booked === undefined ? true : Boolean(body.booked);
+      const notes = typeof body.notes === 'string' ? body.notes.trim() : conv.meeting_notes || '';
+      const now = new Date().toISOString();
+
+      const updated = await db.updateConversation(orgId, convId, {
+        meeting_booked: booked,
+        meeting_booked_at: booked ? now : null,
+        meeting_notes: notes,
+      });
+
+      if (booked) {
+        await db.recordEmailEvent({
+          organization_id: orgId,
+          scheduled_email_id: conv.scheduled_email_id ?? null,
+          campaign_id: conv.campaign_id,
+          lead_id: conv.lead_id,
+          mailbox_id: conv.mailbox_id,
+          event_type: 'meeting_booked',
+          email_step: 1,
+          is_unique: true,
+          is_automated: false,
+          idempotency_key: `meeting_booked:${conv.id}`,
+          occurred_at: now,
+          metadata: {
+            conversation_id: conv.id,
+            prospect_email: conv.prospect_email,
+            notes,
+            recorded_by: req.user!.id,
+          },
+        });
+      } else {
+        await db.deleteEmailEventByIdempotencyKey(orgId, `meeting_booked:${conv.id}`);
+      }
+
+      for (const k of overviewCache.keys()) {
+        if (k === orgId || k.startsWith(`${orgId}:`)) overviewCache.delete(k);
+      }
+      const log = await db.logActivity({
+        organization_id: orgId,
+        actor_id: req.user!.id,
+        entity_type: 'inbox',
+        entity_id: conv.id,
+        action: booked ? 'meeting_booked_confirmed' : 'meeting_booked_removed',
+        summary: booked
+          ? `Confirmed meeting booked with ${conv.prospect_name || conv.prospect_email}`
+          : `Unmarked meeting booked for ${conv.prospect_name || conv.prospect_email}`,
+        level: 'info',
+      });
+      broadcastToOrg(orgId, 'inbox:updated', updated);
+      broadcastToOrg(orgId, 'analytics:updated', { conversationId: conv.id });
+      broadcastToOrg(orgId, 'activity:logged', log);
+      res.json({ conversation: updated });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update meeting status.' });
+    }
+  });
+
   app.post('/api/inbox/conversations/:id/reply', requireAuth, async (req: AuthedRequest, res) => {
     try {
       const orgId = req.user!.organization_id;
@@ -3388,6 +4264,39 @@ async function startServer() {
     }
   });
 
+  app.post('/api/knowledge/apply-glide-offer', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      const result = await db.applyGlideOfferKnowledge(orgId);
+      let entries = await db.listKnowledge(orgId);
+      if (await hasAvailableGeminiKey(orgId)) {
+        for (const e of entries) {
+          if (e.status === 'pending') {
+            try {
+              await indexKnowledgeEntry(orgId, e.id);
+            } catch {
+              // Keep pending if embedding API temporarily unavailable
+            }
+          }
+        }
+        entries = await db.listKnowledge(orgId);
+      }
+      const log = await db.logActivity({
+        organization_id: orgId,
+        actor_id: req.user!.id,
+        entity_type: 'knowledge',
+        entity_id: 'glide_offer_sync',
+        action: 'knowledge_offer_synced',
+        summary: `Synced GLIDE expanded offer playbooks (${result.added} added, ${result.updated} updated, ${result.preservedCustom} custom preserved)`,
+        level: 'info',
+      });
+      broadcastToOrg(orgId, 'activity:logged', log);
+      res.json({ ok: true, ...result, entries });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to apply GLIDE offer playbooks.' });
+    }
+  });
+
   // ===== AI Agent Studio =====
   app.get('/api/agents', requireAuth, async (req: AuthedRequest, res) => {
     try {
@@ -3472,6 +4381,27 @@ async function startServer() {
       res.json({ agents });
     } catch (err) {
       res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to update agent.' });
+    }
+  });
+
+  app.post('/api/agents/:id/reset-default', requireAuth, async (req: AuthedRequest, res) => {
+    try {
+      const orgId = req.user!.organization_id;
+      await db.resetAgentToDefaultPrompt(orgId, String(req.params.id), req.user!.email);
+      const agents = await db.listAgentsWithConfigs(orgId);
+      const log = await db.logActivity({
+        organization_id: orgId,
+        actor_id: req.user!.id,
+        entity_type: 'ai_agent',
+        entity_id: String(req.params.id),
+        action: 'prompt_reset_default',
+        summary: 'Reset AI agent system prompt to latest GLIDE AI recommended default',
+        level: 'info',
+      });
+      broadcastToOrg(orgId, 'activity:logged', log);
+      res.json({ agents });
+    } catch (err) {
+      res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to load recommended prompt.' });
     }
   });
 

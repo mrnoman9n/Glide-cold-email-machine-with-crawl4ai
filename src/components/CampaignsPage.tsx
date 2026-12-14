@@ -1,5 +1,14 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  Area,
+  AreaChart,
+  CartesianGrid,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
+import {
   Activity,
   AlertTriangle,
   Archive,
@@ -28,6 +37,7 @@ import { apiFetch } from '../lib/api.ts';
 import { formatDateTime12h, formatSendingWindow12h, normalizeTime24h } from '../lib/datetime.ts';
 import type {
   Campaign,
+  CampaignDetailedAnalytics,
   CampaignLeadDetail,
   CampaignMetrics,
   EmailSequenceStep,
@@ -41,6 +51,7 @@ import type {
   PaginatedLeadsResponse,
   SafeMailbox,
 } from '../types.ts';
+import { AnalyticsDateFilter, buildAnalyticsQueryString, type AnalyticsDateFilterValue } from './AnalyticsDateFilter.tsx';
 import { TimePicker12h } from './TimePicker12h.tsx';
 import { CampaignInspectorDrawer } from './campaigns/CampaignInspectorDrawer.tsx';
 import {
@@ -153,7 +164,15 @@ export function CampaignsPage({ refreshSignal }: CampaignsPageProps) {
   const [detailSummary, setDetailSummary] = useState<CampaignSummaryPayload | null>(null);
   const [detailLoading, setDetailLoading] = useState(false);
   const [detailError, setDetailError] = useState<string | null>(null);
-  const [detailTab, setDetailTab] = useState<'leads' | 'queue' | 'sequence' | 'activity'>('leads');
+  const [detailTab, setDetailTab] = useState<'leads' | 'queue' | 'analytics' | 'sequence' | 'activity'>('leads');
+  const [campaignAnalytics, setCampaignAnalytics] = useState<CampaignDetailedAnalytics | null>(null);
+  const [analyticsLoading, setAnalyticsLoading] = useState(false);
+  const [analyticsError, setAnalyticsError] = useState<string | null>(null);
+  const [analyticsDateFilter, setAnalyticsDateFilter] = useState<AnalyticsDateFilterValue>({
+    range: 'all',
+    startDate: '',
+    endDate: '',
+  });
 
   // Detail — Paginated Enrolled Leads
   const [leadsPageData, setLeadsPageData] = useState<PaginatedCampaignLeadsResponse>({
@@ -189,6 +208,9 @@ export function CampaignsPage({ refreshSignal }: CampaignsPageProps) {
   const [queueSearchInput, setQueueSearchInput] = useState('');
   const [queueSearchDebounced, setQueueSearchDebounced] = useState('');
   const [previewQueueEmail, setPreviewQueueEmail] = useState<PaginatedCampaignQueueResponse['scheduledEmails'][number] | null>(null);
+  const [editingQueueEmail, setEditingQueueEmail] = useState(false);
+  const [editQueueSubject, setEditQueueSubject] = useState('');
+  const [editQueueBody, setEditQueueBody] = useState('');
 
   // ===== Modals & Drawers =====
   const [banner, setBanner] = useState<{ type: 'ok' | 'err'; text: string } | null>(null);
@@ -413,6 +435,23 @@ export function CampaignsPage({ refreshSignal }: CampaignsPageProps) {
     }
   }, [queuePage, queueStatusFilter, queueSearchDebounced]);
 
+  const loadCampaignAnalytics = useCallback(
+    async (id: string) => {
+      setAnalyticsLoading(true);
+      setAnalyticsError(null);
+      try {
+        const qs = buildAnalyticsQueryString(analyticsDateFilter);
+        const res = await apiFetch<CampaignDetailedAnalytics>(`/api/campaigns/${id}/analytics${qs}`);
+        setCampaignAnalytics(res);
+      } catch (err) {
+        setAnalyticsError(err instanceof Error ? err.message : 'Failed to load campaign analytics.');
+      } finally {
+        setAnalyticsLoading(false);
+      }
+    },
+    [analyticsDateFilter]
+  );
+
   useEffect(() => {
     if (!selectedCampaignId) return;
     loadCampaignSummary(selectedCampaignId);
@@ -424,8 +463,10 @@ export function CampaignsPage({ refreshSignal }: CampaignsPageProps) {
       loadCampaignLeads(selectedCampaignId);
     } else if (detailTab === 'queue') {
       loadCampaignQueue(selectedCampaignId);
+    } else if (detailTab === 'analytics') {
+      loadCampaignAnalytics(selectedCampaignId);
     }
-  }, [selectedCampaignId, detailTab, loadCampaignLeads, loadCampaignQueue, refreshSignal]);
+  }, [selectedCampaignId, detailTab, loadCampaignLeads, loadCampaignQueue, loadCampaignAnalytics, refreshSignal]);
 
   // Load paginated leads in Enroll modal when open
   const loadEnrollPickerLeads = useCallback(async () => {
@@ -806,6 +847,35 @@ export function CampaignsPage({ refreshSignal }: CampaignsPageProps) {
     }
   };
 
+  const handleSaveQueueEmailEdit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!previewQueueEmail || !selectedCampaignId) return;
+    setBusyAction(`edit-email:${previewQueueEmail.id}`);
+    setBanner(null);
+    try {
+      const res = await apiFetch<{ email: PaginatedCampaignQueueResponse['scheduledEmails'][number] }>(
+        `/api/scheduled-emails/${previewQueueEmail.id}`,
+        {
+          method: 'PATCH',
+          body: JSON.stringify({
+            subject: editQueueSubject,
+            body: editQueueBody,
+          }),
+        }
+      );
+      setPreviewQueueEmail((prev) =>
+        prev ? { ...prev, subject: res.email.subject, body: res.email.body } : null
+      );
+      setEditingQueueEmail(false);
+      setBanner({ type: 'ok', text: 'Pre-send email subject and body saved.' });
+      await refreshActiveView(selectedCampaignId);
+    } catch (err) {
+      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Failed to update scheduled email.' });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   const handleSaveSequences = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!selectedCampaignId) return;
@@ -1130,9 +1200,13 @@ export function CampaignsPage({ refreshSignal }: CampaignsPageProps) {
               <div className="text-[11px] text-slate-500">{metrics.completed_leads ?? 0} finished</div>
             </div>
             <div className="bg-[#0B101E] border border-slate-800/80 rounded-lg p-3">
-              <div className="text-slate-400">Emails Sent</div>
-              <div className="text-lg font-semibold text-emerald-400 font-mono tabular-nums mt-0.5">{metrics.emails_sent ?? 0}</div>
-              <div className="text-[11px] text-slate-500">{metrics.sent_today} sent today</div>
+              <div className="text-slate-400">SMTP Accepted</div>
+              <div className="text-lg font-semibold text-emerald-400 font-mono tabular-nums mt-0.5">
+                {metrics.emails_accepted ?? metrics.emails_sent ?? 0}
+              </div>
+              <div className="text-[11px] text-slate-500">
+                {metrics.emails_delivered_confirmed ?? 0} confirmed · {metrics.sent_today} today
+              </div>
             </div>
             <div className="bg-[#0B101E] border border-slate-800/80 rounded-lg p-3">
               <div className="text-slate-400">Scheduled Queue</div>
@@ -1140,9 +1214,13 @@ export function CampaignsPage({ refreshSignal }: CampaignsPageProps) {
               <div className="text-[11px] text-slate-500">{metrics.remaining_daily_capacity} left today</div>
             </div>
             <div className="bg-[#0B101E] border border-slate-800/80 rounded-lg p-3">
-              <div className="text-slate-400">Replies</div>
-              <div className="text-lg font-semibold text-emerald-300 font-mono tabular-nums mt-0.5">{metrics.replies}</div>
-              <div className="text-[11px] text-slate-500">{metrics.interested_prospects} interested</div>
+              <div className="text-slate-400">Engagement / Replies</div>
+              <div className="text-lg font-semibold text-emerald-300 font-mono tabular-nums mt-0.5">
+                {metrics.human_replies ?? metrics.replies}
+              </div>
+              <div className="text-[11px] text-slate-500">
+                {metrics.open_rate_estimated ?? 0}% est. open · {metrics.click_rate ?? 0}% click · {metrics.auto_replies_ooo ?? 0} OOO
+              </div>
             </div>
             <div className="bg-[#0B101E] border border-slate-800/80 rounded-lg p-3">
               <div className="text-slate-400">Needs Attention</div>
@@ -1156,7 +1234,9 @@ export function CampaignsPage({ refreshSignal }: CampaignsPageProps) {
               <div className={`text-lg font-semibold font-mono tabular-nums mt-0.5 ${metrics.failed_emails > 0 ? 'text-rose-400' : 'text-slate-300'}`}>
                 {metrics.failed_emails}
               </div>
-              <div className="text-[11px] text-slate-500">{metrics.bounced_emails ?? 0} bounced</div>
+              <div className="text-[11px] text-slate-500">
+                {metrics.hard_bounces ?? metrics.bounced_emails ?? 0} hard · {metrics.soft_bounces ?? 0} soft
+              </div>
             </div>
           </div>
         ) : null}
@@ -1180,6 +1260,15 @@ export function CampaignsPage({ refreshSignal }: CampaignsPageProps) {
           >
             <Mail className="w-3.5 h-3.5" />
             <span>Sending Queue & Errors</span>
+          </button>
+          <button
+            onClick={() => setDetailTab('analytics')}
+            className={`px-3.5 py-1.5 rounded-md font-medium inline-flex items-center gap-1.5 ${
+              detailTab === 'analytics' ? 'bg-slate-800 text-white' : 'text-slate-400 hover:text-slate-200'
+            }`}
+          >
+            <Sparkles className="w-3.5 h-3.5" />
+            <span>Analytics</span>
           </button>
           <button
             onClick={() => setDetailTab('sequence')}
@@ -1505,7 +1594,12 @@ export function CampaignsPage({ refreshSignal }: CampaignsPageProps) {
                     {queueData.scheduledEmails.map((em) => (
                       <tr
                         key={em.id}
-                        onClick={() => setPreviewQueueEmail(em)}
+                        onClick={() => {
+                          setPreviewQueueEmail(em);
+                          setEditingQueueEmail(false);
+                          setEditQueueSubject(em.subject);
+                          setEditQueueBody(em.body);
+                        }}
                         className="hover:bg-slate-900/40 cursor-pointer"
                       >
                         <td className="py-3 px-4 font-mono tabular-nums text-[11px] text-slate-300 whitespace-nowrap">
@@ -1546,11 +1640,16 @@ export function CampaignsPage({ refreshSignal }: CampaignsPageProps) {
                           <div className="inline-flex items-center gap-2">
                             <button
                               type="button"
-                              onClick={() => setPreviewQueueEmail(em)}
+                              onClick={() => {
+                                setPreviewQueueEmail(em);
+                                setEditingQueueEmail(false);
+                                setEditQueueSubject(em.subject);
+                                setEditQueueBody(em.body);
+                              }}
                               className="px-2 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded inline-flex items-center gap-1"
                             >
                               <Eye className="w-3 h-3" />
-                              <span>Preview</span>
+                              <span>{em.status !== 'sent' && em.status !== 'processing' ? 'Preview / Edit' : 'Preview'}</span>
                             </button>
                             {em.status === 'pending' && em.approval_status === 'pending_review' && (
                               <>
@@ -1614,6 +1713,274 @@ export function CampaignsPage({ refreshSignal }: CampaignsPageProps) {
                 </div>
               </div>
             )}
+          </div>
+        )}
+
+        {/* TAB: CAMPAIGN ANALYTICS */}
+        {detailTab === 'analytics' && (
+          <div className="space-y-4 text-xs">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <AnalyticsDateFilter value={analyticsDateFilter} onChange={setAnalyticsDateFilter} compact />
+              {campaignAnalytics?.dateRange && (
+                <span className="text-[11px] text-slate-400 font-mono">
+                  Window: {campaignAnalytics.dateRange.label}
+                </span>
+              )}
+            </div>
+            {analyticsError ? (
+              <div className="px-4 py-3 rounded-lg border border-rose-500/40 bg-rose-950/30 text-rose-200 flex items-center justify-between">
+                <span>{analyticsError}</span>
+                <button
+                  onClick={() => selectedCampaignId && loadCampaignAnalytics(selectedCampaignId)}
+                  className="px-3 py-1 bg-rose-600 text-white rounded font-medium"
+                >
+                  Retry
+                </button>
+              </div>
+            ) : analyticsLoading && !campaignAnalytics ? (
+              <div className="h-40 bg-[#0B101E] border border-slate-800/80 rounded-lg animate-pulse" />
+            ) : campaignAnalytics ? (
+              <>
+                <div className="bg-[#0B101E] border border-slate-800/80 rounded-lg px-4 py-2.5 text-slate-400">
+                  {campaignAnalytics.disclaimer}
+                </div>
+
+                <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-3">
+                  <div className="bg-[#0B101E] border border-slate-800/80 rounded-lg p-3">
+                    <div className="text-slate-400">Recipients</div>
+                    <div className="text-lg font-mono font-semibold text-white mt-0.5">
+                      {campaignAnalytics.totals.totalRecipients ?? 0}
+                    </div>
+                    <div className="text-[11px] text-slate-500">
+                      {campaignAnalytics.totals.pending ?? 0} pending · {campaignAnalytics.totals.failed} failed
+                    </div>
+                  </div>
+                  <div className="bg-[#0B101E] border border-slate-800/80 rounded-lg p-3">
+                    <div className="text-slate-400">SMTP Accepted</div>
+                    <div className="text-lg font-mono font-semibold text-white mt-0.5">
+                      {campaignAnalytics.totals.accepted}
+                    </div>
+                    <div className="text-[11px] text-slate-500">
+                      {campaignAnalytics.totals.eligibleDeliveredRecipients ?? 0} eligible recip.
+                    </div>
+                  </div>
+                  <div className="bg-[#0B101E] border border-slate-800/80 rounded-lg p-3">
+                    <div className="text-slate-400">Confirmed Delivered</div>
+                    <div className="text-lg font-mono font-semibold text-emerald-400 mt-0.5">
+                      {campaignAnalytics.totals.confirmedDelivered} ({campaignAnalytics.totals.deliveryRate ?? 0}%)
+                    </div>
+                    <div className="text-[11px] text-slate-500">Webhook / DSN only</div>
+                  </div>
+                  <div className="bg-[#0B101E] border border-slate-800/80 rounded-lg p-3">
+                    <div className="text-slate-400">Opens (Est.)</div>
+                    <div className="text-lg font-mono font-semibold text-slate-200 mt-0.5">
+                      {campaignAnalytics.totals.uniqueOpensEstimated} ({campaignAnalytics.totals.openRateEstimated}%)
+                    </div>
+                    <div className="text-[11px] text-slate-500">{campaignAnalytics.totals.totalOpens} total</div>
+                  </div>
+                  <div className="bg-[#0B101E] border border-slate-800/80 rounded-lg p-3">
+                    <div className="text-slate-400">Unique Clicks</div>
+                    <div className="text-lg font-mono font-semibold text-amber-300 mt-0.5">
+                      {campaignAnalytics.totals.uniqueClicks} ({campaignAnalytics.totals.clickRate}%)
+                    </div>
+                    <div className="text-[11px] text-slate-500">{campaignAnalytics.totals.totalClicks} total</div>
+                  </div>
+                  <div className="bg-[#0B101E] border border-slate-800/80 rounded-lg p-3">
+                    <div className="text-slate-400">Human Replies</div>
+                    <div className="text-lg font-mono font-semibold text-blue-400 mt-0.5">
+                      {campaignAnalytics.totals.humanReplies} ({campaignAnalytics.totals.replyRate}%)
+                    </div>
+                    <div className="text-[11px] text-slate-500">{campaignAnalytics.totals.autoRepliesOoo} OOO excl.</div>
+                  </div>
+                  <div className="bg-[#0B101E] border border-slate-800/80 rounded-lg p-3">
+                    <div className="text-slate-400">Pos / Neg Replies</div>
+                    <div className="text-lg font-mono font-semibold text-emerald-400 mt-0.5">
+                      {campaignAnalytics.totals.positiveReplies}{' '}
+                      <span className="text-xs text-rose-400">/ {campaignAnalytics.totals.negativeReplies ?? 0}</span>
+                    </div>
+                    <div className="text-[11px] text-slate-500">{campaignAnalytics.totals.positiveReplyRate ?? 0}% pos</div>
+                  </div>
+                  <div className="bg-[#0B101E] border border-slate-800/80 rounded-lg p-3">
+                    <div className="text-slate-400">Meetings & Bounces</div>
+                    <div className="text-lg font-mono font-semibold text-cyan-300 mt-0.5">
+                      {campaignAnalytics.totals.meetingsBooked ?? 0} ({campaignAnalytics.totals.meetingBookingRate ?? 0}%)
+                    </div>
+                    <div className="text-[11px] text-rose-400">
+                      {campaignAnalytics.totals.hardBounces} hard ({campaignAnalytics.totals.bounceRate ?? 0}%) ·{' '}
+                      {campaignAnalytics.totals.softBounces} soft
+                    </div>
+                  </div>
+                </div>
+
+                {campaignAnalytics.formulaDefinitions && (
+                  <div className="grid grid-cols-1 md:grid-cols-3 gap-2 text-[11px]">
+                    {Object.entries(campaignAnalytics.formulaDefinitions).map(([name, formula]) => (
+                      <div key={name} className="bg-[#0B101E] border border-slate-800/80 rounded-lg px-3 py-2">
+                        <span className="text-slate-200 font-medium capitalize">{name.replace(/([A-Z])/g, ' $1')}: </span>
+                        <span className="text-slate-400">{formula}</span>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {campaignAnalytics.dailyChart && campaignAnalytics.dailyChart.length > 0 && (
+                  <div className="bg-[#0B101E] border border-slate-800/80 rounded-lg p-4 space-y-3">
+                    <h3 className="text-sm font-semibold text-white">Daily Campaign Trend</h3>
+                    <div className="h-52 w-full">
+                      <ResponsiveContainer width="100%" height="100%">
+                        <AreaChart data={campaignAnalytics.dailyChart}>
+                          <CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,0.1)" vertical={false} />
+                          <XAxis dataKey="date" stroke="#64748b" fontSize={11} tickLine={false} axisLine={false} />
+                          <YAxis stroke="#64748b" fontSize={11} tickLine={false} axisLine={false} allowDecimals={false} />
+                          <Tooltip
+                            contentStyle={{
+                              backgroundColor: '#0F1629',
+                              borderColor: 'rgba(148,163,184,0.2)',
+                              borderRadius: '8px',
+                              fontSize: '12px',
+                            }}
+                          />
+                          <Area type="monotone" dataKey="sent" name="Sent" stroke="#3B82F6" fill="#3B82F6" fillOpacity={0.18} />
+                          <Area type="monotone" dataKey="delivered" name="Delivered" stroke="#10B981" fill="#10B981" fillOpacity={0.12} />
+                          <Area type="monotone" dataKey="replies" name="Replies" stroke="#F59E0B" fill="none" strokeWidth={2} />
+                          <Area type="monotone" dataKey="meetingsBooked" name="Meetings Booked" stroke="#06B6D4" fill="none" strokeWidth={2} />
+                        </AreaChart>
+                      </ResponsiveContainer>
+                    </div>
+                  </div>
+                )}
+
+                {/* Per-Step Funnel */}
+                <div className="bg-[#0B101E] border border-slate-800/80 rounded-lg p-4 space-y-3">
+                  <h3 className="text-sm font-semibold text-white">Per-Step Sequence Funnel</h3>
+                  {campaignAnalytics.byStep.length === 0 ? (
+                    <div className="text-slate-500 py-4 text-center">No sequence engagement events recorded yet.</div>
+                  ) : (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left">
+                        <thead>
+                          <tr className="border-b border-slate-800 text-slate-400">
+                            <th className="py-2 font-medium">Step</th>
+                            <th className="py-2 font-medium text-right">Accepted</th>
+                            <th className="py-2 font-medium text-right">Confirmed</th>
+                            <th className="py-2 font-medium text-right">Opens (Est.)</th>
+                            <th className="py-2 font-medium text-right">Clicks</th>
+                            <th className="py-2 font-medium text-right">Human Replies</th>
+                            <th className="py-2 font-medium text-right">OOO</th>
+                            <th className="py-2 font-medium text-right">Hard / Soft Bounces</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-800/60 font-mono">
+                          {campaignAnalytics.byStep.map((st) => (
+                            <tr key={st.step_number}>
+                              <td className="py-2 text-white">Step {st.step_number}</td>
+                              <td className="py-2 text-right text-slate-300">{st.accepted}</td>
+                              <td className="py-2 text-right text-emerald-400">{st.confirmedDelivered}</td>
+                              <td className="py-2 text-right text-slate-300">
+                                {st.uniqueOpensEstimated} ({st.totalOpens})
+                              </td>
+                              <td className="py-2 text-right text-amber-300">
+                                {st.uniqueClicks} ({st.totalClicks})
+                              </td>
+                              <td className="py-2 text-right text-blue-400">{st.humanReplies}</td>
+                              <td className="py-2 text-right text-slate-400">{st.autoRepliesOoo}</td>
+                              <td className="py-2 text-right text-rose-400">
+                                {st.hardBounces} / {st.softBounces}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+
+                {/* Top Clicked Links */}
+                {campaignAnalytics.topLinks.length > 0 && (
+                  <div className="bg-[#0B101E] border border-slate-800/80 rounded-lg p-4 space-y-2.5">
+                    <h3 className="text-sm font-semibold text-white">Top Clicked Links</h3>
+                    <div className="divide-y divide-slate-800/60">
+                      {campaignAnalytics.topLinks.map((lnk) => (
+                        <div key={lnk.destination_url} className="py-2 flex items-center justify-between gap-4">
+                          <span className="font-mono text-blue-400 truncate">{lnk.destination_url}</span>
+                          <span className="font-mono text-slate-300 shrink-0">
+                            {lnk.unique_clicks} unique · {lnk.total_clicks} total
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  </div>
+                )}
+
+                {/* Per-Email Delivery & Engagement Ledger */}
+                <div className="bg-[#0B101E] border border-slate-800/80 rounded-lg p-4 space-y-3">
+                  <h3 className="text-sm font-semibold text-white">Per-Email Delivery & Engagement</h3>
+                  {campaignAnalytics.byEmail.length === 0 ? (
+                    <div className="text-slate-500 py-4 text-center">No scheduled or sent emails yet.</div>
+                  ) : (
+                    <div className="overflow-x-auto">
+                      <table className="w-full text-left">
+                        <thead>
+                          <tr className="border-b border-slate-800 text-slate-400">
+                            <th className="py-2 font-medium">Prospect</th>
+                            <th className="py-2 font-medium">Step / Strategy</th>
+                            <th className="py-2 font-medium">Delivery State</th>
+                            <th className="py-2 font-medium text-right">Opens</th>
+                            <th className="py-2 font-medium text-right">Clicks</th>
+                            <th className="py-2 font-medium text-right">Reply</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-800/60">
+                          {campaignAnalytics.byEmail.slice(0, 50).map((em) => (
+                            <tr key={em.scheduled_email_id}>
+                              <td className="py-2 pr-3">
+                                <div className="text-white font-medium">{em.company_name || em.lead_name}</div>
+                                <div className="text-[11px] font-mono text-slate-400">{em.lead_email}</div>
+                              </td>
+                              <td className="py-2 pr-3">
+                                <div className="text-slate-200 truncate max-w-xs">{em.subject}</div>
+                                <div className="text-[11px] font-mono text-slate-400">
+                                  Step {em.step_number} · Var {em.variant_code}
+                                  {em.chosen_strategy ? ` · ${em.chosen_strategy}` : ''}
+                                </div>
+                              </td>
+                              <td className="py-2 pr-3 font-mono text-[11px] capitalize">
+                                <span
+                                  className={
+                                    em.delivery_state === 'confirmed_delivered'
+                                      ? 'text-emerald-400'
+                                      : em.delivery_state === 'accepted'
+                                      ? 'text-blue-400'
+                                      : em.delivery_state === 'hard_bounced' || em.delivery_state === 'failed' || em.delivery_state === 'complained'
+                                      ? 'text-rose-400'
+                                      : em.delivery_state === 'soft_bounced'
+                                      ? 'text-amber-400'
+                                      : 'text-slate-400'
+                                  }
+                                >
+                                  {em.delivery_state.replace(/_/g, ' ')}
+                                </span>
+                              </td>
+                              <td className="py-2 text-right font-mono text-slate-300">{em.opens_total}</td>
+                              <td className="py-2 text-right font-mono text-amber-300">{em.clicks_total}</td>
+                              <td className="py-2 text-right font-mono text-[11px]">
+                                {em.human_replied ? (
+                                  <span className="text-emerald-400">Human</span>
+                                ) : em.auto_replied_ooo ? (
+                                  <span className="text-amber-400">OOO</span>
+                                ) : (
+                                  <span className="text-slate-500">—</span>
+                                )}
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
+                  )}
+                </div>
+              </>
+            ) : null}
           </div>
         )}
 
@@ -1942,16 +2309,38 @@ export function CampaignsPage({ refreshSignal }: CampaignsPageProps) {
               <div className="flex items-start justify-between gap-3 pb-3 border-b border-slate-800/80">
                 <div>
                   <h3 className="text-sm font-semibold text-white">
-                    {previewQueueEmail.sent_snapshot ? 'Sent Email Snapshot' : 'Scheduled Email Preview'}
+                    {previewQueueEmail.sent_snapshot ? 'Sent Email Snapshot (Immutable)' : 'Scheduled Email Preview & Pre-Send Editor'}
                   </h3>
                   <p className="text-slate-400 mt-0.5">
                     {previewQueueEmail.company_name || previewQueueEmail.lead_name || previewQueueEmail.lead_email} · Step{' '}
                     {previewQueueEmail.step_number} · Variant {previewQueueEmail.sent_snapshot?.variant_code || previewQueueEmail.variant_code}
                   </p>
                 </div>
-                <button onClick={() => setPreviewQueueEmail(null)} className="text-slate-400 hover:text-white">
-                  <X className="w-4 h-4" />
-                </button>
+                <div className="flex items-center gap-2">
+                  {previewQueueEmail.status !== 'sent' && previewQueueEmail.status !== 'processing' && !editingQueueEmail && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setEditQueueSubject(previewQueueEmail.subject);
+                        setEditQueueBody(previewQueueEmail.body);
+                        setEditingQueueEmail(true);
+                      }}
+                      className="px-2.5 py-1 bg-blue-600/20 hover:bg-blue-600/35 border border-blue-500/40 text-blue-300 rounded inline-flex items-center gap-1"
+                    >
+                      <Edit3 className="w-3 h-3" />
+                      <span>Edit Subject & Body</span>
+                    </button>
+                  )}
+                  <button
+                    onClick={() => {
+                      setPreviewQueueEmail(null);
+                      setEditingQueueEmail(false);
+                    }}
+                    className="text-slate-400 hover:text-white"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
               </div>
               <div className="grid grid-cols-2 sm:grid-cols-3 gap-3 bg-[#060913] border border-slate-800 rounded-lg p-3">
                 <div>
@@ -1973,14 +2362,56 @@ export function CampaignsPage({ refreshSignal }: CampaignsPageProps) {
                   </div>
                 </div>
               </div>
-              <div className="space-y-2 bg-[#060913] border border-slate-800 rounded-lg p-4">
-                <div className="text-white font-medium">
-                  Subject: {previewQueueEmail.sent_snapshot?.subject || previewQueueEmail.subject}
+
+              {editingQueueEmail && previewQueueEmail.status !== 'sent' && previewQueueEmail.status !== 'processing' ? (
+                <form onSubmit={handleSaveQueueEmailEdit} className="space-y-3 bg-[#060913] border border-blue-500/40 rounded-lg p-4">
+                  <div>
+                    <label className="block text-slate-400 mb-1">Subject</label>
+                    <input
+                      required
+                      value={editQueueSubject}
+                      onChange={(e) => setEditQueueSubject(e.target.value)}
+                      className="w-full bg-[#0B101E] border border-slate-800 rounded-lg px-3 py-2 text-white"
+                    />
+                  </div>
+                  <div>
+                    <label className="block text-slate-400 mb-1">Email Body</label>
+                    <textarea
+                      required
+                      rows={9}
+                      value={editQueueBody}
+                      onChange={(e) => setEditQueueBody(e.target.value)}
+                      className="w-full bg-[#0B101E] border border-slate-800 rounded-lg px-3 py-2 text-white leading-relaxed"
+                    />
+                  </div>
+                  <div className="flex justify-end gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setEditingQueueEmail(false)}
+                      className="px-3 py-1.5 bg-slate-800 hover:bg-slate-700 text-slate-200 rounded-lg"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={busyAction === `edit-email:${previewQueueEmail.id}`}
+                      className="px-3.5 py-1.5 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-medium rounded-lg"
+                    >
+                      {busyAction === `edit-email:${previewQueueEmail.id}` ? 'Saving...' : 'Save Pre-Send Copy'}
+                    </button>
+                  </div>
+                </form>
+              ) : (
+                <div className="space-y-2 bg-[#060913] border border-slate-800 rounded-lg p-4">
+                  <div className="text-white font-medium">
+                    Subject: {previewQueueEmail.sent_snapshot?.subject || previewQueueEmail.subject}
+                  </div>
+                  <div className="text-slate-300 whitespace-pre-wrap leading-relaxed">
+                    {previewQueueEmail.sent_snapshot?.body || previewQueueEmail.body}
+                  </div>
                 </div>
-                <div className="text-slate-300 whitespace-pre-wrap leading-relaxed">
-                  {previewQueueEmail.sent_snapshot?.body || previewQueueEmail.body}
-                </div>
-              </div>
+              )}
+
               {previewQueueEmail.selection_reason && (
                 <div className="text-slate-400 bg-[#060913] border border-slate-800 rounded-lg p-3">
                   Selection Rationale: {previewQueueEmail.selection_reason}

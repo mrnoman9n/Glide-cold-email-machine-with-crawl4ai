@@ -4,11 +4,11 @@ import type { LeadListWithStats, SafeMailbox } from '../../types.ts';
 import { TimePicker12h } from '../TimePicker12h.tsx';
 
 export const GLIDE_SERVICES = [
-  'AI Receptionist',
-  '24/7 AI Call Handling',
-  'Website Chat Assistants',
+  'Estimate Appointment Generation (3–5 Estimates, $0 Upfront)',
+  '24/7 AI Receptionist & After-Hours Call Recovery',
+  'Website Optimization & Conversion',
+  'Social Media Presence & Credibility',
   'Automated Appointment Booking',
-  'Business Workflow Automation',
   'Lead Follow-up Automation',
 ];
 
@@ -72,9 +72,10 @@ export function CreateCampaignModal({
   const [name, setName] = useState(initialMode === 'fast' ? `Fast Campaign ${new Date().toLocaleDateString()}` : '');
   const [audience, setAudience] = useState('Local HVAC, Plumbing, Roofing & Electrical owners');
   const [services, setServices] = useState<string[]>([
-    'AI Receptionist',
-    '24/7 AI Call Handling',
-    'Automated Appointment Booking',
+    'Estimate Appointment Generation (3–5 Estimates, $0 Upfront)',
+    '24/7 AI Receptionist & After-Hours Call Recovery',
+    'Website Optimization & Conversion',
+    'Social Media Presence & Credibility',
   ]);
   const [dailyLimit, setDailyLimit] = useState(50);
   const [timezone, setTimezone] = useState('America/New_York');

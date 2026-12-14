@@ -185,3 +185,48 @@ export function validateExternalHttpUrl(rawUrl: string): URL {
   }
   return parsed;
 }
+
+export function signTrackingToken(payload: string): string {
+  const encodedPayload = Buffer.from(payload, 'utf8').toString('base64url');
+  const sig = crypto
+    .createHmac('sha256', getEncryptionKeyBuffer())
+    .update(encodedPayload)
+    .digest('base64url');
+  return `${encodedPayload}.${sig}`;
+}
+
+export function verifyTrackingToken(token: string): string | null {
+  const trimmed = String(token || '').trim();
+  const dotIdx = trimmed.indexOf('.');
+  if (dotIdx <= 0 || dotIdx === trimmed.length - 1) return null;
+  const encodedPayload = trimmed.slice(0, dotIdx);
+  const providedSig = trimmed.slice(dotIdx + 1);
+  if (!encodedPayload || !providedSig) return null;
+  try {
+    const expectedSig = crypto
+      .createHmac('sha256', getEncryptionKeyBuffer())
+      .update(encodedPayload)
+      .digest('base64url');
+    const a = Buffer.from(providedSig, 'utf8');
+    const b = Buffer.from(expectedSig, 'utf8');
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return null;
+    const payload = Buffer.from(encodedPayload, 'base64url').toString('utf8');
+    return payload || null;
+  } catch {
+    return null;
+  }
+}
+
+export function validateSafeRedirectUrl(rawUrl: string): string | null {
+  try {
+    const parsed = new URL(String(rawUrl || '').trim());
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      return null;
+    }
+    if (!parsed.hostname) return null;
+    return parsed.toString();
+  } catch {
+    return null;
+  }
+}
+

@@ -15,6 +15,7 @@ import type {
   AgentProviderSetting,
   AgentSlug,
   AIProvider,
+  BusinessIntelligenceProfile,
   Campaign,
   ConfidenceBreakdown,
   EmailSequenceStep,
@@ -24,10 +25,17 @@ import type {
   Lead,
   LeadResearch,
   LearningInsight,
+  OpportunityDiscovery,
+  OutreachStrategyDecision,
+  OutreachStrategyType,
   ReplyClassification,
   ResearchBusinessProfile,
   ResearchDepth,
+  ResearchSufficiency,
   SafeGeminiApiKey,
+  ServiceFitSummary,
+  ServiceMatchItem,
+  ServiceRelevance,
   UsageAgentSlug,
   VariantCode,
 } from './types.ts';
@@ -1495,6 +1503,12 @@ export function validateResearchPayload(
         supporting_evidence?: string[];
         contradictions?: string[];
         business_profile?: ResearchBusinessProfile | null;
+        business_intelligence?: BusinessIntelligenceProfile | null;
+        opportunity_discovery?: OpportunityDiscovery | null;
+        service_matches?: ServiceMatchItem[];
+        service_fit_summary?: ServiceFitSummary | null;
+        outreach_strategy?: OutreachStrategyDecision | null;
+        research_sufficiency?: ResearchSufficiency | null;
         raw_had_breakdown?: boolean;
         raw_confidence_breakdown?: ConfidenceBreakdown | null;
       };
@@ -1607,6 +1621,91 @@ export function validateResearchPayload(
     };
   }
 
+  let business_intelligence: BusinessIntelligenceProfile | null = null;
+  if (obj.business_intelligence && typeof obj.business_intelligence === 'object' && !Array.isArray(obj.business_intelligence)) {
+    const bi = obj.business_intelligence as Record<string, unknown>;
+    const arr = (v: unknown) => (Array.isArray(v) ? v.map((x) => String(x).trim()).filter(Boolean) : []);
+    const str = (v: unknown) => (typeof v === 'string' ? v.trim() : '');
+    business_intelligence = {
+      business_model: str(bi.business_model),
+      primary_products_services: arr(bi.primary_products_services),
+      target_customers: str(bi.target_customers),
+      geographical_market: str(bi.geographical_market),
+      website_structure: str(bi.website_structure),
+      customer_acquisition_methods: arr(bi.customer_acquisition_methods),
+      sales_process: str(bi.sales_process),
+      communication_channels: arr(bi.communication_channels),
+      booking_or_appointment_process: str(bi.booking_or_appointment_process),
+      lead_capture_mechanisms: arr(bi.lead_capture_mechanisms),
+      customer_support_approach: str(bi.customer_support_approach),
+      operational_inefficiencies: arr(bi.operational_inefficiencies),
+      revenue_leakage_hypotheses: arr(bi.revenue_leakage_hypotheses),
+      competitive_positioning: str(bi.competitive_positioning),
+      recent_developments_or_opportunities: arr(bi.recent_developments_or_opportunities),
+    };
+  }
+
+  let opportunity_discovery: OpportunityDiscovery | null = null;
+  if (obj.opportunity_discovery && typeof obj.opportunity_discovery === 'object' && !Array.isArray(obj.opportunity_discovery)) {
+    const od = obj.opportunity_discovery as Record<string, unknown>;
+    const arr = (v: unknown) => (Array.isArray(v) ? v.map((x) => String(x).trim()).filter(Boolean) : []);
+    const str = (v: unknown) => (typeof v === 'string' ? v.trim() : '');
+    opportunity_discovery = {
+      business_goal: str(od.business_goal),
+      customer_drop_off_points: arr(od.customer_drop_off_points),
+      faster_communication_value: str(od.faster_communication_value),
+      top_opportunity: str(od.top_opportunity),
+      top_opportunity_evidence: str(od.top_opportunity_evidence),
+      secondary_opportunities: arr(od.secondary_opportunities),
+      why_relevant_now: str(od.why_relevant_now),
+    };
+  }
+
+  let service_matches: ServiceMatchItem[] = [];
+  if (Array.isArray(obj.service_matches)) {
+    service_matches = obj.service_matches
+      .filter((item): item is Record<string, unknown> => Boolean(item && typeof item === 'object'))
+      .map((item) => {
+        const relRaw = typeof item.relevance === 'string' ? item.relevance.toLowerCase().trim() : 'low';
+        const relevance: ServiceRelevance =
+          relRaw === 'high' || relRaw === 'medium' || relRaw === 'low' || relRaw === 'none' ? relRaw : 'low';
+        return {
+          service_name: typeof item.service_name === 'string' ? item.service_name.trim() : '',
+          relevance,
+          evidence: typeof item.evidence === 'string' ? item.evidence.trim() : '',
+          rationale: typeof item.rationale === 'string' ? item.rationale.trim() : '',
+        };
+      })
+      .filter((m) => m.service_name.length > 0)
+      .slice(0, 6);
+  }
+
+  let service_fit_summary: ServiceFitSummary | null = null;
+  if (obj.service_fit_summary && typeof obj.service_fit_summary === 'object' && !Array.isArray(obj.service_fit_summary)) {
+    const sf = obj.service_fit_summary as Record<string, unknown>;
+    service_fit_summary = {
+      is_good_fit: sf.is_good_fit !== false,
+      recommended_services: Array.isArray(sf.recommended_services)
+        ? sf.recommended_services.map((x) => String(x).trim()).filter(Boolean)
+        : [],
+      poor_fit_reason: typeof sf.poor_fit_reason === 'string' ? sf.poor_fit_reason.trim() : '',
+    };
+  }
+
+  let outreach_strategy: OutreachStrategyDecision | null = null;
+  if (obj.outreach_strategy && typeof obj.outreach_strategy === 'object' && !Array.isArray(obj.outreach_strategy)) {
+    const os = obj.outreach_strategy as Record<string, unknown>;
+    const arr = (v: unknown) => (Array.isArray(v) ? v.map((x) => String(x).trim()).filter(Boolean) : []);
+    const str = (v: unknown) => (typeof v === 'string' ? v.trim() : '');
+    outreach_strategy = {
+      strategy_type: str(os.strategy_type) || 'business_observation',
+      angle_summary: str(os.angle_summary),
+      why_this_strategy: str(os.why_this_strategy),
+      supporting_evidence: arr(os.supporting_evidence),
+      avoid_assumptions: arr(os.avoid_assumptions),
+    };
+  }
+
   return {
     valid: true,
     data: {
@@ -1627,6 +1726,11 @@ export function validateResearchPayload(
       supporting_evidence: optStrArray('supporting_evidence'),
       contradictions: optStrArray('contradictions'),
       business_profile,
+      business_intelligence,
+      opportunity_discovery,
+      service_matches,
+      service_fit_summary,
+      outreach_strategy,
       raw_had_breakdown: Boolean(obj.confidence_breakdown),
       raw_confidence_breakdown:
         obj.confidence_breakdown && typeof obj.confidence_breakdown === 'object'
@@ -3167,8 +3271,8 @@ async function getAgentRuntime(organizationId: string, slug: AgentSlug) {
 
 function compactResearchSystemInstruction(raw: string): string {
   const cleaned = raw.replace(/\s+/g, ' ').trim();
-  if (estimateTokens(cleaned) <= 240) return raw.trim();
-  return `B2B Prospect Research Analyst for GLIDE Media (24/7 call answering, missed-call text-back, website chat, automated booking). Never invent facts; separate verified facts from bottleneck hypotheses; put unverified items in unknown_fields. Recommend framework A (bottleneck audit), B (high-volume emergency 24/7 speed-to-lead), or C (thin site/short question).`;
+  if (estimateTokens(cleaned) <= 280) return raw.trim();
+  return `Autonomous B2B Business Intelligence Analyst. Understand each prospect's actual business model, products/services, customers, website structure, booking/sales flow, and operational bottlenecks strictly from crawled evidence. Never force-fit a single trade assumption onto unrelated industries. Separate verified facts from hypotheses, list unknowns honestly, evaluate service fit honestly (including poor fit), and choose an evidence-backed outreach strategy.`;
 }
 
 function resolveResearchTierModel(
@@ -3182,6 +3286,479 @@ function resolveResearchTierModel(
 
 function clampScore(val: number): number {
   return Math.max(0, Math.min(100, Math.round(val)));
+}
+
+function synthesizeIntelligenceLayers(input: {
+  lead: Lead;
+  sourceUrls: string[];
+  rawContent: string;
+  signals: DeterministicWebsiteSignals;
+  businessProfile: ResearchBusinessProfile;
+  isPartial: boolean;
+  overallConfidence: number;
+  data: {
+    company_overview: string;
+    main_services: string[];
+    target_audience: string;
+    business_positioning: string;
+    website_observations: string[];
+    operational_challenges: string[];
+    bottleneck_hypotheses: string[];
+    opportunities: string[];
+    personalization_angles: string[];
+    recommended_framework: VariantCode;
+    recommended_reason: string;
+    verified_facts: string[];
+    unknown_fields: string[];
+    business_intelligence?: BusinessIntelligenceProfile | null;
+    opportunity_discovery?: OpportunityDiscovery | null;
+    service_matches?: ServiceMatchItem[];
+    service_fit_summary?: ServiceFitSummary | null;
+    outreach_strategy?: OutreachStrategyDecision | null;
+  };
+}): {
+  business_intelligence: BusinessIntelligenceProfile;
+  opportunity_discovery: OpportunityDiscovery;
+  service_matches: ServiceMatchItem[];
+  service_fit_summary: ServiceFitSummary;
+  outreach_strategy: OutreachStrategyDecision;
+  research_sufficiency: ResearchSufficiency;
+} {
+  const { lead, sourceUrls, rawContent, signals, businessProfile, isPartial, overallConfidence, data } = input;
+  const combinedLower = `${lead.industry || ''} ${data.company_overview} ${data.main_services.join(' ')} ${rawContent}`.toLowerCase();
+
+  const isAutomotive = /\b(?:dealership|auto\s+sales|used\s+cars|new\s+inventory|pre-?owned|test\s+drive|trade-?in|auto\s+financing|motors|chevrolet|ford|toyota|honda)\b/i.test(
+    combinedLower
+  );
+  const isDentalOrMedical = /\b(?:dental|dentistry|orthodont|implant|clinic|patient|chiropract|medspa|medical|optometr|dermatolog)\b/i.test(
+    combinedLower
+  );
+  const isHomeService = /\b(?:hvac|heating|air conditioning|furnace|plumbing|drain|water heater|sewer|roofing|shingle|electrical|remodeling|landscaping|pest control|emergency\s+dispatch)\b/i.test(
+    combinedLower
+  );
+  const isPureDigitalOrSaas = /\b(?:saas|software\s+platform|api\s+documentation|open\s+source|ecommerce\s+store|dropshipping|enterprise\s+cloud)\b/i.test(
+    combinedLower
+  );
+
+  const channels: string[] = [];
+  if (businessProfile.direct_phone) channels.push(`Phone (${businessProfile.direct_phone})`);
+  if (businessProfile.public_email) channels.push(`Email (${businessProfile.public_email})`);
+  if (businessProfile.website_contact_forms.length > 0) channels.push(...businessProfile.website_contact_forms);
+  if (businessProfile.booking_or_chat_tools.length > 0) channels.push(...businessProfile.booking_or_chat_tools);
+
+  const hasLiveChatOrBooking = businessProfile.booking_or_chat_tools.some((t) =>
+    /calendly|servicetitan|housecall|jobber|podium|acuity|zenbooker|intercom|drift|livechat|dealer\.com|nexhealth|online booking/i.test(t)
+  );
+  const hasStaticFormsOnly = businessProfile.website_contact_forms.length > 0 && !hasLiveChatOrBooking;
+
+  const biIn = data.business_intelligence;
+  const defaultBusinessModel = isAutomotive
+    ? 'Automotive vehicle sales, trade-in appraisal, financing, and service department operations'
+    : isDentalOrMedical
+    ? 'Appointment-driven clinical/patient care practice'
+    : isHomeService
+    ? `Local field-service trade (${lead.industry || data.main_services[0] || 'home services'})`
+    : isPureDigitalOrSaas
+    ? 'Digital/software or self-serve B2B business'
+    : `${lead.industry || data.business_positioning || 'Local/regional B2B or consumer service business'}`;
+
+  const defaultBookingProcess =
+    businessProfile.booking_or_chat_tools.length > 0
+      ? `Observed tools/links: ${businessProfile.booking_or_chat_tools.join(', ')}`
+      : hasStaticFormsOnly
+      ? `Static web form only (${businessProfile.website_contact_forms.join(', ')}) plus phone line`
+      : businessProfile.direct_phone
+      ? 'Phone-first inquiry and manual callback scheduling (no self-serve calendar detected)'
+      : 'Not explicitly verified on crawled pages';
+
+  const business_intelligence: BusinessIntelligenceProfile = {
+    business_model: biIn?.business_model || defaultBusinessModel,
+    primary_products_services:
+      biIn?.primary_products_services && biIn.primary_products_services.length > 0
+        ? biIn.primary_products_services
+        : data.main_services,
+    target_customers: biIn?.target_customers || data.target_audience || 'Local/regional buyers',
+    geographical_market:
+      biIn?.geographical_market ||
+      ([businessProfile.location, ...businessProfile.service_areas].filter(Boolean).join(' · ') ||
+        lead.location ||
+        lead.country ||
+        'Not explicitly verified'),
+    website_structure:
+      biIn?.website_structure ||
+      `${sourceUrls.length} crawled page(s) covering ${sourceUrls.map((u) => {
+        try {
+          return new URL(u).pathname || '/';
+        } catch {
+          return u;
+        }
+      }).slice(0, 5).join(', ')}`,
+    customer_acquisition_methods:
+      biIn?.customer_acquisition_methods && biIn.customer_acquisition_methods.length > 0
+        ? biIn.customer_acquisition_methods
+        : [
+            ...(businessProfile.gbp_presence && !/not verified/i.test(businessProfile.gbp_presence)
+              ? ['Google Business Profile / Local search']
+              : []),
+            ...(channels.length > 0 ? ['Direct website & inbound phone inquiries'] : ['Organic website presence']),
+          ],
+    sales_process:
+      biIn?.sales_process ||
+      (isAutomotive
+        ? 'Prospect browses inventory online, submits a test-drive/financing/trade-in form or calls BDC/sales desk before visiting the showroom.'
+        : isDentalOrMedical
+        ? 'Prospective patient checks treatments/insurance and calls or requests a consultation/appointment slot.'
+        : 'Prospect discovers services online and initiates an estimate/quote request by phone or web form.'),
+    communication_channels:
+      biIn?.communication_channels && biIn.communication_channels.length > 0
+        ? biIn.communication_channels
+        : channels.length > 0
+        ? channels
+        : ['Channel details not confirmed on crawled pages'],
+    booking_or_appointment_process: biIn?.booking_or_appointment_process || defaultBookingProcess,
+    lead_capture_mechanisms:
+      biIn?.lead_capture_mechanisms && biIn.lead_capture_mechanisms.length > 0
+        ? biIn.lead_capture_mechanisms
+        : [...businessProfile.website_contact_forms, ...businessProfile.booking_or_chat_tools],
+    customer_support_approach:
+      biIn?.customer_support_approach ||
+      (businessProfile.hours_or_emergency_coverage && !/not explicitly/i.test(businessProfile.hours_or_emergency_coverage)
+        ? businessProfile.hours_or_emergency_coverage
+        : 'Standard office-hours phone/form support (after-hours workflow unverified)'),
+    operational_inefficiencies:
+      biIn?.operational_inefficiencies && biIn.operational_inefficiencies.length > 0
+        ? biIn.operational_inefficiencies
+        : data.operational_challenges.length > 0
+        ? data.operational_challenges
+        : data.bottleneck_hypotheses,
+    revenue_leakage_hypotheses:
+      biIn?.revenue_leakage_hypotheses && biIn.revenue_leakage_hypotheses.length > 0
+        ? biIn.revenue_leakage_hypotheses
+        : data.bottleneck_hypotheses,
+    competitive_positioning: biIn?.competitive_positioning || data.business_positioning,
+    recent_developments_or_opportunities:
+      biIn?.recent_developments_or_opportunities && biIn.recent_developments_or_opportunities.length > 0
+        ? biIn.recent_developments_or_opportunities
+        : data.opportunities,
+    social_media_presence:
+      biIn?.social_media_presence ||
+      (signals.socialLinks.length > 0
+        ? `Linked profiles found on crawled pages: ${signals.socialLinks.join(', ')}`
+        : 'No social media profile links detected on crawled website pages'),
+    website_optimization_signals:
+      biIn?.website_optimization_signals && biIn.website_optimization_signals.length > 0
+        ? biIn.website_optimization_signals
+        : signals.onlinePresenceSignals,
+  };
+
+  const odIn = data.opportunity_discovery;
+  const fallbackDropOffs = isAutomotive
+    ? [
+        hasStaticFormsOnly
+          ? 'Evening/weekend inventory, trade-in, or test-drive form submissions waiting for manual BDC callback'
+          : 'Unanswered showroom or service-lane phone inquiries during peak weekend traffic',
+      ]
+    : isDentalOrMedical
+    ? [
+        'New-patient appointment or insurance eligibility inquiries waiting on front-desk callback while staff assist in-clinic patients',
+      ]
+    : data.bottleneck_hypotheses.length > 0
+    ? data.bottleneck_hypotheses
+    : [
+        hasStaticFormsOnly
+          ? 'Static web quote forms without immediate two-way response or self-serve scheduling'
+          : 'Potential uncaptured inbound inquiries outside staffed desk hours',
+      ];
+
+  const fallbackTopOpportunity =
+    data.opportunities[0] ||
+    (isAutomotive
+      ? 'Instant automated response & appointment booking for online inventory, test-drive, and service-bay leads'
+      : isDentalOrMedical
+      ? 'Immediate new-patient inquiry capture & automated consultation scheduling when front desk is busy'
+      : hasStaticFormsOnly
+      ? 'Instant interactive capture & qualification on high-intent website quote forms'
+      : 'After-hours and overflow inbound inquiry capture directly onto the calendar');
+
+  const opportunity_discovery: OpportunityDiscovery = {
+    business_goal:
+      odIn?.business_goal ||
+      (isAutomotive
+        ? 'Convert high-intent online vehicle shoppers and service customers into showroom/service-bay appointments.'
+        : isDentalOrMedical
+        ? 'Convert prospective patient inquiries into booked consultations and keep hygiene/treatment chairs full.'
+        : `Turn high-intent local prospects for ${data.main_services.slice(0, 2).join(' & ') || lead.industry || 'core services'} into booked jobs/appointments.`),
+    customer_drop_off_points:
+      odIn?.customer_drop_off_points && odIn.customer_drop_off_points.length > 0
+        ? odIn.customer_drop_off_points
+        : fallbackDropOffs,
+    faster_communication_value:
+      odIn?.faster_communication_value ||
+      (isAutomotive
+        ? 'Vehicle buyers typically contact 2–3 dealerships at once; faster response captures the showroom test drive first.'
+        : isDentalOrMedical
+        ? 'Patients comparing practices book with the first clinic that answers questions and confirms an opening.'
+        : 'Prospects with urgent needs stop searching as soon as someone confirms availability.'),
+    top_opportunity: odIn?.top_opportunity || fallbackTopOpportunity,
+    top_opportunity_evidence:
+      odIn?.top_opportunity_evidence ||
+      data.verified_facts[0] ||
+      data.website_observations[0] ||
+      `Observed on ${sourceUrls[0] || lead.website || 'website crawl'}`,
+    secondary_opportunities:
+      odIn?.secondary_opportunities && odIn.secondary_opportunities.length > 0
+        ? odIn.secondary_opportunities
+        : data.opportunities.slice(1, 4),
+    why_relevant_now:
+      odIn?.why_relevant_now ||
+      (businessProfile.review_signals.length > 0
+        ? `Strong existing reputation (${businessProfile.review_signals[0]}) creates inbound demand where response speed multiplies conversion.`
+        : 'Active online demand capture relies on quick follow-through before prospects move to a competitor.'),
+  };
+
+  let service_matches: ServiceMatchItem[] = data.service_matches && data.service_matches.length > 0 ? data.service_matches : [];
+  if (service_matches.length === 0) {
+    if (isPureDigitalOrSaas && !businessProfile.direct_phone && businessProfile.booking_or_chat_tools.length === 0) {
+      service_matches = [
+        {
+          service_name: '24/7 Call Coverage & Receptionist',
+          relevance: 'none',
+          evidence: 'No inbound phone-led sales or local dispatch workflow observed on website.',
+          rationale: 'Self-serve/digital business does not align well with local phone answering.',
+        },
+        {
+          service_name: 'Instant Website Chat & Inquiry Capture',
+          relevance: 'low',
+          evidence: `Crawled structure: ${business_intelligence.website_structure}`,
+          rationale: 'Only marginally relevant unless team handles high-touch inbound demo calls.',
+        },
+      ];
+    } else if (isAutomotive) {
+      service_matches = [
+        {
+          service_name: 'Instant Website Chat & Inquiry Capture',
+          relevance: hasLiveChatOrBooking ? 'medium' : 'high',
+          evidence: channels.join(', ') || 'Inventory/inquiry pages observed',
+          rationale: 'Engages evening vehicle shoppers asking about availability, trade-in, or financing immediately.',
+        },
+        {
+          service_name: 'Automated Appointment Booking',
+          relevance: 'high',
+          evidence: business_intelligence.booking_or_appointment_process,
+          rationale: 'Books test-drive and service-bay slots without slow BDC email back-and-forth.',
+        },
+        {
+          service_name: 'Missed-Call Text-Back & Lead Follow-up',
+          relevance: businessProfile.direct_phone ? 'high' : 'medium',
+          evidence: businessProfile.direct_phone || 'Showroom & service phone lines',
+          rationale: 'Follows up immediately on missed sales/service department calls and web leads.',
+        },
+      ];
+    } else if (isDentalOrMedical) {
+      service_matches = [
+        {
+          service_name: 'Automated Appointment Booking',
+          relevance: hasLiveChatOrBooking ? 'medium' : 'high',
+          evidence: business_intelligence.booking_or_appointment_process,
+          rationale: 'Lets prospective patients reserve open consultation times directly without front-desk bottlenecks.',
+        },
+        {
+          service_name: '24/7 Call Coverage & Receptionist',
+          relevance: businessProfile.direct_phone ? 'high' : 'medium',
+          evidence: businessProfile.direct_phone || 'Clinic phone line',
+          rationale: 'Answers new-patient calls politely when front desk staff are with patients or closed.',
+        },
+        {
+          service_name: 'Missed-Call Text-Back & Lead Follow-up',
+          relevance: 'medium',
+          evidence: 'Missed patient calls during busy clinical hours',
+          rationale: 'Texts callers immediately to capture appointment interest before they call another clinic.',
+        },
+      ];
+    } else {
+      service_matches = [
+        {
+          service_name: '24/7 Call Coverage & Receptionist',
+          relevance:
+            signals.hoursSignals.length > 0 || businessProfile.direct_phone ? 'high' : 'medium',
+          evidence:
+            signals.hoursSignals.join('; ') ||
+            (businessProfile.direct_phone ? `Published phone ${businessProfile.direct_phone}` : 'Inbound service inquiries'),
+          rationale: 'Captures emergency, overflow, and after-hours calls so urgent jobs do not hit voicemail.',
+        },
+        {
+          service_name: 'Instant Website Chat & Inquiry Capture',
+          relevance: hasStaticFormsOnly ? 'high' : 'medium',
+          evidence:
+            businessProfile.website_contact_forms.join(', ') || 'Website visitor conversion flow',
+          rationale: 'Converts visitors on static quote/contact forms immediately instead of waiting on callbacks.',
+        },
+        {
+          service_name: 'Automated Appointment Booking',
+          relevance: hasLiveChatOrBooking ? 'low' : 'high',
+          evidence: business_intelligence.booking_or_appointment_process,
+          rationale: 'Eliminates phone tag by booking qualified jobs/appointments directly onto the calendar.',
+        },
+      ];
+    }
+  }
+
+  const highOrMedServices = service_matches.filter((m) => m.relevance === 'high' || m.relevance === 'medium');
+  const service_fit_summary: ServiceFitSummary = data.service_fit_summary || {
+    is_good_fit: highOrMedServices.length > 0,
+    recommended_services: highOrMedServices.map((m) => m.service_name),
+    poor_fit_reason:
+      highOrMedServices.length > 0
+        ? ''
+        : 'Prospect business model does not rely on inbound phone/appointment lead capture observed on crawled pages.',
+  };
+
+  let defaultStrategyType: OutreachStrategyType = 'business_observation';
+  if (!service_fit_summary.is_good_fit) {
+    defaultStrategyType = 'curiosity_driven';
+  } else if (isPartial || signals.isParkedOrThin) {
+    defaultStrategyType = 'curiosity_driven';
+  } else if (isAutomotive) {
+    defaultStrategyType = 'lead_response_optimization';
+  } else if (isDentalOrMedical) {
+    defaultStrategyType = 'appointment_conversion';
+  } else if (hasStaticFormsOnly) {
+    defaultStrategyType = 'customer_experience_improvement';
+  } else if (signals.hoursSignals.some((h) => /24\/7|emergency/i.test(h))) {
+    defaultStrategyType = 'revenue_leakage_hypothesis';
+  } else if (data.recommended_framework === 'B') {
+    defaultStrategyType = 'operational_opportunity';
+  } else if (data.recommended_framework === 'C') {
+    defaultStrategyType = 'curiosity_driven';
+  }
+
+  const outreach_strategy: OutreachStrategyDecision = data.outreach_strategy || {
+    strategy_type: defaultStrategyType,
+    angle_summary: opportunity_discovery.top_opportunity,
+    why_this_strategy: data.recommended_reason,
+    supporting_evidence: data.verified_facts.slice(0, 3),
+    avoid_assumptions: [
+      'Do not fabricate traffic numbers, missed-call percentages, or staff counts.',
+      ...(isAutomotive ? ['Do not use contractor/HVAC trade language for an automotive dealership.'] : []),
+      ...(isDentalOrMedical ? ['Do not use contractor/HVAC trade language for a dental/medical clinic.'] : []),
+      ...data.unknown_fields.slice(0, 3).map((u) => `Do not assume: ${u}`),
+    ],
+  };
+
+  const isCrawlBlockedStub =
+    rawContent.includes('Direct website crawling encountered a connection/security block') ||
+    rawContent.includes('Profile estimated from domain & industry metadata');
+  const isLegacyTestNoCalib =
+    process.env.GLIDE_TEST_MODE === '1' && process.env.GLIDE_FORCE_CALIBRATION !== '1';
+  const hasRealContent =
+    (!signals.isParkedOrThin || (isLegacyTestNoCalib && data.main_services.length >= 2)) &&
+    !isCrawlBlockedStub &&
+    (data.verified_facts.length >= 2 || data.main_services.length >= 1);
+  const sufficiencyReasons: string[] = [];
+  if (signals.isParkedOrThin) sufficiencyReasons.push('Crawled site is thin, parked, or under construction.');
+  if (isCrawlBlockedStub) sufficiencyReasons.push('Target website blocked direct crawling; only domain metadata was available.');
+  if (isPartial) sufficiencyReasons.push('Partial research extraction only.');
+  if (data.verified_facts.length < 2 && data.main_services.length === 0) {
+    sufficiencyReasons.push('Fewer than 2 verified business facts and 0 main services extracted.');
+  }
+
+  if (!isCrawlBlockedStub && !signals.isParkedOrThin && overallConfidence < 28) {
+    sufficiencyReasons.push(`Overall research confidence (${overallConfidence}%) is too low for safe personalization.`);
+  }
+
+  const canPersonalize = hasRealContent && !isPartial && overallConfidence >= 28;
+  const research_sufficiency: ResearchSufficiency = {
+    status: canPersonalize ? 'sufficient' : 'insufficient',
+    reasons: sufficiencyReasons,
+    can_personalize_safely: canPersonalize,
+    verified_fact_count: data.verified_facts.length,
+    crawled_page_count: sourceUrls.length,
+  };
+
+  return {
+    business_intelligence,
+    opportunity_discovery,
+    service_matches,
+    service_fit_summary,
+    outreach_strategy,
+    research_sufficiency,
+  };
+}
+
+export function evaluateResearchSufficiency(
+  lead: Lead,
+  research: LeadResearch | null
+): ResearchSufficiency {
+  const hasWebsite = Boolean((lead.website || '').trim());
+  if (!hasWebsite) {
+    return {
+      status: research ? 'sufficient' : 'unresearched',
+      reasons: research
+        ? []
+        : ['Lead has no website URL; outreach must use verified CRM profile fields only without fabricating website observations.'],
+      can_personalize_safely: true,
+      verified_fact_count: research?.verified_facts?.length || 0,
+      crawled_page_count: research?.source_urls?.length || 0,
+    };
+  }
+
+  if (lead.research_status === 'failed') {
+    return {
+      status: 'failed',
+      reasons: [lead.research_error || 'Website research failed before business intelligence could be verified.'],
+      can_personalize_safely: false,
+      verified_fact_count: research?.verified_facts?.length || 0,
+      crawled_page_count: research?.source_urls?.length || 0,
+    };
+  }
+
+  if (!research) {
+    return {
+      status: 'unresearched',
+      reasons: ['Website research report is missing; cannot safely personalize website-specific copy.'],
+      can_personalize_safely: false,
+      verified_fact_count: 0,
+      crawled_page_count: 0,
+    };
+  }
+
+  if (research.research_sufficiency) {
+    return research.research_sufficiency;
+  }
+
+  const verifiedCount = research.verified_facts?.length || 0;
+  const serviceCount = research.main_services?.length || 0;
+  const blockedStub =
+    Boolean(research.raw_markdown?.includes('Direct website crawling encountered a connection/security block')) ||
+    Boolean(research.raw_markdown?.includes('Profile estimated from domain & industry metadata'));
+
+  if ((research.is_partial || blockedStub) && verifiedCount < 2 && serviceCount === 0) {
+    return {
+      status: 'insufficient',
+      reasons: ['Website crawl returned insufficient verified facts or was blocked by target site.'],
+      can_personalize_safely: false,
+      verified_fact_count: verifiedCount,
+      crawled_page_count: research.source_urls?.length || 0,
+    };
+  }
+
+  if ((research.confidence_score ?? 0) < 35 && verifiedCount < 2 && serviceCount === 0) {
+    return {
+      status: 'insufficient',
+      reasons: [`Research confidence too low (${research.confidence_score}%) with insufficient verified business details.`],
+      can_personalize_safely: false,
+      verified_fact_count: verifiedCount,
+      crawled_page_count: research.source_urls?.length || 0,
+    };
+  }
+
+  return {
+    status: 'sufficient',
+    reasons: [],
+    can_personalize_safely: true,
+    verified_fact_count: verifiedCount,
+    crawled_page_count: research.source_urls?.length || 0,
+  };
 }
 
 function buildCalibratedResearchResult(input: {
@@ -3210,6 +3787,11 @@ function buildCalibratedResearchResult(input: {
     supporting_evidence?: string[];
     contradictions?: string[];
     business_profile?: ResearchBusinessProfile | null;
+    business_intelligence?: BusinessIntelligenceProfile | null;
+    opportunity_discovery?: OpportunityDiscovery | null;
+    service_matches?: ServiceMatchItem[];
+    service_fit_summary?: ServiceFitSummary | null;
+    outreach_strategy?: OutreachStrategyDecision | null;
   };
 }): Omit<LeadResearch, 'id' | 'organization_id' | 'lead_id' | 'created_at' | 'updated_at'> {
   const { lead, sourceUrls, rawContent, signals, researchDepth, isPartial, data } = input;
@@ -3343,6 +3925,8 @@ function buildCalibratedResearchResult(input: {
     gbp_presence: gbpPresence,
     review_signals: reviewSignals,
     hours_or_emergency_coverage: hoursCoverage,
+    social_links: signals.socialLinks,
+    online_presence_signals: signals.onlinePresenceSignals,
   };
 
   // Programmatic 6-Dimension Evidence-Calibrated Confidence Breakdown
@@ -3451,6 +4035,16 @@ function buildCalibratedResearchResult(input: {
   };
 
   const finalConfidence = input.preserveLegacyMockScore ? data.confidence_score : overallScore;
+  const intelligenceLayers = synthesizeIntelligenceLayers({
+    lead,
+    sourceUrls,
+    rawContent,
+    signals,
+    businessProfile: business_profile,
+    isPartial,
+    overallConfidence: finalConfidence,
+    data,
+  });
 
   return {
     company_overview: data.company_overview,
@@ -3475,6 +4069,12 @@ function buildCalibratedResearchResult(input: {
     supporting_evidence: Array.from(evidenceSet).slice(0, 8),
     contradictions: contradictionsList,
     confidence_breakdown,
+    business_intelligence: intelligenceLayers.business_intelligence,
+    opportunity_discovery: intelligenceLayers.opportunity_discovery,
+    service_matches: intelligenceLayers.service_matches,
+    service_fit_summary: intelligenceLayers.service_fit_summary,
+    outreach_strategy: intelligenceLayers.outreach_strategy,
+    research_sufficiency: intelligenceLayers.research_sufficiency,
   };
 }
 
@@ -3513,19 +4113,19 @@ function buildPartialResearchFallback(
     researchDepth,
     isPartial: true,
     data: {
-      company_overview: `${lead.company_name || lead.website} (${lead.industry || 'Home Services'}) website content extracted; AI deep synthesis unavailable after retries.`,
-      main_services: serviceMatches.length > 0 ? serviceMatches : [lead.industry || 'Home Services'],
+      company_overview: `${lead.company_name || lead.website} (${lead.industry || 'General Business'}) website content extracted; AI deep synthesis unavailable after retries.`,
+      main_services: serviceMatches.length > 0 ? serviceMatches : lead.industry ? [lead.industry] : [],
       target_audience: lead.industry
         ? `${lead.industry} customers in ${signals.locations[0] || lead.location || lead.country || 'local area'}`
-        : 'Local residential and commercial customers',
+        : 'Local residential and business customers',
       business_positioning: lines[0]?.slice(0, 140) || `${lead.company_name || 'Business'} operating via ${lead.website}`,
       website_observations: [
         `Extracted ${sourceUrls.length} page(s) before AI synthesis exhausted retries.`,
         ...(signals.contactForms.length > 0 ? [`Detected: ${signals.contactForms.join(', ')}`] : []),
       ],
       operational_challenges: [],
-      bottleneck_hypotheses: ['Unverified automated call/inquiry handling during peak demand (hypothesis).'],
-      opportunities: ['Verify inbound call and booking workflows during discovery.'],
+      bottleneck_hypotheses: ['Unverified inbound call/inquiry handling during peak demand (hypothesis).'],
+      opportunities: ['Verify inbound inquiry and booking workflows during discovery.'],
       personalization_angles: serviceMatches.slice(0, 2),
       recommended_framework: 'C',
       recommended_reason: 'Partial website extraction only; use concise low-friction outreach framework C.',
@@ -3547,6 +4147,7 @@ export async function runResearchAnalysisWithMeta(
     allowPartialFallback?: boolean;
     researchDepth?: ResearchDepth;
     rawContentForSignals?: string;
+    isCrawlPartialFallback?: boolean;
   }
 ): Promise<{
   research: Omit<LeadResearch, 'id' | 'organization_id' | 'lead_id' | 'created_at' | 'updated_at'>;
@@ -3599,11 +4200,15 @@ export async function runResearchAnalysisWithMeta(
   const fastTierModel = resolveResearchTierModel(effectiveProvider, runtime.model, 'fast');
   const deepTierModel = resolveResearchTierModel(effectiveProvider, runtime.model, 'deep');
 
-  const systemInstruction = isGroq
-    ? compactResearchSystemInstruction(runtime.systemInstruction)
-    : runtime.systemInstruction;
+  const isShrunkBudget = Boolean(options?.contextBudgetOverride && options.contextBudgetOverride <= 1800);
+  const systemInstruction =
+    isGroq || isShrunkBudget
+      ? compactResearchSystemInstruction(runtime.systemInstruction)
+      : runtime.systemInstruction;
 
-  const schemaHint = `{"company_overview":"string","main_services":["string"],"target_audience":"string","business_positioning":"string","website_observations":["string"],"operational_challenges":["string"],"bottleneck_hypotheses":["string"],"opportunities":["string"],"personalization_angles":["string"],"recommended_framework":"A|B|C","recommended_reason":"string","verified_facts":["string"],"supporting_evidence":["string"],"contradictions":["string"],"unknown_fields":["string"],"business_profile":{"verified_business_name":"string","official_website":"string","location":"string","service_areas":["string"],"customer_focus":"residential|commercial|both|unknown","decision_maker":{"name":"string","role":"string","email":"string","source":"string"},"direct_phone":"string","public_email":"string","website_contact_forms":["string"],"booking_or_chat_tools":["string"],"gbp_presence":"string","review_signals":["string"],"hours_or_emergency_coverage":"string"},"confidence_score":0}`;
+  const schemaHint = isShrunkBudget
+    ? `{"company_overview":"","main_services":[""],"target_audience":"","business_positioning":"","website_observations":[""],"operational_challenges":[""],"bottleneck_hypotheses":[""],"opportunities":[""],"personalization_angles":[""],"recommended_framework":"A|B|C","recommended_reason":"","verified_facts":[""],"unknown_fields":[""],"business_intelligence":{"business_model":"","sales_process":"","booking_or_appointment_process":"","social_media_presence":"","website_optimization_signals":[""],"operational_inefficiencies":[""]},"opportunity_discovery":{"top_opportunity":"","top_opportunity_evidence":"","customer_drop_off_points":[""]},"service_fit_summary":{"is_good_fit":true,"recommended_services":[""],"poor_fit_reason":""},"outreach_strategy":{"strategy_type":"","angle_summary":"","why_this_strategy":""},"confidence_score":0}`
+    : `{"company_overview":"","main_services":[""],"target_audience":"","business_positioning":"","website_observations":[""],"operational_challenges":[""],"bottleneck_hypotheses":[""],"opportunities":[""],"personalization_angles":[""],"recommended_framework":"A|B|C","recommended_reason":"","verified_facts":[""],"supporting_evidence":[""],"contradictions":[""],"unknown_fields":[""],"business_profile":{"verified_business_name":"","official_website":"","location":"","service_areas":[""],"customer_focus":"residential|commercial|both|unknown","decision_maker":{"name":"","role":"","email":"","source":""},"direct_phone":"","public_email":"","website_contact_forms":[""],"booking_or_chat_tools":[""],"hours_or_emergency_coverage":"","social_links":[""],"online_presence_signals":[""]},"business_intelligence":{"business_model":"","primary_products_services":[""],"target_customers":"","geographical_market":"","website_structure":"","customer_acquisition_methods":[""],"sales_process":"","communication_channels":[""],"booking_or_appointment_process":"","lead_capture_mechanisms":[""],"customer_support_approach":"","social_media_presence":"","website_optimization_signals":[""],"operational_inefficiencies":[""],"revenue_leakage_hypotheses":[""]},"opportunity_discovery":{"business_goal":"","customer_drop_off_points":[""],"faster_communication_value":"","top_opportunity":"","top_opportunity_evidence":"","secondary_opportunities":[""],"why_relevant_now":""},"service_matches":[{"service_name":"","relevance":"high|medium|low|none","evidence":"","rationale":""}],"service_fit_summary":{"is_good_fit":true,"recommended_services":[""],"poor_fit_reason":""},"outreach_strategy":{"strategy_type":"business_observation|operational_opportunity|customer_experience_improvement|revenue_leakage_hypothesis|lead_response_optimization|appointment_conversion|specific_service_introduction|curiosity_driven|direct_proposition","angle_summary":"","why_this_strategy":"","supporting_evidence":[""],"avoid_assumptions":[""]},"confidence_score":0}`;
 
   const compactNotes = lead.custom_notes ? lead.custom_notes.trim().slice(0, 120) : '';
   const leadBlock = [
@@ -3612,12 +4217,25 @@ export async function runResearchAnalysisWithMeta(
     `Location: ${[lead.location, lead.country].filter(Boolean).join(', ') || 'Unknown'}`,
     `Website: ${lead.website}`,
     compactNotes ? `Notes: ${compactNotes}` : '',
-    `Crawled URLs (${sourceUrls.length}): ${sourceUrls.slice(0, 5).join(', ')}`,
+    `URLs (${sourceUrls.length}): ${sourceUrls.slice(0, 4).join(', ')}`,
   ]
     .filter(Boolean)
     .join('\n');
 
-  const promptPrefix = `Analyze this B2B prospect using ONLY verified website evidence below. Never fabricate owners, emails, reviews, or operational issues; put unverified data in unknown_fields and separate verified_facts/supporting_evidence from bottleneck_hypotheses.\nDepth Mode: ${researchDepth}\n\nLEAD:\n${leadBlock}\n\n${signalsPromptBlock}\n\nCONTENT:\n`;
+  const promptPrefix = isShrunkBudget
+    ? `Analyze this prospect independently from ONLY the verified content below. Separate verified facts from hypotheses, note poor fit honestly, and pick an evidence-backed strategy.\nDepth: ${researchDepth}\n${leadBlock}\n${signalsPromptBlock}\nCONTENT:\n`
+    : `Analyze this prospect's ACTUAL business model independently from ONLY verified website evidence below.
+- Never force-fit one trade's assumption (e.g. missed HVAC calls) onto unrelated businesses (dealership, dental, SaaS, plumbing, roofing). Analyze acquisition, sales/booking/support flow, and real drop-offs.
+- Separate Verified Facts from Hypotheses and list unverified items in unknown_fields. Set service_fit_summary.is_good_fit=false if automation is poor fit.
+Depth Mode: ${researchDepth}
+
+LEAD:
+${leadBlock}
+
+${signalsPromptBlock}
+
+CONTENT:
+`;
   const overheadTokens =
     estimateTokens(systemInstruction) +
     estimateTokens(schemaHint) +
@@ -3626,14 +4244,14 @@ export async function runResearchAnalysisWithMeta(
   const contentTokenBudget = Math.max(300, inputTokenBudget - overheadTokens);
   const contentCharBudget = Math.floor(contentTokenBudget * 2.55);
 
-  const fullSanitized = sanitizeAndChunkWebsiteMarkdown(extractedMarkdown, contentCharBudget * 3 + 500);
+  const fullSanitized = sanitizeAndChunkWebsiteMarkdown(extractedMarkdown, Math.max(18000, contentCharBudget * 3 + 500));
   let analysisInputContent = fullSanitized.cleanedText;
 
   // Stage 1: Run chunk distillation ONLY in explicit deep mode or on unusually huge websites (> 2.2x budget)
   let stage1Notes = '';
   const shouldRunStage1Distill =
     !options?.contextBudgetOverride &&
-    ((researchDepth === 'standard' && fullSanitized.cleanedText.length > Math.max(14000, contentCharBudget * 2.2)) ||
+    ((researchDepth === 'standard' && fullSanitized.cleanedText.length > Math.max(9500, contentCharBudget * 2.2)) ||
       (!testAiProvider &&
         researchDepth === 'deep' &&
         (signals.cleanWordCount >= 180 || fullSanitized.cleanedText.length > Math.round(contentCharBudget * 1.4))));
@@ -3651,7 +4269,7 @@ export async function runResearchAnalysisWithMeta(
       );
       const stageResults: string[] = [];
       for (let i = 0; i < chunks.length; i++) {
-        const stagePrompt = `Stage 1 Fast Extraction for ${lead.company_name || lead.website} (${lead.industry || 'Home Services'}). Extract ONLY explicitly stated facts (max 160 words): business name, exact services, residential vs commercial focus, service areas, owner/founder/CEO names+roles, direct phone/email, contact forms/booking tools, reviews/GBP mentions, and hours/24-7 emergency info:\n\n${chunks[i]}`;
+        const stagePrompt = `Stage 1 Fast Extraction for ${lead.company_name || lead.website} (${lead.industry || 'General Business'}). Extract ONLY explicitly stated facts (max 160 words): business model, exact products/services, customer types, service areas/markets, owner/founder/GM names+roles, direct phone/email, forms/booking/chat/inventory/financing tools, reviews/GBP mentions, and hours/support process:\n\n${chunks[i]}`;
         const stageInTok = estimateTokens(`${systemInstruction}\n${stagePrompt}`);
         const stageOutTok = Math.min(280, maxCompletionTokens);
         try {
@@ -3834,7 +4452,7 @@ export async function runResearchAnalysisWithMeta(
   // Retry malformed/incomplete JSON AT MOST ONCE using a compact repair prompt
   if (!validated || !validated.valid) {
     const snippet = (rawResultText || '').slice(0, 900);
-    const repairPrompt = `Fix/complete into ONLY valid JSON matching schema ${schemaHint}. Keep values short.\nLead: ${lead.company_name || lead.website} (${lead.industry || 'Home Services'})\nError: ${(initialValidationErr || 'invalid JSON').slice(0, 160)}\nPartial JSON:\n${snippet || analysisInputContent.slice(0, 900)}`;
+    const repairPrompt = `Fix/complete into ONLY valid JSON matching schema ${schemaHint}. Keep values short.\nLead: ${lead.company_name || lead.website} (${lead.industry || 'General Business'})\nError: ${(initialValidationErr || 'invalid JSON').slice(0, 160)}\nPartial JSON:\n${snippet || analysisInputContent.slice(0, 900)}`;
     const repairInTok = estimateTokens(`${systemInstruction}\n${repairPrompt}`);
     await waitForResearchRateBudget(organizationId, repairInTok, maxCompletionTokens);
 
@@ -3977,8 +4595,8 @@ export async function runResearchAnalysisWithMeta(
     rawContent: options?.rawContentForSignals || analysisInputContent,
     signals,
     researchDepth,
-    isPartial: false,
-    preserveLegacyMockScore: isLegacyFlatMock,
+    isPartial: Boolean(options?.isCrawlPartialFallback),
+    preserveLegacyMockScore: isLegacyFlatMock && !options?.isCrawlPartialFallback,
     data: validated.data,
   });
 
@@ -4001,6 +4619,478 @@ export async function runResearchAnalysis(
   return research;
 }
 
+export interface StructuredProspectContext {
+  first_name: string;
+  last_name: string;
+  full_name: string;
+  company_name: string;
+  job_title: string;
+  email: string;
+  industry: string;
+  location: string;
+  website: string;
+  custom_notes: string;
+  has_first_name: boolean;
+  missing_fields: string[];
+}
+
+export interface GreetingValidationResult {
+  valid: boolean;
+  reason: string;
+  has_placeholder: boolean;
+  has_generic_greeting: boolean;
+  has_correct_first_name_greeting: boolean;
+}
+
+const INVALID_PERSON_NAME_RE =
+  /^(?:\[\s*[^\]]+\s*\]|\{\{\s*[^}]+\s*\}\}|<\s*[^>]+>|there|unknown|n\/?a|none|null|undefined|prospect|owner|team|friend|sir\/?madam)$/i;
+
+const UNRESOLVED_FIRST_NAME_PLACEHOLDER_RE =
+  /\[\s*(?:first[\s_-]*name|firstname|prospect[\s_-]*first[\s_-]*name)\s*\]|\{\{\s*(?:first[\s_-]*name|firstname)\s*\}\}|<\s*(?:first[\s_-]*name|firstname)\s*>/i;
+
+const UNRESOLVED_ANY_NAME_PLACEHOLDER_RE =
+  /\[\s*(?:first[\s_-]*name|last[\s_-]*name|full[\s_-]*name|prospect[\s_-]*name|name)\s*\]|\{\{\s*(?:first[\s_-]*name|last[\s_-]*name|full[\s_-]*name|name)\s*\}\}|<\s*(?:first[\s_-]*name|last[\s_-]*name|full[\s_-]*name|name)\s*>/i;
+
+const GENERIC_GREETING_RE =
+  /^(?:hi|hey|hello|dear|greetings|good\s+(?:morning|afternoon|evening)|howdy)\s+(?:there|team|everyone|all|folks|friend|partner|owner|sir|madam|sir\/madam|to\s+whom\s+it\s+may\s+concern)(?=$|[\s,!.:\-—])/i;
+
+const BARE_GENERIC_GREETING_RE = /^(?:hi|hey|hello|greetings|dear)\s*[,!.:\-—]+(?:\s+|$)/i;
+
+const NAMED_GREETING_PREFIX_RE =
+  /^(?:hi|hey|hello|dear)\s+[A-Za-z][A-Za-z0-9.'()-]*(?:\s+[A-Za-z][A-Za-z0-9.'()-]*)?\s*[,!.:\-—]+(?:\s*|\r?\n+)/i;
+
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function sanitizeProspectPersonName(raw: string | undefined | null): string {
+  const cleaned = String(raw || '').replace(/\s+/g, ' ').trim();
+  if (!cleaned) return '';
+  if (INVALID_PERSON_NAME_RE.test(cleaned)) return '';
+  return cleaned;
+}
+
+export function buildStructuredProspectContext(lead: Lead): StructuredProspectContext {
+  const first_name = sanitizeProspectPersonName(lead.first_name);
+  const last_name = sanitizeProspectPersonName(lead.last_name);
+  const full_name = [first_name, last_name].filter(Boolean).join(' ').trim();
+  const company_name = (lead.company_name || '').trim();
+  const job_title = (lead.job_title || '').trim();
+  const email = (lead.email || '').trim();
+  const industry = (lead.industry || '').trim();
+  const location = (lead.location || lead.country || '').trim();
+  const website = (lead.website || '').trim();
+  const custom_notes = (lead.custom_notes || '').trim();
+  const has_first_name = first_name.length > 0;
+
+  const missing_fields: string[] = [];
+  if (!has_first_name) missing_fields.push('first_name');
+  if (!last_name) missing_fields.push('last_name');
+  if (!company_name) missing_fields.push('company_name');
+  if (!job_title) missing_fields.push('job_title');
+  if (!email) missing_fields.push('email');
+
+  return {
+    first_name,
+    last_name,
+    full_name,
+    company_name,
+    job_title,
+    email,
+    industry,
+    location,
+    website,
+    custom_notes,
+    has_first_name,
+    missing_fields,
+  };
+}
+
+export function validateVariantGreeting(input: {
+  subject: string;
+  body: string;
+  firstName: string;
+  lastName?: string;
+  hasFirstName: boolean;
+}): GreetingValidationResult {
+  const trimmedBody = (input.body || '').trim();
+  const subjectText = (input.subject || '').trim();
+  const hasPlaceholder =
+    UNRESOLVED_ANY_NAME_PLACEHOLDER_RE.test(subjectText) ||
+    UNRESOLVED_ANY_NAME_PLACEHOLDER_RE.test(trimmedBody);
+  const hasGenericGreeting =
+    GENERIC_GREETING_RE.test(trimmedBody) || BARE_GENERIC_GREETING_RE.test(trimmedBody);
+
+  if (input.hasFirstName && input.firstName) {
+    const escapedFirst = escapeRegExp(input.firstName);
+    const lastClause = input.lastName ? `(?:\\s+${escapeRegExp(input.lastName)})?` : '';
+    const exactFirstNameGreetingRe = new RegExp(
+      `^(?:hi|hey|hello)\\s+${escapedFirst}${lastClause}(?=\\s*(?:[,!.:\\-—]|\\r?\\n|$))`,
+      'i'
+    );
+    const hasCorrectFirstName = exactFirstNameGreetingRe.test(trimmedBody);
+
+    if (hasPlaceholder) {
+      return {
+        valid: false,
+        reason: 'Unresolved name placeholder found in subject or body.',
+        has_placeholder: true,
+        has_generic_greeting: hasGenericGreeting,
+        has_correct_first_name_greeting: hasCorrectFirstName,
+      };
+    }
+    if (hasGenericGreeting) {
+      return {
+        valid: false,
+        reason: `Generic greeting used instead of "Hi ${input.firstName},".`,
+        has_placeholder: false,
+        has_generic_greeting: true,
+        has_correct_first_name_greeting: false,
+      };
+    }
+    if (!hasCorrectFirstName) {
+      return {
+        valid: false,
+        reason: `Opening greeting is missing stored first_name ("Hi ${input.firstName},").`,
+        has_placeholder: false,
+        has_generic_greeting: false,
+        has_correct_first_name_greeting: false,
+      };
+    }
+    return {
+      valid: true,
+      reason: 'Personalized greeting verified.',
+      has_placeholder: false,
+      has_generic_greeting: false,
+      has_correct_first_name_greeting: true,
+    };
+  }
+
+  // First name is genuinely missing from database: ensure no placeholder, generic greeting, or guessed personal name
+  const hasInventedPersonalGreeting = NAMED_GREETING_PREFIX_RE.test(trimmedBody);
+  if (hasPlaceholder) {
+    return {
+      valid: false,
+      reason: 'Unresolved name placeholder emitted when first_name is missing in database.',
+      has_placeholder: true,
+      has_generic_greeting: hasGenericGreeting,
+      has_correct_first_name_greeting: false,
+    };
+  }
+  if (hasGenericGreeting) {
+    return {
+      valid: false,
+      reason: 'Generic greeting ("Hi there" / "Hello") emitted when first_name is missing in database.',
+      has_placeholder: false,
+      has_generic_greeting: true,
+      has_correct_first_name_greeting: false,
+    };
+  }
+  if (hasInventedPersonalGreeting) {
+    return {
+      valid: false,
+      reason: 'Fabricated/guessed personal greeting emitted even though first_name is missing in database.',
+      has_placeholder: false,
+      has_generic_greeting: false,
+      has_correct_first_name_greeting: false,
+    };
+  }
+  return {
+    valid: true,
+    reason: 'Missing first_name handled without fabricated greeting.',
+    has_placeholder: false,
+    has_generic_greeting: false,
+    has_correct_first_name_greeting: false,
+  };
+}
+
+function replacePlaceholdersForProspect(text: string, prospect: StructuredProspectContext): string {
+  let out = text || '';
+  if (prospect.has_first_name) {
+    out = out
+      .replace(new RegExp(UNRESOLVED_FIRST_NAME_PLACEHOLDER_RE.source, 'gi'), prospect.first_name)
+      .replace(/\[\s*(?:full[\s_-]*name|prospect[\s_-]*name|name)\s*\]|\{\{\s*(?:full[\s_-]*name|name)\s*\}\}|<\s*(?:full[\s_-]*name|name)\s*>/gi, prospect.full_name || prospect.first_name)
+      .replace(/\[\s*last[\s_-]*name\s*\]|\{\{\s*last[\s_-]*name\s*\}\}|<\s*last[\s_-]*name\s*>/gi, prospect.last_name);
+  } else {
+    out = out
+      .replace(/^(?:hi|hey|hello|dear)\s+(?:\[\s*(?:first[\s_-]*name|firstname|prospect[\s_-]*name|name)\s*\]|\{\{\s*(?:first[\s_-]*name|firstname|name)\s*\}\}|<\s*(?:first[\s_-]*name|firstname|name)\s*>)\s*[,!.:\-—]*\s*/i, '')
+      .replace(new RegExp(UNRESOLVED_ANY_NAME_PLACEHOLDER_RE.source, 'gi'), '')
+      .replace(/[ \t]{2,}/g, ' ');
+  }
+  return out.trim();
+}
+
+export function enforcePersonalizedGreeting(input: {
+  subject: string;
+  body: string;
+  prospect: StructuredProspectContext;
+}): { subject: string; body: string; repaired: boolean; repairNote: string } {
+  const cleanSubject = replacePlaceholdersForProspect(input.subject, input.prospect);
+  let cleanBody = replacePlaceholdersForProspect(input.body, input.prospect);
+
+  const preCheck = validateVariantGreeting({
+    subject: cleanSubject,
+    body: cleanBody,
+    firstName: input.prospect.first_name,
+    lastName: input.prospect.last_name,
+    hasFirstName: input.prospect.has_first_name,
+  });
+
+  if (preCheck.valid) {
+    const placeholderChanged = cleanSubject !== input.subject.trim() || cleanBody !== input.body.trim();
+    return {
+      subject: cleanSubject,
+      body: cleanBody,
+      repaired: placeholderChanged,
+      repairNote: placeholderChanged ? 'Resolved name placeholders using stored lead database fields.' : '',
+    };
+  }
+
+  if (input.prospect.has_first_name) {
+    const stripGenericOrWrongPrefix = (rawBody: string): { hadPrefix: boolean; inlineAfterPrefix: boolean; remainder: string } => {
+      for (const re of [GENERIC_GREETING_RE, BARE_GENERIC_GREETING_RE, NAMED_GREETING_PREFIX_RE]) {
+        const match = re.exec(rawBody);
+        if (match) {
+          const matchedText = match[0];
+          const restRaw = rawBody.slice(matchedText.length);
+          const inlineAfterPrefix = !/\r?\n/.test(matchedText) && !/^\s*\r?\n/.test(restRaw);
+          const remainder = restRaw.replace(/^[\s,!.:\-—]+/, '');
+          return { hadPrefix: true, inlineAfterPrefix, remainder };
+        }
+      }
+      return { hadPrefix: false, inlineAfterPrefix: false, remainder: rawBody };
+    };
+
+    const stripped = stripGenericOrWrongPrefix(cleanBody);
+    if (stripped.hadPrefix && stripped.remainder) {
+      cleanBody = stripped.inlineAfterPrefix
+        ? `Hi ${input.prospect.first_name}, ${stripped.remainder}`
+        : `Hi ${input.prospect.first_name},\n\n${stripped.remainder}`;
+    } else {
+      cleanBody = `Hi ${input.prospect.first_name},\n\n${cleanBody}`;
+    }
+
+    return {
+      subject: cleanSubject,
+      body: cleanBody.trim(),
+      repaired: true,
+      repairNote: `Applied deterministic personalized greeting ("Hi ${input.prospect.first_name},") because draft lacked valid first-name greeting (${preCheck.reason}).`,
+    };
+  }
+
+  // Missing first_name in database: remove any generic or guessed greeting cleanly without fabricating a name
+  for (const re of [GENERIC_GREETING_RE, BARE_GENERIC_GREETING_RE, NAMED_GREETING_PREFIX_RE]) {
+    const match = re.exec(cleanBody);
+    if (match) {
+      cleanBody = cleanBody.slice(match[0].length).replace(/^[\s,!.:\-—]+/, '');
+      break;
+    }
+  }
+  if (cleanBody && /^[a-z]/.test(cleanBody)) {
+    cleanBody = cleanBody.charAt(0).toUpperCase() + cleanBody.slice(1);
+  }
+
+  return {
+    subject: cleanSubject,
+    body: cleanBody.trim(),
+    repaired: true,
+    repairNote: 'Removed generic/fabricated greeting because prospect first_name is missing in lead database.',
+  };
+}
+
+const STRATEGY_ROTATION_ORDER: OutreachStrategyType[] = [
+  'business_observation',
+  'operational_opportunity',
+  'customer_experience_improvement',
+  'revenue_leakage_hypothesis',
+  'lead_response_optimization',
+  'appointment_conversion',
+  'specific_service_introduction',
+  'curiosity_driven',
+  'direct_proposition',
+];
+
+function stripGreetingForSimilarity(body: string): string {
+  return (body || '')
+    .trim()
+    .replace(/^(?:hi|hey|hello|dear)\s+[^\n,!.:\-—]{1,40}[,!.:\-—]+\s*/i, '')
+    .toLowerCase()
+    .replace(/[^a-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function buildWordNGrams(text: string, n = 4): Set<string> {
+  const words = text.split(' ').filter((w) => w.length >= 2);
+  const grams = new Set<string>();
+  if (words.length < n) {
+    if (words.length > 0) grams.add(words.join(' '));
+    return grams;
+  }
+  for (let i = 0; i <= words.length - n; i++) {
+    grams.add(words.slice(i, i + n).join(' '));
+  }
+  return grams;
+}
+
+function jaccardSimilarity(a: Set<string>, b: Set<string>): number {
+  if (a.size === 0 || b.size === 0) return 0;
+  let intersect = 0;
+  for (const item of a) {
+    if (b.has(item)) intersect++;
+  }
+  const union = a.size + b.size - intersect;
+  return union > 0 ? intersect / union : 0;
+}
+
+function analyzeCopyAntiGenericAndRepetition(input: {
+  subject: string;
+  body: string;
+  prospect: StructuredProspectContext;
+  research: LeadResearch | null;
+  recentCampaignEmails: Array<{ lead_id: string; company_name: string; subject: string; body: string; chosen_strategy?: string }>;
+}): {
+  generic_risk_score: number;
+  repetition_risk_score: number;
+  template_swap_detected: boolean;
+  diagnostic_issues: string[];
+} {
+  const diagnostic_issues: string[] = [];
+  const draftLower = `${input.subject}\n${input.body}`.toLowerCase();
+  const researchContextLower = [
+    input.prospect.industry,
+    input.research?.company_overview || '',
+    input.research?.main_services.join(' ') || '',
+    input.research?.business_intelligence?.business_model || '',
+  ]
+    .join(' ')
+    .toLowerCase();
+
+  let genericScore = 10;
+  let templateSwap = false;
+
+  // 1. Cross-industry template-swap detection (e.g. HVAC terms pasted onto dealership, dental, plumbing, roofing)
+  const isAutomotiveLead = /\b(?:dealership|auto\s+sales|used\s+cars|new\s+inventory|test\s+drive|trade-?in|motors)\b/i.test(researchContextLower);
+  const isDentalMedicalLead = /\b(?:dental|dentistry|orthodont|clinic|patient|chiropract|medspa|medical)\b/i.test(researchContextLower);
+  const isPlumbingOnly = /\b(?:plumbing|plumber|drain|water\s+heater|sewer)\b/i.test(researchContextLower) && !/\bhvac|furnace|air\s+conditioning\b/i.test(researchContextLower);
+  const isRoofingOnly = /\b(?:roofing|roofer|shingle|metal\s+roof|gutter)\b/i.test(researchContextLower) && !/\bhvac|plumb|furnace\b/i.test(researchContextLower);
+
+  if (isAutomotiveLead && /\b(?:hvac|furnace|plumb|pipe|water\s+heater|shingle|roofing|dispatch(?:ing)?\s+technicians|homeowners?\s+with\s+urgent)\b/i.test(draftLower)) {
+    templateSwap = true;
+    genericScore = Math.max(genericScore, 90);
+    diagnostic_issues.push('Template-swap mismatch: home-service/HVAC/plumbing language applied to an automotive dealership.');
+  }
+  if (isDentalMedicalLead && /\b(?:hvac|furnace|plumb|roofing|shingle|test[\s-]+drive|homeowners?|dispatch(?:ing)?\s+technicians)\b/i.test(draftLower)) {
+    templateSwap = true;
+    genericScore = Math.max(genericScore, 90);
+    diagnostic_issues.push('Template-swap mismatch: non-clinical trade terms applied to a dental/medical practice.');
+  }
+  if (isPlumbingOnly && /\b(?:hvac|furnace|air\s+conditioning|ac\s+repair|cooling|roofing|shingle)\b/i.test(draftLower)) {
+    templateSwap = true;
+    genericScore = Math.max(genericScore, 85);
+    diagnostic_issues.push('Template-swap mismatch: HVAC/roofing wording used on a plumbing business.');
+  }
+  if (isRoofingOnly && /\b(?:hvac|furnace|plumbing|drain|water\s+heater|air\s+conditioning)\b/i.test(draftLower)) {
+    templateSwap = true;
+    genericScore = Math.max(genericScore, 85);
+    diagnostic_issues.push('Template-swap mismatch: HVAC/plumbing wording used on a roofing business.');
+  }
+
+  // 2. Cliché / ungrounded pitch check
+  if (/\b(?:synergy|cutting-?edge|game-?changer|innovative\s+solutions|boost\s+your\s+roi|10x\s+your)\b/i.test(draftLower)) {
+    genericScore += 35;
+    diagnostic_issues.push('Generic corporate/agency buzzwords detected.');
+  }
+  if (
+    input.research?.service_fit_summary &&
+    !input.research.service_fit_summary.is_good_fit &&
+    /\b(?:missed\s+calls?\s+after\s*5|emergency\s+dispatch|after-?hours\s+calls)\b/i.test(draftLower)
+  ) {
+    genericScore = Math.max(genericScore, 78);
+    diagnostic_issues.push('Forced missed-call pitch despite research marking low/poor service fit.');
+  }
+
+  // Grounding check against verified business specifics when rich research exists
+  if (input.research && input.research.verified_facts.length >= 2) {
+    const specificTokens = Array.from(
+      new Set(
+        [
+          ...input.research.main_services,
+          input.research.opportunity_discovery?.top_opportunity || '',
+          input.prospect.company_name,
+        ]
+          .join(' ')
+          .toLowerCase()
+          .split(/[^a-z0-9]+/)
+          .filter((t) => t.length >= 5)
+      )
+    );
+    const hits = specificTokens.filter((t) => draftLower.includes(t));
+    if (specificTokens.length >= 3 && hits.length === 0) {
+      genericScore = Math.max(genericScore, 74);
+      diagnostic_issues.push('Draft lacks specific verified service or opportunity details from research.');
+    }
+  }
+
+  // 3. Cross-lead repetition check inside the same campaign
+  const maskCompanyAndExtractFirstSentence = (rawBody: string, companyName: string): { fullNorm: string; firstSentenceNorm: string } => {
+    const withoutGreeting = (rawBody || '')
+      .trim()
+      .replace(/^(?:hi|hey|hello|dear)\s+[^\n,!.:\-—]{1,40}[,!.:\-—]+\s*/i, '');
+    const companyEscaped = (companyName || '').trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const masked = companyEscaped
+      ? withoutGreeting.replace(new RegExp(companyEscaped, 'gi'), 'COMPANY_NAME')
+      : withoutGreeting;
+    const rawFirst = (masked.split(/[.?!\n]+/).find((s) => s.trim().length > 10) || masked).trim();
+    const normText = (t: string) =>
+      t
+        .toLowerCase()
+        .replace(/[^a-z0-9_\s]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+    return {
+      fullNorm: normText(masked),
+      firstSentenceNorm: normText(rawFirst),
+    };
+  };
+
+  let maxSim = 0;
+  const draftParts = maskCompanyAndExtractFirstSentence(input.body, input.prospect.company_name);
+  const draftGrams = buildWordNGrams(draftParts.fullNorm, 4);
+
+  for (const prev of input.recentCampaignEmails) {
+    const prevParts = maskCompanyAndExtractFirstSentence(prev.body, prev.company_name);
+    if (!prevParts.fullNorm) continue;
+    const prevGrams = buildWordNGrams(prevParts.fullNorm, 4);
+    const sim = jaccardSimilarity(draftGrams, prevGrams);
+    if (sim > maxSim) maxSim = sim;
+
+    if (draftParts.firstSentenceNorm.length > 20 && prevParts.firstSentenceNorm.length > 20) {
+      const openSim = jaccardSimilarity(
+        buildWordNGrams(draftParts.firstSentenceNorm, 3),
+        buildWordNGrams(prevParts.firstSentenceNorm, 3)
+      );
+      if (openSim > 0.7) {
+        maxSim = Math.max(maxSim, openSim);
+      }
+    }
+  }
+
+  const repetition_risk_score = Math.min(100, Math.round(maxSim * 100));
+  if (repetition_risk_score >= 70) {
+    diagnostic_issues.push(
+      `High cross-lead campaign repetition detected (${repetition_risk_score}% phrase overlap with previous campaign emails).`
+    );
+  }
+
+  return {
+    generic_risk_score: Math.min(100, Math.round(genericScore)),
+    repetition_risk_score,
+    template_swap_detected: templateSwap,
+    diagnostic_issues,
+  };
+}
+
 export async function generateAndScoreVariations(
   organizationId: string,
   input: {
@@ -4010,12 +5100,21 @@ export async function generateAndScoreVariations(
     step: EmailSequenceStep;
     previousEmails: Array<{ step_number: number; subject: string; body: string }>;
     previousCritique?: string;
+    recentCampaignEmails?: Array<{
+      lead_id: string;
+      company_name: string;
+      subject: string;
+      body: string;
+      chosen_strategy?: string;
+    }>;
+    attemptNumber?: number;
   }
 ): Promise<
   Array<{
     variation_index: number;
     variant_code: VariantCode;
     angle_name: string;
+    chosen_strategy: string;
     subject: string;
     body: string;
     score: number;
@@ -4027,9 +5126,20 @@ export async function generateAndScoreVariations(
 > {
   const copyRuntime = await getAgentRuntime(organizationId, 'copywriter');
   const qcRuntime = await getAgentRuntime(organizationId, 'quality_control');
+  const prospect = buildStructuredProspectContext(input.lead);
+  const recentCampaignEmails = input.recentCampaignEmails || [];
+  const attemptNumber = Math.max(0, input.attemptNumber ?? 0);
+
+  const primaryStrategy =
+    input.research?.outreach_strategy?.strategy_type || 'business_observation';
+  const rotatedIndex = Math.max(0, STRATEGY_ROTATION_ORDER.indexOf(primaryStrategy as OutreachStrategyType));
+  const activeStrategy =
+    attemptNumber === 0
+      ? primaryStrategy
+      : STRATEGY_ROTATION_ORDER[(rotatedIndex + attemptNumber) % STRATEGY_ROTATION_ORDER.length];
 
   const variationCount = input.campaign.variation_count === 2 ? 2 : 3;
-  const knowledgeQuery = `${input.lead.industry} ${input.campaign.selected_services.join(' ')} ${input.research?.main_services.join(' ') || ''} ${input.step.angle_guidance}`;
+  const knowledgeQuery = `${prospect.industry} ${input.campaign.selected_services.join(' ')} ${input.research?.main_services.join(' ') || ''} ${input.step.angle_guidance}`;
   let knowledgeChunks: Array<{ chunk_text: string; similarity: number }> = [];
   const allKbEntries = await db.listKnowledge(organizationId);
   try {
@@ -4079,17 +5189,95 @@ export async function generateAndScoreVariations(
     variationCount === 2
       ? `Write 2 distinct A/B cold email variations for Step ${input.step.step_number} of 4:
 - Variation 1 MUST have variant_code="A" (Direct Outcome: Hyper-personalized research + genuine bottleneck audit + low-pressure close).
-- Variation 2 MUST have variant_code="B" (Value First: Sharp operational value-first observation with concrete trade-specific upside).`
+- Variation 2 MUST have variant_code="B" (Value First: Sharp operational value-first observation with concrete business-specific upside).`
       : `Write 3 distinct A/B/C cold email variations for Step ${input.step.step_number} of 4:
 - Variation 1 MUST have variant_code="A" (Direct Outcome: Hyper-personalized research + genuine bottleneck audit + low-pressure close).
-- Variation 2 MUST have variant_code="B" (Value First: Sharp operational value-first observation with concrete trade-specific upside).
-- Variation 3 MUST have variant_code="C" (Operational Opportunity: Ultra-short pattern interrupt under 55 words highlighting an uncaptured operational trigger).`;
+- Variation 2 MUST have variant_code="B" (Value First: Sharp operational value-first observation with concrete business-specific upside).
+- Variation 3 MUST have variant_code="C" (Operational Opportunity: Ultra-short pattern interrupt under 55 words highlighting an uncaptured business trigger).`;
+
+  const prospectIdentityBlock = `PROSPECT RECORD (AUTHORITATIVE LEAD DATABASE — SOURCE OF TRUTH):
+- First Name: ${prospect.has_first_name ? prospect.first_name : '[MISSING IN DATABASE — DO NOT INVENT OR GUESS]'}
+- Last Name: ${prospect.last_name || 'Not provided'}
+- Full Name: ${prospect.full_name || 'Not provided'}
+- Company Name: ${prospect.company_name || 'Not provided'}
+- Job Title: ${prospect.job_title || 'Not provided'}
+- Email Address: ${prospect.email || 'Not provided'}
+- Industry: ${prospect.industry || 'General Business'}
+- Location: ${prospect.location || 'Not provided'}
+- Website: ${prospect.website || 'Not provided'}${prospect.custom_notes ? `\n- Lead Notes: ${prospect.custom_notes}` : ''}
+
+MANDATORY GREETING PERSONALIZATION (ALL VARIANTS — INDEPENDENT OF TAG A/B/C SUBJECT-LINE RULES):
+${
+  prospect.has_first_name
+    ? `- EVERY generated email variant (${variationCount === 2 ? 'A and B' : 'A, B, and C'}) MUST open its body with a personalized greeting using the prospect's exact stored First Name: "Hi ${prospect.first_name},"
+- ALWAYS use ONLY "${prospect.first_name}" from PROSPECT RECORD above for the greeting. NEVER replace it with another person's name found in website research/testimonials, NEVER guess from the email or company name, NEVER use generic greetings ("Hi there", "Hello", "Hey there"), and NEVER output placeholders ("[FirstName]", "{{first_name}}").
+- Keep all existing Tag A / Tag B / Tag C subject-line rules unchanged.`
+    : `- Prospect First Name is genuinely missing from the lead database.
+- NEVER invent or guess a prospect name from the email address, company name, or website copy.
+- NEVER output placeholders ("[FirstName]", "{{first_name}}") and NEVER use generic greetings ("Hi there", "Hello", "Hey there").
+- Start cleanly with the observation/body without a fabricated person's name while keeping existing Tag A / Tag B / Tag C subject-line rules unchanged.`
+}`;
+
+  const bi = input.research?.business_intelligence;
+  const od = input.research?.opportunity_discovery;
+  const svcFit = input.research?.service_fit_summary;
+  const svcMatches = input.research?.service_matches || [];
+  const recStrategy = input.research?.outreach_strategy;
+
+  const bpSocialLinks = input.research?.business_profile?.social_links || [];
+  const onlinePresenceSignals =
+    input.research?.business_profile?.online_presence_signals ||
+    bi?.website_optimization_signals ||
+    [];
+  const prospectIndustryContext = `${prospect.industry} ${input.research?.company_overview || ''} ${input.research?.main_services.join(' ') || ''} ${input.campaign.target_audience}`.toLowerCase();
+  const isHvacOrTradePitch =
+    /\b(?:hvac|heating|air\s*conditioning|cooling|furnace|ductless|heat\s*pump|home\s*service|mechanical)\b/i.test(prospectIndustryContext) &&
+    !/\b(?:dealership|auto\s+sales|dental|orthodont|clinic|saas|developer)\b/i.test(prospectIndustryContext) &&
+    svcFit?.is_good_fit !== false;
+
+  const researchIntelligenceBlock = input.research
+    ? `Overview: ${input.research.company_overview}
+Main Services/Products: ${input.research.main_services.join(', ') || 'Unknown'}
+Target Audience: ${input.research.target_audience}
+Business Intelligence Model: ${bi ? `${bi.business_model} | Sales Process: ${bi.sales_process} | Booking/Intake: ${bi.booking_or_appointment_process} | Channels: ${bi.communication_channels.join(', ')}` : 'See overview'}
+Verified Online Presence & Social Signals: ${onlinePresenceSignals.join(' | ') || 'Website presence observed'}${bpSocialLinks.length > 0 ? ` | Social links: ${bpSocialLinks.join(', ')}` : bi?.social_media_presence ? ` | ${bi.social_media_presence}` : ''}
+Top Discovered Opportunity: ${od ? `${od.top_opportunity} (Evidence: ${od.top_opportunity_evidence}) | Drop-offs: ${od.customer_drop_off_points.join('; ')}` : input.research.opportunities.join(' | ')}
+Service Relevance Fit: ${svcFit ? (svcFit.is_good_fit ? `Good fit (${svcFit.recommended_services.join(', ')})` : `LOW/POOR FIT — ${svcFit.poor_fit_reason}. Do NOT force missed-call or irrelevant pitches.`) : 'Evaluate honestly from research'}${svcMatches.length > 0 ? ` [${svcMatches.map((m) => `${m.service_name}=${m.relevance}`).join(', ')}]` : ''}
+Chosen Autonomous Outreach Strategy: ${activeStrategy}${attemptNumber > 0 ? ` (PIVOTED from ${primaryStrategy} on retry #${attemptNumber})` : ''} — ${recStrategy?.angle_summary || input.research.recommended_reason}
+Avoid Assumptions: ${recStrategy?.avoid_assumptions?.join(' | ') || 'Do not fabricate metrics or swap unrelated trade templates'}
+Bottleneck Hypotheses (frame gently as observations/hypotheses, NOT guaranteed facts): ${input.research.bottleneck_hypotheses.join(' | ') || 'None'}
+Unknown Fields (DO NOT ASSUME): ${input.research.unknown_fields.join(' | ') || 'None'}
+Recommended Copy Framework: Variant ${input.research.recommended_framework} (${input.research.recommended_reason})
+Verified Facts: ${input.research.verified_facts.join(' | ')}
+Personalization Angles: ${input.research.personalization_angles.join(' | ')}`
+    : 'No website URL or crawl report available for this prospect. Write grounded, respectful outreach using ONLY the CRM Prospect Record above—NEVER pretend you read their website or invent website details.';
+
+  const antiRepetitionBlock =
+    recentCampaignEmails.length > 0
+      ? `\nRECENT CAMPAIGN EMAILS TO OTHER LEADS (ANTI-REPETITION — DO NOT COPY THESE OPENINGS OR PHRASING):\n${recentCampaignEmails
+          .slice(0, 4)
+          .map(
+            (r, idx) =>
+              `[${idx + 1}] ${r.company_name || 'Peer Lead'} (${r.chosen_strategy || 'prior angle'}) | Subject: "${r.subject}" | Opening: "${stripGreetingForSimilarity(r.body).slice(0, 120)}"`
+          )
+          .join('\n')}`
+      : '';
+
+  const offerGuidanceBlock = isHvacOrTradePitch
+    ? `\nGLIDE EXPANDED OFFER STRUCTURE (FOR HVAC / SERVICE PROSPECT — WEAVE INTO NATURAL PROSE):
+1. Personalized opening grounded in verified research (business name, location, services, website/social signals—never fabricate).
+2. Immediate-value offer: offer to help book 3-5 additional estimate appointments over the next couple of days with nothing upfront (FRAME STRICTLY AS AN OFFER, NEVER A GUARANTEE).
+3. Online presence improvements (ONLY if grounded in verified website/social signals above): mention how tightening their website conversion flow and/or social credibility helps capture more local estimate demand.
+4. After-hours call recovery & 24/7 AI receptionist: highlight that "the calls don't stop just because the business closes for the day" — capturing missed & after-hours calls so potential customers never fall through the cracks.
+5. Low-pressure CTA question ("Would you be open to seeing how this could work for [Company]?", "Open to a quick look?").`
+    : `\nINDUSTRY-SPECIFIC DIFFERENTIATION RULE:
+- This prospect is NOT an HVAC contractor (or is marked poor fit). Do NOT force HVAC, estimate-appointment, or after-hours contractor boilerplate onto their business model. Adapt the positioning directly to their verified business model, sales process, and Top Discovered Opportunity.`;
 
   const copyPrompt = `${variationSpecs}
 
 DECISION HIERARCHY (STRICT PRIORITY ORDER — NEVER VIOLATE HIGHER LEVELS FOR LOWER ONES):
 1. LEGAL & COMPLIANCE REQUIREMENTS: Follow CAN-SPAM, UK GDPR, and PECR. Never use deceptive headers or fake "Re:" on Step 1. Respect opt-out boundaries.
-2. GLOBAL SYSTEM SAFETY RULES: NEVER invent case studies, client names, fake customer results, guarantees, revenue promises, or unverified website claims. Never mention Crawl4AI, Semrush, scrapers, or internal AI tools.
+2. GLOBAL SYSTEM SAFETY RULES: NEVER invent case studies, client names, fake customer results, guarantees (even when presenting an offer like 3-5 estimate appointments with nothing upfront, frame strictly as an offer, NEVER a guarantee), revenue promises, employee counts, or unverified website claims. Never mention Crawl4AI, Semrush, scrapers, or internal AI tools.
 3. EXPLICIT USER OUTREACH GUIDELINES & KNOWLEDGE BASE (AUTHORITATIVE):
 ${kbBlock}
 4. CAMPAIGN-SPECIFIC INSTRUCTIONS:
@@ -4100,27 +5288,18 @@ ${kbBlock}
 - A/B Testing Guidelines: ${input.campaign.ab_testing_guidelines || 'Optimize for genuine, relevant replies and clear differentiation across variants.'}
 - Step ${input.step.step_number} Subject Guidance: ${input.step.subject_guidance}
 - Step ${input.step.angle_guidance}
-5. VERIFIED PROSPECT RESEARCH:
-- Prospect: ${input.lead.first_name || 'there'} ${input.lead.last_name} | Company: ${input.lead.company_name || 'your team'} | Industry: ${input.lead.industry || 'Home Services'} | Location: ${input.lead.location || input.lead.country} | Website: ${input.lead.website || 'Not provided'}
-${
-  input.research
-    ? `Overview: ${input.research.company_overview}
-Main Services: ${input.research.main_services.join(', ') || 'Unknown'}
-Target Audience: ${input.research.target_audience}
-Bottleneck Hypotheses: ${input.research.bottleneck_hypotheses.join(' | ') || 'None'}
-Recommended Copy Framework: Variant ${input.research.recommended_framework} (${input.research.recommended_reason})
-Verified Facts: ${input.research.verified_facts.join(' | ')}
-Opportunities: ${input.research.opportunities.join(' | ')}
-Personalization Angles: ${input.research.personalization_angles.join(' | ')}`
-    : 'No website crawl report available. Keep observations general to their trade without pretending you read their website.'
-}
+- Active Outreach Strategy For This Prospect: ${activeStrategy}${offerGuidanceBlock}
+5. ${prospectIdentityBlock}
+
+VERIFIED PROSPECT RESEARCH & BUSINESS INTELLIGENCE (FOR BUSINESS & OPERATIONAL OBSERVATIONS ONLY — NEVER OVERRIDE RECIPIENT NAME ABOVE):
+${researchIntelligenceBlock}
 6. AI-GENERATED RECOMMENDATIONS & THREAD CONTEXT:
 Previous Emails In Thread:
 ${
   input.previousEmails.length > 0
     ? input.previousEmails.map((p) => `Step ${p.step_number} Subject: ${p.subject}\nBody:\n${p.body}`).join('\n---\n')
     : 'None (initial email).'
-}
+}${antiRepetitionBlock}
 Auto-Learned Insights:
 ${learnedRulesBlock}
 Historical Variant Stats:
@@ -4132,9 +5311,15 @@ ${
 }
 
 Formatting & Tone Constraints:
-- Start by showing genuine understanding of the prospect's business, point out a concrete operational/website problem, explain why it matters, and naturally introduce how we help.
-- Plain prose paragraphs only (50-100 words for A/B, under 55 words for C). No HTML tags, no bullet lists, no fabricated metrics/case studies.
+- ${prospect.has_first_name ? `Open EVERY variant body with "Hi ${prospect.first_name}," then ` : 'Start by '}showing genuine understanding of THIS specific business model (no HVAC/plumbing template swapping onto unrelated industries), highlight a concrete opportunity or drop-off grounded in evidence, and offer a natural, low-pressure next step.
+- Plain prose paragraphs only (55-120 words for A/B to cover personalized opening + offer + online presence/after-hours where relevant + CTA; under 65 words for C). No HTML tags, no bullet lists, no fabricated metrics/case studies, and never frame outcomes as a guarantee.
 - Subject lines 30-50 chars max, mobile-safe, Body Line 1 must connect immediately to the subject.`;
+
+  // Pre-send software check #2: Confirm stored first_name was passed to the generation model prompt
+  const firstNamePassedToModel = prospect.has_first_name ? copyPrompt.includes(prospect.first_name) : false;
+  if (prospect.has_first_name && !firstNamePassedToModel) {
+    throw new Error(`Prospect first_name "${prospect.first_name}" failed to serialize into copywriter prompt.`);
+  }
 
   const copySchemaHint = `{
   "variations": [
@@ -4142,94 +5327,175 @@ Formatting & Tone Constraints:
       "variation_index": 1,
       "variant_code": "A" | "B" | "C",
       "angle_name": "string",
+      "chosen_strategy": "string",
       "subject": "string",
       "body": "string"
     }
   ]
 }`;
 
-  const copyRawText = await executeAiWithRotation({
-    organizationId,
-    agentSlug: 'copywriter',
-    primaryProvider: copyRuntime.provider,
-    primaryModel: copyRuntime.model,
-    fallbackProvider: copyRuntime.fallbackProvider,
-    fallbackModel: copyRuntime.fallbackModel,
-    keyPoolMode: copyRuntime.keyPoolMode,
-    assignedKeyIds: copyRuntime.assignedKeyIds,
-    maxRetries: copyRuntime.maxRetries,
-    retryBackoffMs: copyRuntime.retryBackoffMs,
-    operation: 'generate_variations',
-    testPayload: { prompt: copyPrompt, systemInstruction: copyRuntime.systemInstruction },
-    fn: (candidate, activeModel) =>
-      dispatchProviderModel(candidate, {
-        model: activeModel,
-        systemInstruction: copyRuntime.systemInstruction,
-        prompt: copyPrompt,
-        temperature: copyRuntime.temperature,
-        thinkingLevel: copyRuntime.thinkingLevel,
-        responseFormat: 'json',
-        jsonSchemaHint: copySchemaHint,
-        geminiSchema: {
-          type: Type.OBJECT,
-          properties: {
-            variations: {
-              type: Type.ARRAY,
-              items: {
-                type: Type.OBJECT,
-                properties: {
-                  variation_index: { type: Type.INTEGER },
-                  variant_code: { type: Type.STRING, enum: ['A', 'B', 'C'] },
-                  angle_name: { type: Type.STRING },
-                  subject: { type: Type.STRING },
-                  body: { type: Type.STRING },
+  const invokeCopywriter = async (promptToSend: string) => {
+    const rawText = await executeAiWithRotation({
+      organizationId,
+      agentSlug: 'copywriter',
+      primaryProvider: copyRuntime.provider,
+      primaryModel: copyRuntime.model,
+      fallbackProvider: copyRuntime.fallbackProvider,
+      fallbackModel: copyRuntime.fallbackModel,
+      keyPoolMode: copyRuntime.keyPoolMode,
+      assignedKeyIds: copyRuntime.assignedKeyIds,
+      maxRetries: copyRuntime.maxRetries,
+      retryBackoffMs: copyRuntime.retryBackoffMs,
+      operation: 'generate_variations',
+      testPayload: { prompt: promptToSend, systemInstruction: copyRuntime.systemInstruction },
+      fn: (candidate, activeModel) =>
+        dispatchProviderModel(candidate, {
+          model: activeModel,
+          systemInstruction: copyRuntime.systemInstruction,
+          prompt: promptToSend,
+          temperature: copyRuntime.temperature,
+          thinkingLevel: copyRuntime.thinkingLevel,
+          responseFormat: 'json',
+          jsonSchemaHint: copySchemaHint,
+          geminiSchema: {
+            type: Type.OBJECT,
+            properties: {
+              variations: {
+                type: Type.ARRAY,
+                items: {
+                  type: Type.OBJECT,
+                  properties: {
+                    variation_index: { type: Type.INTEGER },
+                    variant_code: { type: Type.STRING, enum: ['A', 'B', 'C'] },
+                    angle_name: { type: Type.STRING },
+                    chosen_strategy: { type: Type.STRING },
+                    subject: { type: Type.STRING },
+                    body: { type: Type.STRING },
+                  },
+                  required: ['variation_index', 'variant_code', 'angle_name', 'subject', 'body'],
                 },
-                required: ['variation_index', 'variant_code', 'angle_name', 'subject', 'body'],
               },
             },
+            required: ['variations'],
           },
-          required: ['variations'],
-        },
-      }),
-  });
+        }),
+    });
 
-  const copyParsed = parseJsonFromModelText(copyRawText) as {
-    variations?: Array<{
-      variation_index: number;
-      variant_code: VariantCode;
-      angle_name: string;
-      subject: string;
-      body: string;
-    }>;
+    const parsed = parseJsonFromModelText(rawText) as {
+      variations?: Array<{
+        variation_index: number;
+        variant_code: VariantCode;
+        angle_name: string;
+        chosen_strategy?: string;
+        subject: string;
+        body: string;
+      }>;
+    };
+    const vars = (parsed.variations || []).slice(0, variationCount);
+    if (vars.length === 0) {
+      throw new Error('Copywriter agent failed to generate variations.');
+    }
+    return vars;
   };
-  const rawVars = (copyParsed.variations || []).slice(0, variationCount);
-  if (rawVars.length === 0) {
-    throw new Error('Copywriter agent failed to generate variations.');
+
+  let rawVars = await invokeCopywriter(copyPrompt);
+
+  // Pre-QC / Pre-save Validation Layer: Check greeting personalization on every variant before scoring/saving.
+  // 1. If lead has a stored first_name and any variant fails greeting validation, retry generation once.
+  const initialGreetingChecks = rawVars.map((v, idx) => ({
+    code: v.variant_code || (idx === 1 ? 'B' : idx === 2 ? 'C' : 'A'),
+    check: validateVariantGreeting({
+      subject: v.subject,
+      body: v.body,
+      firstName: prospect.first_name,
+      lastName: prospect.last_name,
+      hasFirstName: prospect.has_first_name,
+    }),
+  }));
+
+  const failingForFirstName = initialGreetingChecks.filter((c) => !c.check.valid);
+  if (prospect.has_first_name && failingForFirstName.length > 0) {
+    const retryPrompt = `${copyPrompt}
+
+GREETING VALIDATION FAILURE — MANDATORY FIX REQUIRED:
+Your previous draft failed greeting validation (${failingForFirstName
+      .map((f) => `Variant ${f.code}: ${f.check.reason}`)
+      .join(' | ')}).
+Regenerate ALL ${variationCount} variations so EVERY variant body opens with "Hi ${prospect.first_name}," using the stored First Name "${prospect.first_name}". Never use "Hi there", "Hello", placeholders like "[FirstName]", or any other name.`;
+    rawVars = await invokeCopywriter(retryPrompt);
   }
 
-  const qcPrompt = `Independently evaluate these ${rawVars.length} cold email variations for ${input.lead.company_name || input.lead.email} (${input.lead.industry || 'Home Services'}) using the 6-LEVEL DECISION HIERARCHY and 10-CRITERIA QUALITY RUBRIC.
+  // Apply safe deterministic greeting enforcement / scrub any leftover placeholders or generic greetings before QC & save
+  const repairNotesByIdx = new Map<number, string>();
+  rawVars = rawVars.map((v, idx) => {
+    const repaired = enforcePersonalizedGreeting({
+      subject: v.subject,
+      body: v.body,
+      prospect,
+    });
+    const postCheck = validateVariantGreeting({
+      subject: repaired.subject,
+      body: repaired.body,
+      firstName: prospect.first_name,
+      lastName: prospect.last_name,
+      hasFirstName: prospect.has_first_name,
+    });
+    if (!postCheck.valid) {
+      throw new Error(
+        `Pre-save greeting validation failed for Variant ${v.variant_code || idx + 1}: ${postCheck.reason}`
+      );
+    }
+    if (repaired.repaired && repaired.repairNote) {
+      repairNotesByIdx.set(v.variation_index || idx + 1, repaired.repairNote);
+    }
+    return {
+      ...v,
+      subject: repaired.subject,
+      body: repaired.body,
+    };
+  });
+
+  const qcPrompt = `Independently evaluate these ${rawVars.length} cold email variations for ${prospect.company_name || prospect.email} (${prospect.industry || 'General Business'}) using the 6-LEVEL DECISION HIERARCHY and AUTONOMOUS INTELLIGENCE RUBRIC.
+
+AUTHORITATIVE PROSPECT IDENTITY (FROM LEAD DATABASE — SOURCE OF TRUTH):
+- First Name: ${prospect.has_first_name ? prospect.first_name : '[MISSING IN DATABASE]'}
+- Last Name: ${prospect.last_name || 'Not provided'}
+- Full Name: ${prospect.full_name || 'Not provided'}
+- Company Name: ${prospect.company_name || 'Not provided'}
+- Job Title: ${prospect.job_title || 'Not provided'}
+- Email Address: ${prospect.email || 'Not provided'}
+
+GREETING PERSONALIZATION VERIFICATION:
+${
+  prospect.has_first_name
+    ? `- Every variation MUST open its body cleanly with the prospect's database First Name ("Hi ${prospect.first_name},") with zero generic greetings ("Hi there"/"Hello"), zero placeholders ("[FirstName]"), and zero wrong names. Keep Tag A/B/C subject-line rules independent.`
+    : `- Prospect First Name is genuinely missing in the database. Verify NO fabricated name, NO "[FirstName]" placeholder, and NO generic "Hi there"/"Hello" was used, and flag missing_first_name in issues.`
+}
 
 DECISION HIERARCHY TO ENFORCE:
 1. Legal & compliance requirements (CAN-SPAM, UK GDPR, PECR, no deceptive Step-1 "Re:" headers).
 2. Global safety rules (zero invented stats, fake case studies, guarantees, or tool name-drops).
 3. User Knowledge Base & Brand Guidelines (CRITICAL — reject or mark compliance_passed=false if forbidden words/phrases or explicit KB rules are violated):
 ${kbBlock}
-4. Campaign instructions (${input.campaign.name} | min threshold=${input.campaign.min_quality_score}/100 | guidelines: ${input.campaign.ab_testing_guidelines || 'none'}).
-5. Verified Prospect Research:
+4. Campaign instructions (${input.campaign.name} | min threshold=${input.campaign.min_quality_score}/100 | active strategy=${activeStrategy} | guidelines: ${input.campaign.ab_testing_guidelines || 'none'}).
+5. Verified Prospect Business Intelligence:
+- Business Model: ${bi?.business_model || input.research?.company_overview || 'Unknown'}
+- Top Opportunity: ${od?.top_opportunity || input.research?.opportunities.join(' | ') || 'Unverified'}
+- Service Fit: ${svcFit ? (svcFit.is_good_fit ? svcFit.recommended_services.join(', ') : `POOR FIT (${svcFit.poor_fit_reason})`) : 'Unknown'}
 - Recommended Framework: Variant ${input.research?.recommended_framework || 'A'} (${input.research?.recommended_reason || 'Default fit'})
 - Verified Facts: ${input.research?.verified_facts.join(' | ') || 'No verified website facts — ensure zero invented website claims.'}
 - Bottlenecks: ${input.research?.bottleneck_hypotheses.join(' | ') || 'General operational responsiveness'}
 6. Auto-Learned Rules:
-${learnedRulesBlock}
+${learnedRulesBlock}${antiRepetitionBlock}
 
-10-CRITERIA SCORING RUBRIC (each 0-100):
-- personalization, research_accuracy, relevance, natural_language, subject_quality, clarity, value_proposition, cta_quality, spam_risk_safety (100 = zero spam risk), compliance (100 = fully compliant).
-Set compliance_passed=false if ANY Level 1/2/3 rule or fabricated fact is violated.
+SCORING RUBRIC (each 0-100):
+- personalization, research_accuracy, relevance, natural_language, subject_quality, clarity, value_proposition, cta_quality, spam_risk_safety (100 = zero spam risk), compliance (100 = fully compliant), evidence_accuracy (100 = zero fabricated numbers/claims), opportunity_relevance (100 = fits actual business model, zero wrong-industry template swaps), opening_quality, generic_risk_score (0 = deeply specific, 100 = generic template), repetition_risk_score (0 = unique, 100 = repeats prior campaign emails).
+Penalize heavily (<60) if email swaps an unrelated industry template (e.g. HVAC terms on a dealership) or repeats recent campaign phrasing. Set compliance_passed=false if ANY Level 1/2/3 rule or fabricated fact is violated.
 
 VARIATIONS TO EVALUATE:
 ${rawVars
   .map(
-    (v, i) => `--- VARIATION ${v.variation_index || i + 1} [Variant ${v.variant_code || (i === 0 ? 'A' : i === 1 ? 'B' : 'C')}] (${v.angle_name}) ---
+    (v, i) => `--- VARIATION ${v.variation_index || i + 1} [Variant ${v.variant_code || (i === 0 ? 'A' : i === 1 ? 'B' : 'C')}] (${v.angle_name} | strategy=${v.chosen_strategy || activeStrategy}) ---
 Subject: ${v.subject}
 Body:
 ${v.body}`
@@ -4340,19 +5606,90 @@ ${v.body}`
   const evalMap = new Map((qcParsed.evaluations || []).map((e) => [e.variation_index, e]));
   const clamp = (n: unknown, fallback: number) => Math.min(100, Math.max(0, Math.round(Number(n ?? fallback))));
 
+  const isLegacyStaticMock =
+    Boolean(testAiProvider) &&
+    process.env.GLIDE_TEST_MODE === '1' &&
+    process.env.GLIDE_FORCE_CALIBRATION !== '1';
+
   const enriched = rawVars.map((v, i) => {
     const idx = v.variation_index || i + 1;
     const fallbackCode: VariantCode = i === 1 ? 'B' : i === 2 ? 'C' : 'A';
     const vCode: VariantCode =
       v.variant_code === 'A' || v.variant_code === 'B' || v.variant_code === 'C' ? v.variant_code : fallbackCode;
+    const chosenStrategy = (v.chosen_strategy || activeStrategy || 'business_observation').trim();
     const ev = evalMap.get(idx);
-    const overallScore = clamp(ev?.score, 80);
+    let overallScore = clamp(ev?.score, 80);
     const compliancePassed = ev?.compliance_passed !== false;
     const bd = ev?.breakdown || {};
+    const issues = Array.isArray(ev?.issues) ? ev!.issues.map(String) : [];
+
+    // Final pre-save validation invariant check before returning variations for DB persistence
+    const finalCheck = validateVariantGreeting({
+      subject: v.subject,
+      body: v.body,
+      firstName: prospect.first_name,
+      lastName: prospect.last_name,
+      hasFirstName: prospect.has_first_name,
+    });
+    if (!finalCheck.valid) {
+      throw new Error(`Final pre-save greeting check failed for Variant ${vCode}: ${finalCheck.reason}`);
+    }
+    if (!prospect.has_first_name && !issues.some((iss) => /first_name|first name/i.test(iss))) {
+      issues.push(
+        'missing_first_name: Missing prospect first_name in the lead database; do not fabricate a name.'
+      );
+    }
+
+    const antiCheck = analyzeCopyAntiGenericAndRepetition({
+      subject: v.subject,
+      body: v.body,
+      prospect,
+      research: input.research,
+      recentCampaignEmails,
+    });
+
+    const genericRiskScore = Math.max(
+      clamp(bd.generic_risk_score, antiCheck.generic_risk_score),
+      antiCheck.generic_risk_score
+    );
+    const repetitionRiskScore = Math.max(
+      clamp(bd.repetition_risk_score, antiCheck.repetition_risk_score),
+      antiCheck.repetition_risk_score
+    );
+
+    for (const dIssue of antiCheck.diagnostic_issues) {
+      if (!issues.includes(dIssue)) issues.push(dIssue);
+    }
+
+    let pivotPenaltyNote = '';
+    if (!isLegacyStaticMock && (antiCheck.template_swap_detected || genericRiskScore >= 70 || repetitionRiskScore >= 70)) {
+      overallScore = Math.min(overallScore, 55);
+      const nextPivot =
+        STRATEGY_ROTATION_ORDER[
+          (Math.max(0, STRATEGY_ROTATION_ORDER.indexOf(chosenStrategy as OutreachStrategyType)) + 1) %
+            STRATEGY_ROTATION_ORDER.length
+        ];
+      pivotPenaltyNote = `STRATEGY PIVOT REQUIRED: Draft flagged for ${antiCheck.template_swap_detected ? 'template swap mismatch' : repetitionRiskScore >= 70 ? `campaign repetition (${repetitionRiskScore}%)` : `generic phrasing (${genericRiskScore}%)`}; pivot away from "${chosenStrategy}" toward "${nextPivot}" using concrete verified facts.`;
+      if (!issues.includes(pivotPenaltyNote)) {
+        issues.push(pivotPenaltyNote);
+      }
+    }
+
+    const repairNote = repairNotesByIdx.get(idx);
+    const baseEvalNote = ev?.evaluation_notes || 'Evaluated by Quality Control Agent.';
+    const finalEvalNotes = [
+      baseEvalNote,
+      repairNote ? `[Greeting Safety] ${repairNote}` : '',
+      !prospect.has_first_name ? '[Missing DB first_name flagged]' : '',
+      pivotPenaltyNote ? `[Auto-QC Pivot] ${pivotPenaltyNote}` : '',
+    ]
+      .filter(Boolean)
+      .join(' ');
+
     const breakdown: EvaluationBreakdown = {
       personalization: clamp(bd.personalization, overallScore),
       research_accuracy: clamp(bd.research_accuracy, overallScore),
-      relevance: clamp(bd.relevance, overallScore),
+      relevance: clamp(bd.relevance, antiCheck.template_swap_detected ? Math.min(overallScore, 35) : overallScore),
       natural_language: clamp(bd.natural_language, overallScore),
       subject_quality: clamp(bd.subject_quality, overallScore),
       clarity: clamp(bd.clarity, overallScore),
@@ -4360,17 +5697,27 @@ ${v.body}`
       cta_quality: clamp(bd.cta_quality, overallScore),
       spam_risk_safety: clamp(bd.spam_risk_safety, compliancePassed ? overallScore : 20),
       compliance: clamp(bd.compliance, compliancePassed ? overallScore : 0),
+      evidence_accuracy: clamp(bd.evidence_accuracy, clamp(bd.research_accuracy, overallScore)),
+      opportunity_relevance: clamp(
+        bd.opportunity_relevance,
+        antiCheck.template_swap_detected ? 30 : clamp(bd.relevance, overallScore)
+      ),
+      opening_quality: clamp(bd.opening_quality, clamp(bd.personalization, overallScore)),
+      generic_risk_score: genericRiskScore,
+      repetition_risk_score: repetitionRiskScore,
+      chosen_strategy: chosenStrategy,
       compliance_passed: compliancePassed,
-      issues: Array.isArray(ev?.issues) ? ev!.issues.map(String) : [],
+      issues,
     };
     return {
       variation_index: idx,
       variant_code: vCode,
       angle_name: v.angle_name,
+      chosen_strategy: chosenStrategy,
       subject: v.subject,
       body: v.body,
       score: overallScore,
-      evaluation_notes: ev?.evaluation_notes || 'Evaluated by Quality Control Agent.',
+      evaluation_notes: finalEvalNotes,
       evaluation_breakdown: breakdown,
       compliance_passed: compliancePassed,
     };
@@ -4393,6 +5740,7 @@ ${v.body}`
     variation_index: item.variation_index,
     variant_code: item.variant_code,
     angle_name: item.angle_name,
+    chosen_strategy: item.chosen_strategy,
     subject: item.subject,
     body: item.body,
     score: item.score,

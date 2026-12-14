@@ -57,6 +57,67 @@ export interface ResearchBusinessProfile {
   gbp_presence: string;
   review_signals: string[];
   hours_or_emergency_coverage: string;
+  social_links?: string[];
+  online_presence_signals?: string[];
+}
+
+export interface BusinessIntelligenceProfile {
+  business_model: string;
+  primary_products_services: string[];
+  target_customers: string;
+  geographical_market: string;
+  website_structure: string;
+  customer_acquisition_methods: string[];
+  sales_process: string;
+  communication_channels: string[];
+  booking_or_appointment_process: string;
+  lead_capture_mechanisms: string[];
+  customer_support_approach: string;
+  operational_inefficiencies: string[];
+  revenue_leakage_hypotheses: string[];
+  competitive_positioning?: string;
+  recent_developments_or_opportunities?: string[];
+  social_media_presence?: string;
+  website_optimization_signals?: string[];
+}
+
+export interface OpportunityDiscovery {
+  business_goal: string;
+  customer_drop_off_points: string[];
+  faster_communication_value: string;
+  top_opportunity: string;
+  top_opportunity_evidence: string;
+  secondary_opportunities: string[];
+  why_relevant_now: string;
+}
+
+export interface ServiceMatchItem {
+  service_name: string;
+  relevance: 'high' | 'medium' | 'low' | 'none';
+  evidence: string;
+  rationale: string;
+}
+
+export interface ServiceFitSummary {
+  is_good_fit: boolean;
+  recommended_services: string[];
+  poor_fit_reason: string;
+}
+
+export interface OutreachStrategyDecision {
+  strategy_type: string;
+  angle_summary: string;
+  why_this_strategy: string;
+  supporting_evidence: string[];
+  avoid_assumptions: string[];
+}
+
+export interface ResearchSufficiency {
+  status: 'sufficient' | 'insufficient' | 'failed' | 'unresearched';
+  reasons: string[];
+  can_personalize_safely: boolean;
+  verified_fact_count?: number;
+  crawled_page_count?: number;
 }
 
 export interface Lead {
@@ -65,6 +126,7 @@ export interface Lead {
   last_name: string;
   email: string;
   company_name: string;
+  job_title?: string;
   website: string;
   industry: string;
   location: string;
@@ -255,6 +317,12 @@ export interface LeadResearch {
   supporting_evidence?: string[];
   contradictions?: string[];
   confidence_breakdown?: ConfidenceBreakdown | null;
+  business_intelligence?: BusinessIntelligenceProfile | null;
+  opportunity_discovery?: OpportunityDiscovery | null;
+  service_matches?: ServiceMatchItem[];
+  service_fit_summary?: ServiceFitSummary | null;
+  outreach_strategy?: OutreachStrategyDecision | null;
+  research_sufficiency?: ResearchSufficiency | null;
   updated_at: string;
 }
 
@@ -293,6 +361,13 @@ export interface EvaluationBreakdown {
   compliance: number;
   compliance_passed: boolean;
   issues: string[];
+  evidence_accuracy?: number;
+  opportunity_relevance?: number;
+  opening_quality?: number;
+  generic_risk_score?: number;
+  repetition_risk_score?: number;
+  template_swap_detected?: boolean;
+  chosen_strategy?: string;
 }
 
 export interface SentEmailSnapshot {
@@ -364,6 +439,7 @@ export interface EmailVariation {
   evaluation_notes: string;
   evaluation_breakdown: EvaluationBreakdown | null;
   selection_reason: string;
+  chosen_strategy?: string;
   is_selected: boolean;
 }
 
@@ -422,17 +498,147 @@ export interface CampaignMetrics {
   pending_manual_review: number;
   scheduled_for_sending: number;
   emails_sent?: number;
+  emails_accepted?: number;
+  emails_delivered_confirmed?: number;
   emails_pending?: number;
   sent_today: number;
   remaining_daily_capacity: number;
   queued_for_tomorrow: number;
   failed_emails: number;
   bounced_emails?: number;
+  hard_bounces?: number;
+  soft_bounces?: number;
+  spam_complaints?: number;
   unsubscribed_emails?: number;
+  unique_opens_estimated?: number;
+  total_opens?: number;
+  open_rate_estimated?: number;
+  unique_clicks?: number;
+  total_clicks?: number;
+  click_rate?: number;
+  human_replies?: number;
+  auto_replies_ooo?: number;
   replies: number;
   interested_prospects: number;
+  negative_replies?: number;
+  neutral_replies?: number;
+  meetings_booked?: number;
+  eligible_delivered_recipients?: number;
+  delivery_rate?: number;
+  bounce_rate?: number;
+  reply_rate?: number;
+  positive_reply_rate?: number;
+  meeting_booking_rate?: number;
+  open_tracking_disclaimer?: string;
   last_activity_at?: string | null;
-  daily_stats?: Array<{ date: string; sent: number; failed: number; replies: number }>;
+  daily_stats?: Array<{
+    date: string;
+    sent: number;
+    delivered?: number;
+    failed: number;
+    opens?: number;
+    clicks?: number;
+    replies: number;
+    positive_replies?: number;
+    negative_replies?: number;
+    meetings_booked?: number;
+    bounces?: number;
+  }>;
+}
+
+export type AnalyticsDateRangePreset = 'today' | '7d' | '30d' | 'all' | 'custom';
+
+export interface AnalyticsDateRangeInfo {
+  range: AnalyticsDateRangePreset;
+  startDate: string | null;
+  endDate: string | null;
+  startIso: string | null;
+  endIso: string | null;
+  label: string;
+}
+
+export interface CampaignDetailedAnalytics {
+  campaignId: string;
+  dateRange?: AnalyticsDateRangeInfo;
+  disclaimer: string;
+  formulaDefinitions?: Record<string, string>;
+  totals: {
+    totalRecipients?: number;
+    accepted: number;
+    confirmedDelivered: number;
+    pending?: number;
+    failed: number;
+    hardBounces: number;
+    softBounces: number;
+    complaints: number;
+    unsubscribes: number;
+    uniqueOpensEstimated: number;
+    totalOpens: number;
+    openRateEstimated: number;
+    uniqueClicks: number;
+    totalClicks: number;
+    clickRate: number;
+    humanReplies: number;
+    autoRepliesOoo: number;
+    positiveReplies: number;
+    negativeReplies?: number;
+    neutralReplies?: number;
+    meetingsBooked?: number;
+    eligibleDeliveredEmails?: number;
+    eligibleDeliveredRecipients?: number;
+    deliveryRate?: number;
+    bounceRate?: number;
+    replyRate: number;
+    positiveReplyRate?: number;
+    meetingBookingRate?: number;
+  };
+  dailyChart?: Array<{
+    date: string;
+    sent: number;
+    delivered: number;
+    opens: number;
+    clicks: number;
+    replies: number;
+    positiveReplies: number;
+    negativeReplies: number;
+    bounces: number;
+    meetingsBooked: number;
+  }>;
+  byStep: Array<{
+    step_number: number;
+    accepted: number;
+    confirmedDelivered: number;
+    uniqueOpensEstimated: number;
+    totalOpens: number;
+    uniqueClicks: number;
+    totalClicks: number;
+    humanReplies: number;
+    autoRepliesOoo: number;
+    hardBounces: number;
+    softBounces: number;
+  }>;
+  byEmail: Array<{
+    scheduled_email_id: string;
+    lead_id: string;
+    lead_name: string;
+    lead_email: string;
+    company_name: string;
+    step_number: number;
+    variant_code: VariantCode;
+    chosen_strategy: string;
+    subject: string;
+    status: string;
+    delivery_state: string;
+    sent_at: string | null;
+    opens_total: number;
+    opened_unique: boolean;
+    clicks_total: number;
+    clicked_unique: boolean;
+    human_replied: boolean;
+    auto_replied_ooo: boolean;
+  }>;
+  variantPerformance: VariantPerformance[];
+  topLinks: Array<{ destination_url: string; unique_clicks: number; total_clicks: number }>;
 }
 
 export interface PaginatedCampaignsResponse {
@@ -520,6 +726,29 @@ export interface LeadDetailResponse {
     level: 'info' | 'warning' | 'error';
     created_at: string;
   }>;
+  emailEvents?: Array<{
+    id: string;
+    scheduled_email_id: string | null;
+    campaign_id: string | null;
+    lead_id: string | null;
+    mailbox_id: string | null;
+    event_type: string;
+    email_step?: number | null;
+    is_unique?: boolean;
+    is_automated?: boolean;
+    metadata: Record<string, unknown>;
+    created_at: string;
+  }>;
+  timeline?: Array<{
+    id: string;
+    type: string;
+    title: string;
+    detail: string;
+    timestamp: string;
+    is_automated?: boolean;
+    is_estimate?: boolean;
+    metadata?: Record<string, unknown>;
+  }>;
   conversations: Array<Conversation & { messages: Message[] }>;
 }
 
@@ -528,6 +757,7 @@ export interface Conversation {
   lead_id: string | null;
   campaign_id: string | null;
   mailbox_id: string | null;
+  scheduled_email_id?: string | null;
   prospect_email: string;
   prospect_name: string;
   subject: string;
@@ -536,6 +766,9 @@ export interface Conversation {
   classification_reason: string;
   is_read: boolean;
   is_archived: boolean;
+  meeting_booked?: boolean;
+  meeting_booked_at?: string | null;
+  meeting_notes?: string;
   last_message_at: string;
   campaign_name?: string;
   lead?: Lead | null;
@@ -616,43 +849,87 @@ export interface SuppressionRecord {
   email: string;
   scope: 'global' | 'campaign';
   campaign_id: string | null;
-  reason: 'unsubscribe' | 'bounce' | 'do_not_contact' | 'manual';
+  reason: 'unsubscribe' | 'bounce' | 'complaint' | 'do_not_contact' | 'manual';
   source: string;
   notes: string;
   created_at: string;
 }
 
 export interface OverviewResponse {
+  dateRange?: AnalyticsDateRangeInfo;
+  formulaDefinitions?: Record<string, string>;
   kpis: {
     totalLeads: number;
     researchedLeads: number;
     totalCampaigns: number;
     activeCampaigns: number;
+    totalRecipients?: number;
     emailsSent: number;
+    emailsAccepted?: number;
     emailsDelivered: number;
+    emailsDeliveredConfirmed?: number;
+    emailsPending?: number;
     deliveryFailures: number;
+    eligibleDeliveredEmails?: number;
+    eligibleDeliveredRecipients?: number;
+    deliveryRate?: number;
     openRate: number;
+    uniqueOpensEstimated?: number;
+    totalOpens?: number;
+    clickRate?: number;
+    uniqueClicks?: number;
+    totalClicks?: number;
     replyRate: number;
+    humanReplies?: number;
+    autoRepliesOoo?: number;
     positiveReplyRate: number;
+    positiveReplies?: number;
+    negativeReplies?: number;
+    neutralReplies?: number;
     bounceRate: number;
+    hardBounces?: number;
+    softBounces?: number;
+    spamComplaints?: number;
     interestedProspects: number;
+    meetingsBooked?: number;
+    meetingBookingRate?: number;
     meetingsRequested: number;
     activeMailboxes: number;
     totalMailboxes: number;
     scheduledEmails: number;
+    openTrackingDisclaimer?: string;
   };
-  dailyChart: Array<{ date: string; sent: number; opens: number; replies: number; bounces: number }>;
+  dailyChart: Array<{
+    date: string;
+    sent: number;
+    delivered?: number;
+    opens: number;
+    clicks?: number;
+    replies: number;
+    positiveReplies?: number;
+    negativeReplies?: number;
+    meetingsBooked?: number;
+    bounces: number;
+  }>;
   campaignBreakdown: Array<{
     id: string;
     name: string;
     status: string;
     leadsCount: number;
     sent: number;
+    delivered?: number;
     opens: number;
     replies: number;
     positiveReplies: number;
+    negativeReplies?: number;
+    meetingsBooked?: number;
     bounces: number;
+    deliveryRate?: number;
+    bounceRate?: number;
+    openRate?: number;
     replyRate: number;
+    positiveReplyRate?: number;
+    meetingBookingRate?: number;
   }>;
   mailboxBreakdown: Array<{
     id: string;
@@ -719,12 +996,18 @@ export interface VariantPerformance {
   sent: number;
   delivered: number;
   opens: number;
+  unique_opens?: number;
+  clicks?: number;
+  unique_clicks?: number;
+  ctr?: number;
   replies: number;
   positive_replies: number;
   negative_replies: number;
+  meetings_booked?: number;
   bounces: number;
   reply_rate: number;
   positive_rate: number;
+  meeting_rate?: number;
   bounce_rate: number;
   is_statistically_significant: boolean;
   min_sample_size: number;

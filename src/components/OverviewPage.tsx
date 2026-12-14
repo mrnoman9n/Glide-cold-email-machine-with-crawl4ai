@@ -2,27 +2,40 @@ import React, { useState } from 'react';
 import {
   Area,
   AreaChart,
+  Bar,
+  BarChart,
   CartesianGrid,
   ResponsiveContainer,
   Tooltip,
   XAxis,
   YAxis,
 } from 'recharts';
-import { ArrowRight, Check, RefreshCw, Sparkles, TrendingUp } from 'lucide-react';
+import { ArrowRight, Check, Info, RefreshCw, Sparkles, TrendingUp } from 'lucide-react';
 import { apiFetch } from '../lib/api.ts';
 import { formatTimeOnly12h } from '../lib/datetime.ts';
 import type { OverviewResponse, PageKey } from '../types.ts';
+import { AnalyticsDateFilter, type AnalyticsDateFilterValue } from './AnalyticsDateFilter.tsx';
 
 interface OverviewPageProps {
   data: OverviewResponse | null;
   loading: boolean;
+  dateFilter: AnalyticsDateFilterValue;
+  onDateFilterChange: (next: AnalyticsDateFilterValue) => void;
   onRefresh: () => void;
   onNavigate: (page: PageKey) => void;
 }
 
-export function OverviewPage({ data, loading, onRefresh, onNavigate }: OverviewPageProps) {
+export function OverviewPage({
+  data,
+  loading,
+  dateFilter,
+  onDateFilterChange,
+  onRefresh,
+  onNavigate,
+}: OverviewPageProps) {
   const [optimizing, setOptimizing] = useState(false);
   const [showGuide, setShowGuide] = useState(true);
+  const [showFormulas, setShowFormulas] = useState(false);
   const [aiInsights, setAiInsights] = useState<{
     headline: string;
     insights: Array<{ area: string; finding: string; recommendation: string }>;
@@ -48,8 +61,8 @@ export function OverviewPage({ data, loading, onRefresh, onNavigate }: OverviewP
   if (loading && !data) {
     return (
       <div className="space-y-6">
-        <div className="grid grid-cols-2 lg:grid-cols-4 gap-4">
-          {Array.from({ length: 8 }).map((_, idx) => (
+        <div className="grid grid-cols-2 lg:grid-cols-5 gap-4">
+          {Array.from({ length: 10 }).map((_, idx) => (
             <div key={idx} className="h-24 bg-[#0B101E] border border-slate-800/70 rounded-lg animate-pulse" />
           ))}
         </div>
@@ -59,16 +72,59 @@ export function OverviewPage({ data, loading, onRefresh, onNavigate }: OverviewP
   }
 
   const k = data?.kpis;
+  const activeRangeLabel = data?.dateRange?.label || 'All time';
 
   const kpiItems = [
-    { label: 'Total Leads', value: k?.totalLeads ?? 0, sub: `${k?.researchedLeads ?? 0} researched` },
-    { label: 'Total Campaigns', value: k?.totalCampaigns ?? 0, sub: `${k?.activeCampaigns ?? 0} active` },
-    { label: 'Emails Sent', value: k?.emailsSent ?? 0, sub: `${k?.emailsDelivered ?? 0} delivered` },
-    { label: 'Scheduled Queue', value: k?.scheduledEmails ?? 0, sub: `${k?.activeMailboxes ?? 0}/${k?.totalMailboxes ?? 0} mailboxes active` },
-    { label: 'Open Rate', value: `${k?.openRate ?? 0}%`, sub: 'When tracking enabled' },
-    { label: 'Reply Rate', value: `${k?.replyRate ?? 0}%`, sub: `${k?.interestedProspects ?? 0} interested` },
-    { label: 'Positive Reply Rate', value: `${k?.positiveReplyRate ?? 0}%`, sub: `${k?.meetingsRequested ?? 0} meeting requests` },
-    { label: 'Bounce Rate', value: `${k?.bounceRate ?? 0}%`, sub: `${k?.deliveryFailures ?? 0} send failures` },
+    {
+      label: 'Total Leads',
+      value: k?.totalLeads ?? 0,
+      sub: `${k?.researchedLeads ?? 0} researched · ${k?.totalRecipients ?? 0} enrolled`,
+    },
+    {
+      label: 'Emails Sent (SMTP)',
+      value: k?.emailsAccepted ?? k?.emailsSent ?? 0,
+      sub: `${k?.emailsDeliveredConfirmed ?? k?.emailsDelivered ?? 0} confirmed (${k?.deliveryRate ?? 0}%)`,
+    },
+    {
+      label: 'Pending & Failed',
+      value: k?.emailsPending ?? k?.scheduledEmails ?? 0,
+      sub: `${k?.deliveryFailures ?? 0} failed · ${k?.activeMailboxes ?? 0}/${k?.totalMailboxes ?? 0} mailboxes`,
+    },
+    {
+      label: 'Hard Bounce Rate',
+      value: `${k?.bounceRate ?? 0}%`,
+      sub: `${k?.hardBounces ?? 0} hard · ${k?.softBounces ?? 0} soft · ${k?.spamComplaints ?? 0} complaints`,
+    },
+    {
+      label: 'Open Rate (Est.)',
+      value: `${k?.openRate ?? 0}%`,
+      sub: `${k?.uniqueOpensEstimated ?? 0} unique · ${k?.totalOpens ?? 0} total opens`,
+    },
+    {
+      label: 'Click Rate (CTR)',
+      value: `${k?.clickRate ?? 0}%`,
+      sub: `${k?.uniqueClicks ?? 0} unique · ${k?.totalClicks ?? 0} total clicks`,
+    },
+    {
+      label: 'Human Reply Rate',
+      value: `${k?.replyRate ?? 0}%`,
+      sub: `${k?.humanReplies ?? 0} human · ${k?.autoRepliesOoo ?? 0} OOO · ${k?.eligibleDeliveredRecipients ?? 0} eligible`,
+    },
+    {
+      label: 'Positive Replies',
+      value: `${k?.positiveReplyRate ?? 0}%`,
+      sub: `${k?.positiveReplies ?? k?.interestedProspects ?? 0} pos · ${k?.negativeReplies ?? 0} neg · ${k?.neutralReplies ?? 0} neutral`,
+    },
+    {
+      label: 'Meetings Booked',
+      value: k?.meetingsBooked ?? 0,
+      sub: `${k?.meetingBookingRate ?? 0}% rate · ${k?.meetingsRequested ?? 0} reply requests`,
+    },
+    {
+      label: 'Campaigns',
+      value: k?.totalCampaigns ?? 0,
+      sub: `${k?.activeCampaigns ?? 0} active · ${activeRangeLabel}`,
+    },
   ];
 
   const workflowSteps: Array<{
@@ -90,7 +146,7 @@ export function OverviewPage({ data, loading, onRefresh, onNavigate }: OverviewP
     {
       num: '02',
       title: 'Add & Research Leads',
-      hint: 'Import prospects and crawl sites automatically.',
+      hint: 'Import prospects and crawl sites, forms & social links.',
       done: (k?.totalLeads ?? 0) > 0,
       target: 'leads',
       actionLabel: 'Open Leads',
@@ -98,24 +154,24 @@ export function OverviewPage({ data, loading, onRefresh, onNavigate }: OverviewP
     {
       num: '03',
       title: 'Create A/B Campaign',
-      hint: 'Enroll leads and pick AI Auto-Decide or Split.',
+      hint: 'Enroll leads with GLIDE HVAC / online presence offer.',
       done: (k?.totalCampaigns ?? 0) > 0,
       target: 'campaigns',
       actionLabel: 'Open Campaigns',
     },
     {
       num: '04',
-      title: 'Autonomous Copy & Send',
-      hint: 'AI scores variations, approves compliant winners, and sends on schedule.',
+      title: 'Review & Send Copy',
+      hint: 'Edit queued drafts if needed and send on schedule.',
       done: (k?.emailsSent ?? 0) > 0 || (k?.scheduledEmails ?? 0) > 0,
       target: 'history',
       actionLabel: 'Inspect Email History',
     },
     {
       num: '05',
-      title: 'Track Replies & Discord',
-      hint: 'Classify replies and get instant Discord alerts.',
-      done: (k?.interestedProspects ?? 0) > 0,
+      title: 'Track Replies & Meetings',
+      hint: 'Classify replies and mark confirmed meetings booked.',
+      done: (k?.interestedProspects ?? 0) > 0 || (k?.meetingsBooked ?? 0) > 0,
       target: 'inbox',
       actionLabel: 'Open Inbox',
     },
@@ -130,10 +186,11 @@ export function OverviewPage({ data, loading, onRefresh, onNavigate }: OverviewP
         <div>
           <h1 className="text-xl font-semibold text-white tracking-tight">Outreach Overview</h1>
           <p className="text-sm text-slate-400 mt-0.5">
-            Live database metrics across prospect research, sending queues, and SpaceMail replies.
+            Live database metrics across prospect research, sending queues, SpaceMail replies, and booked meetings ({activeRangeLabel}).
           </p>
         </div>
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-3">
+          <AnalyticsDateFilter value={dateFilter} onChange={onDateFilterChange} compact />
           <button
             onClick={() => setShowGuide((v) => !v)}
             className="px-3 py-2 text-xs font-medium text-slate-400 hover:text-slate-200 transition-colors whitespace-nowrap shrink-0"
@@ -216,7 +273,7 @@ export function OverviewPage({ data, loading, onRefresh, onNavigate }: OverviewP
       )}
 
       {/* KPI Grid */}
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+      <div className="grid grid-cols-2 md:grid-cols-5 gap-4">
         {kpiItems.map((item) => (
           <div
             key={item.label}
@@ -231,20 +288,52 @@ export function OverviewPage({ data, loading, onRefresh, onNavigate }: OverviewP
         ))}
       </div>
 
-      {/* Chart + System Health */}
+      {/* Honest Disclaimer + Formula Reference */}
+      <div className="bg-[#0B101E] border border-slate-800/80 rounded-lg px-4 py-3 space-y-2 text-xs">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-start gap-2 text-slate-400">
+            <Info className="w-3.5 h-3.5 text-blue-400 shrink-0 mt-0.5" />
+            <span>
+              {k?.openTrackingDisclaimer ||
+                'Open rates are estimates affected by Apple Mail Privacy Protection (MPP), image proxies, and blocked images. SMTP acceptance differs from webhook/DSN-confirmed delivery. Meetings Booked counts only explicitly confirmed bookings.'}
+            </span>
+          </div>
+          <button
+            type="button"
+            onClick={() => setShowFormulas((v) => !v)}
+            className="text-blue-400 hover:text-blue-300 font-medium whitespace-nowrap shrink-0"
+          >
+            {showFormulas ? 'Hide Formulas' : 'Metric Formulas'}
+          </button>
+        </div>
+        {showFormulas && data?.formulaDefinitions && (
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-2 pt-2 border-t border-slate-800/70 text-[11px]">
+            {Object.entries(data.formulaDefinitions).map(([key, formula]) => (
+              <div key={key} className="bg-[#060913] border border-slate-800/70 rounded px-3 py-2">
+                <span className="text-slate-300 font-medium capitalize">{key.replace(/([A-Z])/g, ' $1')}: </span>
+                <span className="text-slate-400">{formula}</span>
+              </div>
+            ))}
+          </div>
+        )}
+      </div>
+
+      {/* Charts + System Health */}
       <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
         <div className="lg:col-span-2 bg-[#0B101E] border border-slate-800/80 rounded-lg p-5">
-          <div className="flex items-center justify-between mb-5">
+          <div className="flex flex-wrap items-center justify-between gap-2 mb-5">
             <div>
-              <h2 className="text-sm font-semibold text-white">14-Day Sending & Reply Velocity</h2>
+              <h2 className="text-sm font-semibold text-white">Sending, Opens & Reply Velocity ({activeRangeLabel})</h2>
               <p className="text-xs text-slate-400 mt-0.5">Actual logged email events in UTC</p>
             </div>
-            <div className="flex items-center gap-4 text-xs text-slate-400">
-              <span className="text-blue-400">Sent</span>
+            <div className="flex items-center gap-3 text-xs text-slate-400">
+              <span className="text-blue-400">Accepted</span>
               <span aria-hidden="true">·</span>
-              <span className="text-emerald-400">Replies</span>
+              <span className="text-emerald-400">Human Replies</span>
               <span aria-hidden="true">·</span>
-              <span className="text-slate-300">Opens</span>
+              <span className="text-amber-400">Clicks</span>
+              <span aria-hidden="true">·</span>
+              <span className="text-slate-300">Opens (Est.)</span>
             </div>
           </div>
           <div className="h-64 w-full">
@@ -272,54 +361,64 @@ export function OverviewPage({ data, loading, onRefresh, onNavigate }: OverviewP
                     color: '#f8fafc',
                   }}
                 />
-                <Area type="monotone" dataKey="sent" stroke="#3B82F6" strokeWidth={2} fill="url(#sentGrad)" />
-                <Area type="monotone" dataKey="opens" stroke="#94A3B8" strokeWidth={1.5} fill="none" />
-                <Area type="monotone" dataKey="replies" stroke="#10B981" strokeWidth={2} fill="url(#replyGrad)" />
+                <Area type="monotone" dataKey="sent" name="SMTP Accepted" stroke="#3B82F6" strokeWidth={2} fill="url(#sentGrad)" />
+                <Area type="monotone" dataKey="opens" name="Opens (Est.)" stroke="#94A3B8" strokeWidth={1.5} fill="none" />
+                <Area type="monotone" dataKey="clicks" name="Clicks" stroke="#F59E0B" strokeWidth={1.5} fill="none" />
+                <Area type="monotone" dataKey="replies" name="Human Replies" stroke="#10B981" strokeWidth={2} fill="url(#replyGrad)" />
               </AreaChart>
             </ResponsiveContainer>
           </div>
         </div>
 
-        {/* System Health */}
-        <div className="bg-[#0B101E] border border-slate-800/80 rounded-lg p-5 flex flex-col justify-between">
+        {/* Positive Outcomes & System Health */}
+        <div className="bg-[#0B101E] border border-slate-800/80 rounded-lg p-5 flex flex-col justify-between gap-4">
           <div>
-            <h2 className="text-sm font-semibold text-white">Infrastructure Health</h2>
-            <p className="text-xs text-slate-400 mt-0.5">Autonomous backend status</p>
-            <div className="mt-5 divide-y divide-slate-800/70 text-xs">
-              <div className="py-2.5 flex items-center justify-between">
+            <h2 className="text-sm font-semibold text-white">Positive Replies & Meetings Trend</h2>
+            <p className="text-xs text-slate-400 mt-0.5">Positive replies vs confirmed bookings</p>
+            <div className="h-36 w-full mt-3">
+              <ResponsiveContainer width="100%" height="100%">
+                <BarChart data={data?.dailyChart || []}>
+                  <CartesianGrid strokeDasharray="3 3" stroke="rgba(148,163,184,0.1)" vertical={false} />
+                  <XAxis dataKey="date" stroke="#64748b" fontSize={10} tickLine={false} axisLine={false} />
+                  <YAxis stroke="#64748b" fontSize={10} tickLine={false} axisLine={false} allowDecimals={false} />
+                  <Tooltip
+                    contentStyle={{
+                      backgroundColor: '#0F1629',
+                      borderColor: 'rgba(148,163,184,0.2)',
+                      borderRadius: '8px',
+                      fontSize: '12px',
+                      color: '#f8fafc',
+                    }}
+                  />
+                  <Bar dataKey="positiveReplies" name="Positive Replies" fill="#10B981" radius={[3, 3, 0, 0]} />
+                  <Bar dataKey="meetingsBooked" name="Meetings Booked" fill="#3B82F6" radius={[3, 3, 0, 0]} />
+                </BarChart>
+              </ResponsiveContainer>
+            </div>
+
+            <div className="mt-4 divide-y divide-slate-800/70 text-xs">
+              <div className="py-2 flex items-center justify-between">
                 <span className="text-slate-400">Database Engine</span>
                 <span className="font-mono text-slate-200">
                   {data?.systemHealth.databaseDriver === 'supabase' ? 'Supabase PostgreSQL' : 'Local SQLite'}
                 </span>
               </div>
-              <div className="py-2.5 flex items-center justify-between">
-                <span className="text-slate-400">Gemini AI Server</span>
+              <div className="py-2 flex items-center justify-between">
+                <span className="text-slate-400">AI Provider</span>
                 <span className={data?.systemHealth.geminiConfigured ? 'text-emerald-400' : 'text-amber-400'}>
                   {data?.systemHealth.geminiConfigured ? 'Ready' : 'Key Missing'}
                 </span>
               </div>
-              <div className="py-2.5 flex items-center justify-between">
-                <span className="text-slate-400">WebSocket Clients</span>
-                <span className="font-mono tabular-nums text-slate-200">
-                  {data?.systemHealth.wsClients ?? 0} connected
-                </span>
-              </div>
-              <div className="py-2.5 flex items-center justify-between">
+              <div className="py-2 flex items-center justify-between">
                 <span className="text-slate-400">Background Queue</span>
                 <span className="font-mono tabular-nums text-slate-200">
                   {data?.systemHealth.pendingJobs ?? 0} pending · {data?.systemHealth.failedJobs ?? 0} failed
                 </span>
               </div>
-              <div className="py-2.5 flex items-center justify-between">
-                <span className="text-slate-400">Active Mailboxes</span>
-                <span className="font-mono tabular-nums text-slate-200">
-                  {k?.activeMailboxes ?? 0} / {k?.totalMailboxes ?? 0}
-                </span>
-              </div>
             </div>
           </div>
 
-          <div className="pt-4 border-t border-slate-800/70 flex items-center gap-3">
+          <div className="pt-3 border-t border-slate-800/70 flex items-center gap-3">
             <button
               onClick={() => onNavigate('leads')}
               className="text-xs text-blue-400 hover:text-blue-300 font-medium whitespace-nowrap"
@@ -335,10 +434,10 @@ export function OverviewPage({ data, loading, onRefresh, onNavigate }: OverviewP
             </button>
             <span className="text-slate-700" aria-hidden="true">·</span>
             <button
-              onClick={() => onNavigate('settings')}
+              onClick={() => onNavigate('analytics')}
               className="text-xs text-slate-300 hover:text-white font-medium whitespace-nowrap"
             >
-              Settings
+              Full Analytics
             </button>
           </div>
         </div>
@@ -373,7 +472,7 @@ export function OverviewPage({ data, loading, onRefresh, onNavigate }: OverviewP
       <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         <div className="bg-[#0B101E] border border-slate-800/80 rounded-lg p-5">
           <div className="flex items-center justify-between mb-4">
-            <h2 className="text-sm font-semibold text-white">Campaign Performance</h2>
+            <h2 className="text-sm font-semibold text-white">Campaign Performance ({activeRangeLabel})</h2>
             <button
               onClick={() => onNavigate('campaigns')}
               className="text-xs text-blue-400 hover:text-blue-300"
@@ -399,7 +498,10 @@ export function OverviewPage({ data, loading, onRefresh, onNavigate }: OverviewP
                     <th className="py-2 font-medium">Campaign</th>
                     <th className="py-2 font-medium">Status</th>
                     <th className="py-2 font-medium text-right">Sent</th>
+                    <th className="py-2 font-medium text-right">Delivered</th>
                     <th className="py-2 font-medium text-right">Replies</th>
+                    <th className="py-2 font-medium text-right">Positive</th>
+                    <th className="py-2 font-medium text-right">Booked</th>
                     <th className="py-2 font-medium text-right">Reply %</th>
                   </tr>
                 </thead>
@@ -409,7 +511,10 @@ export function OverviewPage({ data, loading, onRefresh, onNavigate }: OverviewP
                       <td className="py-2.5 text-slate-200 font-medium">{c.name}</td>
                       <td className="py-2.5 text-slate-400 capitalize">{c.status}</td>
                       <td className="py-2.5 text-right font-mono tabular-nums text-slate-300">{c.sent}</td>
-                      <td className="py-2.5 text-right font-mono tabular-nums text-emerald-400">{c.replies}</td>
+                      <td className="py-2.5 text-right font-mono tabular-nums text-slate-300">{c.delivered ?? 0}</td>
+                      <td className="py-2.5 text-right font-mono tabular-nums text-blue-400">{c.replies}</td>
+                      <td className="py-2.5 text-right font-mono tabular-nums text-emerald-400">{c.positiveReplies}</td>
+                      <td className="py-2.5 text-right font-mono tabular-nums text-cyan-300">{c.meetingsBooked ?? 0}</td>
                       <td className="py-2.5 text-right font-mono tabular-nums text-slate-300">{c.replyRate}%</td>
                     </tr>
                   ))}

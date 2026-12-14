@@ -262,6 +262,28 @@ export function AgentStudioPage() {
     setChangeNote(`Restored from v${v.version_number}`);
   };
 
+  const handleResetDefault = async () => {
+    if (!currentAgent) return;
+    setSaving(true);
+    setBanner(null);
+    try {
+      const res = await apiFetch<{ agents: AgentWithConfig[] }>(`/api/agents/${currentAgent.id}/reset-default`, {
+        method: 'POST',
+      });
+      setAgents(res.agents);
+      const updated = res.agents.find((a) => a.id === currentAgent.id);
+      if (updated) syncForm(updated);
+      setBanner({
+        type: 'ok',
+        text: `Loaded latest GLIDE AI recommended prompt for ${currentAgent.name} (active v${updated?.config.active_version}). Previous versions remain saved in Prompt Version History.`,
+      });
+    } catch (err) {
+      setBanner({ type: 'err', text: err instanceof Error ? err.message : 'Failed to load recommended prompt.' });
+    } finally {
+      setSaving(false);
+    }
+  };
+
   return (
     <div className="space-y-6">
       <div>
@@ -627,14 +649,25 @@ export function AgentStudioPage() {
                     placeholder="Version change note (e.g. 'Tightened CTA clarity rules')"
                     className="flex-1 min-w-[220px] bg-[#060913] border border-slate-800 rounded-lg px-3 py-2 text-white"
                   />
-                  <button
-                    onClick={handleSave}
-                    disabled={saving}
-                    className="px-4 py-2 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-medium rounded-lg inline-flex items-center gap-2 whitespace-nowrap"
-                  >
-                    <Save className="w-3.5 h-3.5" />
-                    <span>{saving ? 'Saving...' : 'Save & Version'}</span>
-                  </button>
+                  <div className="flex items-center gap-2 shrink-0">
+                    <button
+                      type="button"
+                      onClick={handleResetDefault}
+                      disabled={saving}
+                      className="px-3 py-2 bg-[#0F1629] hover:bg-slate-800 border border-slate-700/80 disabled:opacity-50 text-slate-200 font-medium rounded-lg inline-flex items-center gap-1.5 whitespace-nowrap"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5 text-slate-400" />
+                      <span>Reset to Recommended</span>
+                    </button>
+                    <button
+                      onClick={handleSave}
+                      disabled={saving}
+                      className="px-4 py-2 bg-blue-600 hover:bg-blue-500 disabled:opacity-50 text-white font-medium rounded-lg inline-flex items-center gap-2 whitespace-nowrap"
+                    >
+                      <Save className="w-3.5 h-3.5" />
+                      <span>{saving ? 'Saving...' : 'Save & Version'}</span>
+                    </button>
+                  </div>
                 </div>
               </div>
             </div>

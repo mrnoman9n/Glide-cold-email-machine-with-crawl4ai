@@ -70,6 +70,7 @@ const EMPTY_LEAD = {
   last_name: '',
   email: '',
   company_name: '',
+  job_title: '',
   website: '',
   industry: 'HVAC',
   location: '',
@@ -573,6 +574,7 @@ export function LeadsPage({ lastEvent, wsStatus = 'disconnected' }: LeadsPagePro
       last_name: lead.last_name,
       email: lead.email,
       company_name: lead.company_name,
+      job_title: lead.job_title || '',
       website: lead.website,
       industry: lead.industry,
       location: lead.location,
@@ -598,6 +600,7 @@ export function LeadsPage({ lastEvent, wsStatus = 'disconnected' }: LeadsPagePro
       last_name: form.last_name,
       email: form.email,
       company_name: form.company_name,
+      job_title: form.job_title,
       website: form.website,
       industry: form.industry,
       location: form.location,
@@ -668,11 +671,22 @@ export function LeadsPage({ lastEvent, wsStatus = 'disconnected' }: LeadsPagePro
             }
             return '';
           };
+          let firstName = get('first_name', 'first name', 'firstname', 'first', 'fname');
+          let lastName = get('last_name', 'last name', 'lastname', 'last', 'lname');
+          const fullName = get('full_name', 'full name', 'fullname', 'contact_name', 'contact name', 'name');
+          if (!firstName && fullName) {
+            const parts = fullName.split(/\s+/);
+            firstName = parts[0] || '';
+            if (!lastName && parts.length > 1) {
+              lastName = parts.slice(1).join(' ');
+            }
+          }
           return {
-            first_name: get('first_name', 'first name', 'firstname', 'first'),
-            last_name: get('last_name', 'last name', 'lastname', 'last'),
+            first_name: firstName,
+            last_name: lastName,
             email: get('email', 'email address', 'e-mail', 'work email'),
             company_name: get('company_name', 'company name', 'company', 'business'),
+            job_title: get('job_title', 'job title', 'jobtitle', 'title', 'role', 'position'),
             website: get('website', 'url', 'domain', 'site'),
             industry: get('industry', 'trade', 'niche', 'category'),
             location: get('location', 'city', 'state', 'area'),
@@ -2226,6 +2240,15 @@ export function LeadsPage({ lastEvent, wsStatus = 'disconnected' }: LeadsPagePro
                 />
               </div>
               <div>
+                <label className="block text-slate-400 mb-1">Job Title / Role</label>
+                <input
+                  value={form.job_title}
+                  onChange={(e) => setForm({ ...form, job_title: e.target.value })}
+                  className="w-full bg-[#060913] border border-slate-800 rounded-lg px-3 py-2 text-white"
+                  placeholder="Owner / President / Operations Manager"
+                />
+              </div>
+              <div>
                 <label className="block text-slate-400 mb-1">Website URL (triggers Crawl4AI)</label>
                 <input
                   value={form.website}
@@ -2462,10 +2485,13 @@ export function LeadsPage({ lastEvent, wsStatus = 'disconnected' }: LeadsPagePro
               {(
                 [
                   { id: 'overview', label: 'Overview' },
-                  { id: 'research', label: 'Research' },
+                  { id: 'research', label: 'Research & Intelligence' },
                   { id: 'generated', label: `Generated Emails (${leadDetail?.variations.length ?? 0})` },
                   { id: 'sent', label: `Sent History (${leadDetail?.scheduledEmails.length ?? 0})` },
-                  { id: 'activity', label: `Timeline (${leadDetail?.activityLogs.length ?? 0})` },
+                  {
+                    id: 'activity',
+                    label: `Timeline (${leadDetail?.timeline?.length || leadDetail?.activityLogs.length || 0})`,
+                  },
                   { id: 'replies', label: `Replies (${leadDetail?.conversations.length ?? 0})` },
                 ] as Array<{ id: LeadDrawerTab; label: string }>
               ).map((tab) => (
@@ -2495,6 +2521,9 @@ export function LeadsPage({ lastEvent, wsStatus = 'disconnected' }: LeadsPagePro
                         <div className="text-white font-medium mt-0.5">
                           {`${leadDetail.lead.first_name} ${leadDetail.lead.last_name}`.trim() || '—'}
                         </div>
+                        {leadDetail.lead.job_title && (
+                          <div className="text-[11px] text-slate-400 mt-0.5">{leadDetail.lead.job_title}</div>
+                        )}
                       </div>
                       <div>
                         <div className="text-slate-500">Research Status</div>
@@ -2665,7 +2694,7 @@ export function LeadsPage({ lastEvent, wsStatus = 'disconnected' }: LeadsPagePro
                   ) : (
                     <div className="space-y-5">
                       <div className="flex flex-wrap items-center justify-between gap-2 text-slate-400 pb-3 border-b border-slate-800/60">
-                        <div className="flex items-center gap-2">
+                        <div className="flex flex-wrap items-center gap-2">
                           <span>Research Confidence Score</span>
                           {leadDetail.research.research_depth && (
                             <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300 font-mono text-[10px] uppercase">
@@ -2675,6 +2704,19 @@ export function LeadsPage({ lastEvent, wsStatus = 'disconnected' }: LeadsPagePro
                           {leadDetail.research.is_partial && (
                             <span className="px-2 py-0.5 rounded bg-amber-950/60 border border-amber-500/30 text-amber-300 text-[10px]">
                               Partial
+                            </span>
+                          )}
+                          {leadDetail.research.research_sufficiency && (
+                            <span
+                              className={`px-2 py-0.5 rounded border text-[10px] font-mono ${
+                                leadDetail.research.research_sufficiency.can_personalize_safely
+                                  ? 'bg-emerald-950/40 border-emerald-500/30 text-emerald-300'
+                                  : 'bg-rose-950/40 border-rose-500/30 text-rose-300'
+                              }`}
+                            >
+                              {leadDetail.research.research_sufficiency.can_personalize_safely
+                                ? 'Sufficient for Outreach'
+                                : `Insufficient (${leadDetail.research.research_sufficiency.status})`}
                             </span>
                           )}
                         </div>
@@ -2690,6 +2732,163 @@ export function LeadsPage({ lastEvent, wsStatus = 'disconnected' }: LeadsPagePro
                           {leadDetail.research.confidence_score} / 100
                         </span>
                       </div>
+
+                      {leadDetail.research.research_sufficiency &&
+                        !leadDetail.research.research_sufficiency.can_personalize_safely && (
+                          <div className="bg-rose-950/20 border border-rose-500/30 rounded-lg p-3.5 text-rose-200 space-y-1">
+                            <div className="font-semibold">Research Gate: Blocked from Website Personalization</div>
+                            <ul className="list-disc list-inside text-[11px] text-rose-300/90">
+                              {leadDetail.research.research_sufficiency.reasons.map((r, i) => (
+                                <li key={i}>{r}</li>
+                              ))}
+                            </ul>
+                          </div>
+                        )}
+
+                      {leadDetail.research.business_intelligence && (
+                        <div className="bg-[#060913] border border-slate-800/80 rounded-lg p-3.5 space-y-3">
+                          <h3 className="font-semibold text-white">Autonomous Business Intelligence</h3>
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-[11px]">
+                            <div>
+                              <div className="text-slate-500">Business Model</div>
+                              <div className="text-slate-200 mt-0.5">
+                                {leadDetail.research.business_intelligence.business_model || 'Not determined'}
+                              </div>
+                            </div>
+                            <div>
+                              <div className="text-slate-500">Sales Process</div>
+                              <div className="text-slate-200 mt-0.5">
+                                {leadDetail.research.business_intelligence.sales_process || 'Unknown'}
+                              </div>
+                            </div>
+                            <div>
+                              <div className="text-slate-500">Booking & Appointment Flow</div>
+                              <div className="text-slate-200 mt-0.5">
+                                {leadDetail.research.business_intelligence.booking_or_appointment_process || 'Unknown'}
+                              </div>
+                            </div>
+                            <div>
+                              <div className="text-slate-500">Communication & Lead Capture</div>
+                              <div className="text-slate-300 mt-0.5">
+                                {[
+                                  ...(leadDetail.research.business_intelligence.communication_channels || []),
+                                  ...(leadDetail.research.business_intelligence.lead_capture_mechanisms || []),
+                                ].join(', ') || 'None observed'}
+                              </div>
+                            </div>
+                          </div>
+                          {(leadDetail.research.business_intelligence.social_media_presence ||
+                            (leadDetail.research.business_intelligence.website_optimization_signals?.length || 0) > 0) && (
+                            <div className="pt-2 border-t border-slate-800/60 grid grid-cols-1 sm:grid-cols-2 gap-3 text-[11px]">
+                              {leadDetail.research.business_intelligence.social_media_presence && (
+                                <div>
+                                  <div className="text-slate-500">Social Media Presence</div>
+                                  <div className="text-slate-200 mt-0.5">
+                                    {leadDetail.research.business_intelligence.social_media_presence}
+                                  </div>
+                                </div>
+                              )}
+                              {(leadDetail.research.business_intelligence.website_optimization_signals?.length || 0) > 0 && (
+                                <div>
+                                  <div className="text-slate-500">Website Optimization Signals</div>
+                                  <div className="text-slate-300 mt-0.5">
+                                    {leadDetail.research.business_intelligence.website_optimization_signals!.join(', ')}
+                                  </div>
+                                </div>
+                              )}
+                            </div>
+                          )}
+                          {leadDetail.research.business_intelligence.revenue_leakage_hypotheses?.length > 0 && (
+                            <div className="pt-2 border-t border-slate-800/60">
+                              <div className="text-amber-300 font-medium mb-1">Revenue Leakage & Operational Hypotheses</div>
+                              <ul className="list-disc list-inside text-slate-300 space-y-0.5">
+                                {leadDetail.research.business_intelligence.revenue_leakage_hypotheses.map((h, i) => (
+                                  <li key={i}>{h}</li>
+                                ))}
+                              </ul>
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {leadDetail.research.opportunity_discovery && (
+                        <div className="bg-[#060913] border border-slate-800/80 rounded-lg p-3.5 space-y-2">
+                          <h3 className="font-semibold text-blue-400">Discovered Opportunity & Drop-Offs</h3>
+                          <div className="text-slate-200 font-medium">
+                            Top Opportunity: {leadDetail.research.opportunity_discovery.top_opportunity || 'Not identified'}
+                          </div>
+                          {leadDetail.research.opportunity_discovery.top_opportunity_evidence && (
+                            <div className="text-[11px] text-slate-400">
+                              Evidence: {leadDetail.research.opportunity_discovery.top_opportunity_evidence}
+                            </div>
+                          )}
+                          {leadDetail.research.opportunity_discovery.customer_drop_off_points?.length > 0 && (
+                            <ul className="list-disc list-inside text-[11px] text-slate-300 space-y-0.5">
+                              {leadDetail.research.opportunity_discovery.customer_drop_off_points.map((d, i) => (
+                                <li key={i}>{d}</li>
+                              ))}
+                            </ul>
+                          )}
+                        </div>
+                      )}
+
+                      {(leadDetail.research.service_fit_summary || (leadDetail.research.service_matches?.length || 0) > 0) && (
+                        <div className="bg-[#060913] border border-slate-800/80 rounded-lg p-3.5 space-y-2.5">
+                          <div className="flex items-center justify-between">
+                            <h3 className="font-semibold text-white">Service Relevance & Fit Assessment</h3>
+                            {leadDetail.research.service_fit_summary && (
+                              <span
+                                className={`px-2 py-0.5 rounded font-mono text-[10px] ${
+                                  leadDetail.research.service_fit_summary.is_good_fit
+                                    ? 'bg-emerald-950/50 text-emerald-300 border border-emerald-500/30'
+                                    : 'bg-rose-950/50 text-rose-300 border border-rose-500/30'
+                                }`}
+                              >
+                                {leadDetail.research.service_fit_summary.is_good_fit ? 'Good Fit' : 'Poor Fit'}
+                              </span>
+                            )}
+                          </div>
+                          {leadDetail.research.service_fit_summary &&
+                            !leadDetail.research.service_fit_summary.is_good_fit &&
+                            leadDetail.research.service_fit_summary.poor_fit_reason && (
+                              <div className="text-[11px] text-rose-300">
+                                {leadDetail.research.service_fit_summary.poor_fit_reason}
+                              </div>
+                            )}
+                          {(leadDetail.research.service_matches || []).length > 0 && (
+                            <div className="space-y-1.5">
+                              {leadDetail.research.service_matches!.map((sm, idx) => (
+                                <div key={idx} className="flex items-start justify-between gap-2 text-[11px] border-t border-slate-800/50 pt-1.5">
+                                  <div>
+                                    <span className="text-slate-200 font-medium">{sm.service_name}</span>
+                                    <span className="text-slate-400"> — {sm.rationale}</span>
+                                  </div>
+                                  <span className="font-mono uppercase text-[10px] text-slate-400 shrink-0">
+                                    {sm.relevance}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      {leadDetail.research.outreach_strategy && (
+                        <div className="bg-[#060913] border border-slate-800/80 rounded-lg p-3.5 space-y-1.5">
+                          <div className="flex items-center justify-between">
+                            <h3 className="font-semibold text-white">Chosen Outreach Strategy</h3>
+                            <span className="font-mono text-[11px] text-blue-400">
+                              {leadDetail.research.outreach_strategy.strategy_type}
+                            </span>
+                          </div>
+                          <div className="text-slate-200">{leadDetail.research.outreach_strategy.angle_summary}</div>
+                          {leadDetail.research.outreach_strategy.why_this_strategy && (
+                            <div className="text-[11px] text-slate-400">
+                              {leadDetail.research.outreach_strategy.why_this_strategy}
+                            </div>
+                          )}
+                        </div>
+                      )}
 
                       {leadDetail.research.confidence_breakdown && (
                         <div className="bg-[#060913] border border-slate-800/80 rounded-lg p-3.5 space-y-2.5">
@@ -2806,6 +3005,23 @@ export function LeadsPage({ lastEvent, wsStatus = 'disconnected' }: LeadsPagePro
                                   ` · ${leadDetail.research.business_profile.hours_or_emergency_coverage}`}
                               </div>
                             </div>
+                            {((leadDetail.research.business_profile.social_links?.length || 0) > 0 ||
+                              (leadDetail.research.business_profile.online_presence_signals?.length || 0) > 0) && (
+                              <div className="sm:col-span-2 pt-2 border-t border-slate-800/60 grid grid-cols-1 sm:grid-cols-2 gap-3">
+                                <div>
+                                  <div className="text-slate-500">Verified Social Profiles</div>
+                                  <div className="text-blue-400 font-mono mt-0.5 break-all">
+                                    {(leadDetail.research.business_profile.social_links || []).join(', ') || 'None detected'}
+                                  </div>
+                                </div>
+                                <div>
+                                  <div className="text-slate-500">Online Presence Signals</div>
+                                  <div className="text-slate-300 mt-0.5">
+                                    {(leadDetail.research.business_profile.online_presence_signals || []).join(', ') || 'None detected'}
+                                  </div>
+                                </div>
+                              </div>
+                            )}
                           </div>
                         </div>
                       )}
@@ -2947,6 +3163,11 @@ export function LeadsPage({ lastEvent, wsStatus = 'disconnected' }: LeadsPagePro
                                   <span className="font-mono text-blue-400 font-semibold">Variant {v.variant_code}</span>
                                   <span className="text-slate-600" aria-hidden="true">·</span>
                                   <span className="text-white font-medium">{v.angle_name}</span>
+                                  {(v.chosen_strategy || v.evaluation_breakdown?.chosen_strategy) && (
+                                    <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 font-mono text-[10px]">
+                                      {v.chosen_strategy || v.evaluation_breakdown?.chosen_strategy}
+                                    </span>
+                                  )}
                                   {v.is_selected && (
                                     <span className="text-emerald-400 font-medium inline-flex items-center gap-1">
                                       <Check className="w-3.5 h-3.5" />
@@ -2975,6 +3196,22 @@ export function LeadsPage({ lastEvent, wsStatus = 'disconnected' }: LeadsPagePro
                                     <span className={v.evaluation_breakdown.compliance_passed ? 'text-emerald-400' : 'text-rose-400'}>
                                       Compliance: {v.evaluation_breakdown.compliance_passed ? 'PASS' : 'FAIL'}
                                     </span>
+                                    {typeof v.evaluation_breakdown.evidence_accuracy === 'number' && (
+                                      <span>Evid: {v.evaluation_breakdown.evidence_accuracy}</span>
+                                    )}
+                                    {typeof v.evaluation_breakdown.opportunity_relevance === 'number' && (
+                                      <span>OppRel: {v.evaluation_breakdown.opportunity_relevance}</span>
+                                    )}
+                                    {typeof v.evaluation_breakdown.generic_risk_score === 'number' && (
+                                      <span className={v.evaluation_breakdown.generic_risk_score >= 50 ? 'text-amber-400' : ''}>
+                                        GenRisk: {v.evaluation_breakdown.generic_risk_score}
+                                      </span>
+                                    )}
+                                    {typeof v.evaluation_breakdown.repetition_risk_score === 'number' && (
+                                      <span className={v.evaluation_breakdown.repetition_risk_score >= 50 ? 'text-amber-400' : ''}>
+                                        RepRisk: {v.evaluation_breakdown.repetition_risk_score}
+                                      </span>
+                                    )}
                                   </div>
                                   {v.evaluation_breakdown.issues?.length > 0 && (
                                     <div className="text-amber-300">
@@ -3076,34 +3313,70 @@ export function LeadsPage({ lastEvent, wsStatus = 'disconnected' }: LeadsPagePro
                 )}
 
                 {drawerTab === 'activity' && (
-                  <div className="border border-slate-800/80 bg-[#060913] rounded-lg divide-y divide-slate-800/60">
-                    {leadDetail.activityLogs.length === 0 ? (
-                      <div className="py-10 text-center text-slate-400">No activity recorded for this lead yet.</div>
-                    ) : (
-                      leadDetail.activityLogs.map((act) => (
-                        <div key={act.id} className="p-3.5 flex items-start justify-between gap-4">
-                          <div>
-                            <div
-                              className={
-                                act.level === 'error'
-                                  ? 'text-rose-400'
-                                  : act.level === 'warning'
-                                  ? 'text-amber-300'
-                                  : 'text-slate-200'
-                              }
-                            >
-                              {act.summary}
-                            </div>
-                            <div className="text-[11px] text-slate-500 mt-0.5 capitalize">
-                              {act.action.replace(/_/g, ' ')}
-                            </div>
-                          </div>
-                          <span className="font-mono tabular-nums text-[11px] text-slate-500 whitespace-nowrap">
-                            {formatDateTime12h(act.created_at)}
-                          </span>
+                  <div className="space-y-4">
+                    {(leadDetail.timeline?.length || 0) > 0 && (
+                      <div className="border border-slate-800/80 bg-[#060913] rounded-lg divide-y divide-slate-800/60">
+                        <div className="px-3.5 py-2.5 text-slate-300 font-semibold border-b border-slate-800/70">
+                          Chronological Engagement &amp; Delivery Timeline
                         </div>
-                      ))
+                        {leadDetail.timeline!.map((item) => (
+                          <div key={item.id} className="p-3.5 flex items-start justify-between gap-4">
+                            <div className="space-y-0.5">
+                              <div className="flex flex-wrap items-center gap-2">
+                                <span className="font-medium text-white">{item.title}</span>
+                                {item.is_estimate && (
+                                  <span className="px-1.5 py-0.5 rounded bg-slate-800 text-slate-300 text-[10px]">
+                                    Estimate
+                                  </span>
+                                )}
+                                {item.is_automated && (
+                                  <span className="px-1.5 py-0.5 rounded bg-amber-950/60 border border-amber-500/30 text-amber-300 text-[10px]">
+                                    Automated / Proxy
+                                  </span>
+                                )}
+                              </div>
+                              {item.detail && <div className="text-[11px] text-slate-400">{item.detail}</div>}
+                            </div>
+                            <span className="font-mono tabular-nums text-[11px] text-slate-500 whitespace-nowrap">
+                              {formatDateTime12h(item.timestamp)}
+                            </span>
+                          </div>
+                        ))}
+                      </div>
                     )}
+
+                    <div className="border border-slate-800/80 bg-[#060913] rounded-lg divide-y divide-slate-800/60">
+                      <div className="px-3.5 py-2.5 text-slate-300 font-semibold border-b border-slate-800/70">
+                        System &amp; Outreach Activity Logs
+                      </div>
+                      {leadDetail.activityLogs.length === 0 ? (
+                        <div className="py-10 text-center text-slate-400">No activity recorded for this lead yet.</div>
+                      ) : (
+                        leadDetail.activityLogs.map((act) => (
+                          <div key={act.id} className="p-3.5 flex items-start justify-between gap-4">
+                            <div>
+                              <div
+                                className={
+                                  act.level === 'error'
+                                    ? 'text-rose-400'
+                                    : act.level === 'warning'
+                                    ? 'text-amber-300'
+                                    : 'text-slate-200'
+                                }
+                              >
+                                {act.summary}
+                              </div>
+                              <div className="text-[11px] text-slate-500 mt-0.5 capitalize">
+                                {act.action.replace(/_/g, ' ')}
+                              </div>
+                            </div>
+                            <span className="font-mono tabular-nums text-[11px] text-slate-500 whitespace-nowrap">
+                              {formatDateTime12h(act.created_at)}
+                            </span>
+                          </div>
+                        ))
+                      )}
+                    </div>
                   </div>
                 )}
 
@@ -3121,7 +3394,14 @@ export function LeadsPage({ lastEvent, wsStatus = 'disconnected' }: LeadsPagePro
                               <div className="text-white font-medium">{conv.subject}</div>
                               <div className="text-slate-400 text-[11px]">{conv.classification_reason}</div>
                             </div>
-                            <span className="font-mono text-blue-400 font-medium">{conv.classification}</span>
+                            <div className="flex items-center gap-2">
+                              {conv.meeting_booked && (
+                                <span className="px-1.5 py-0.5 rounded bg-cyan-500/15 border border-cyan-500/30 text-cyan-300 text-[10px] font-medium">
+                                  Meeting Booked
+                                </span>
+                              )}
+                              <span className="font-mono text-blue-400 font-medium">{conv.classification}</span>
+                            </div>
                           </div>
                           <div className="space-y-2.5">
                             {conv.messages.map((m) => (

@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS leads (
   last_name TEXT NOT NULL DEFAULT '',
   email TEXT NOT NULL,
   company_name TEXT NOT NULL DEFAULT '',
+  job_title TEXT NOT NULL DEFAULT '',
   website TEXT NOT NULL DEFAULT '',
   industry TEXT NOT NULL DEFAULT '',
   location TEXT NOT NULL DEFAULT '',
@@ -276,8 +277,25 @@ CREATE TABLE IF NOT EXISTS email_events (
   campaign_id UUID REFERENCES campaigns(id) ON DELETE SET NULL,
   lead_id UUID REFERENCES leads(id) ON DELETE SET NULL,
   mailbox_id UUID REFERENCES mailboxes(id) ON DELETE SET NULL,
-  event_type TEXT NOT NULL CHECK (event_type IN ('sent', 'delivered', 'opened', 'clicked', 'replied', 'bounced', 'unsubscribed', 'failed')),
+  event_type TEXT NOT NULL CHECK (event_type IN ('accepted', 'sent', 'delivered', 'opened', 'clicked', 'replied', 'auto_replied', 'bounced', 'soft_bounced', 'complained', 'unsubscribed', 'failed', 'meeting_booked')),
+  email_step INTEGER,
+  is_unique BOOLEAN NOT NULL DEFAULT FALSE,
+  is_automated BOOLEAN NOT NULL DEFAULT FALSE,
+  idempotency_key TEXT,
+  occurred_at TIMESTAMPTZ,
   metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);
+
+-- 12b. Tracked Links (server-side validated click destinations)
+CREATE TABLE IF NOT EXISTS tracked_links (
+  id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+  organization_id UUID NOT NULL REFERENCES organizations(id) ON DELETE CASCADE,
+  scheduled_email_id UUID NOT NULL REFERENCES scheduled_emails(id) ON DELETE CASCADE,
+  campaign_id UUID REFERENCES campaigns(id) ON DELETE SET NULL,
+  lead_id UUID REFERENCES leads(id) ON DELETE SET NULL,
+  token_hash TEXT NOT NULL UNIQUE,
+  destination_url TEXT NOT NULL,
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -288,6 +306,7 @@ CREATE TABLE IF NOT EXISTS conversations (
   lead_id UUID REFERENCES leads(id) ON DELETE SET NULL,
   campaign_id UUID REFERENCES campaigns(id) ON DELETE SET NULL,
   mailbox_id UUID REFERENCES mailboxes(id) ON DELETE SET NULL,
+  scheduled_email_id UUID REFERENCES scheduled_emails(id) ON DELETE SET NULL,
   prospect_email TEXT NOT NULL,
   prospect_name TEXT NOT NULL DEFAULT '',
   subject TEXT NOT NULL DEFAULT '',
@@ -296,6 +315,9 @@ CREATE TABLE IF NOT EXISTS conversations (
   classification_reason TEXT NOT NULL DEFAULT '',
   is_read BOOLEAN NOT NULL DEFAULT FALSE,
   is_archived BOOLEAN NOT NULL DEFAULT FALSE,
+  meeting_booked BOOLEAN NOT NULL DEFAULT FALSE,
+  meeting_booked_at TIMESTAMPTZ,
+  meeting_notes TEXT NOT NULL DEFAULT '',
   last_message_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
@@ -518,6 +540,19 @@ ALTER TABLE lead_research ADD COLUMN IF NOT EXISTS business_profile JSONB;
 ALTER TABLE lead_research ADD COLUMN IF NOT EXISTS supporting_evidence JSONB NOT NULL DEFAULT '[]'::jsonb;
 ALTER TABLE lead_research ADD COLUMN IF NOT EXISTS contradictions JSONB NOT NULL DEFAULT '[]'::jsonb;
 ALTER TABLE lead_research ADD COLUMN IF NOT EXISTS confidence_breakdown JSONB;
+ALTER TABLE lead_research ADD COLUMN IF NOT EXISTS business_intelligence JSONB;
+ALTER TABLE lead_research ADD COLUMN IF NOT EXISTS opportunity_discovery JSONB;
+ALTER TABLE lead_research ADD COLUMN IF NOT EXISTS service_matches JSONB NOT NULL DEFAULT '[]'::jsonb;
+ALTER TABLE lead_research ADD COLUMN IF NOT EXISTS service_fit_summary JSONB;
+ALTER TABLE lead_research ADD COLUMN IF NOT EXISTS outreach_strategy JSONB;
+ALTER TABLE lead_research ADD COLUMN IF NOT EXISTS research_sufficiency JSONB;
+ALTER TABLE email_variations ADD COLUMN IF NOT EXISTS chosen_strategy TEXT NOT NULL DEFAULT '';
+ALTER TABLE email_events ADD COLUMN IF NOT EXISTS email_step INTEGER;
+ALTER TABLE email_events ADD COLUMN IF NOT EXISTS is_unique BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE email_events ADD COLUMN IF NOT EXISTS is_automated BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE email_events ADD COLUMN IF NOT EXISTS idempotency_key TEXT;
+ALTER TABLE email_events ADD COLUMN IF NOT EXISTS occurred_at TIMESTAMPTZ;
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS scheduled_email_id UUID;
 ALTER TABLE application_settings ADD COLUMN IF NOT EXISTS crawl4ai_fallback_url TEXT NOT NULL DEFAULT '';
 ALTER TABLE application_settings ADD COLUMN IF NOT EXISTS research_depth TEXT NOT NULL DEFAULT 'standard';
 ALTER TABLE research_jobs ADD COLUMN IF NOT EXISTS stage TEXT NOT NULL DEFAULT 'queued';
@@ -624,9 +659,14 @@ CREATE INDEX IF NOT EXISTS idx_scheduled_emails_org_camp_status ON scheduled_ema
 CREATE INDEX IF NOT EXISTS idx_scheduled_emails_org_camp_step ON scheduled_emails (organization_id, campaign_id, campaign_lead_id, step_number, status);
 CREATE INDEX IF NOT EXISTS idx_scheduled_emails_org_camplead ON scheduled_emails (organization_id, campaign_lead_id, step_number, status);
 CREATE INDEX IF NOT EXISTS idx_scheduled_emails_org_lead_approval ON scheduled_emails (organization_id, lead_id, status, approval_status);
+CREATE INDEX IF NOT EXISTS idx_scheduled_emails_msgid ON scheduled_emails (organization_id, message_id);
 CREATE INDEX IF NOT EXISTS idx_email_variations_org_camplead ON email_variations (organization_id, campaign_lead_id);
 CREATE INDEX IF NOT EXISTS idx_email_variations_org_camplead_step ON email_variations (organization_id, campaign_lead_id, step_number);
 CREATE INDEX IF NOT EXISTS idx_email_events_org_type ON email_events (organization_id, event_type, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_email_events_org_sched ON email_events (organization_id, scheduled_email_id, event_type);
+CREATE INDEX IF NOT EXISTS idx_email_events_org_lead ON email_events (organization_id, lead_id, created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_email_events_idempotency ON email_events (organization_id, idempotency_key) WHERE idempotency_key IS NOT NULL AND idempotency_key <> '';
+CREATE INDEX IF NOT EXISTS idx_tracked_links_org_sched ON tracked_links (organization_id, scheduled_email_id);
 CREATE INDEX IF NOT EXISTS idx_conversations_org_last ON conversations (organization_id, last_message_at DESC);
 CREATE INDEX IF NOT EXISTS idx_conversations_org_camp ON conversations (organization_id, campaign_id);
 CREATE INDEX IF NOT EXISTS idx_messages_org_conv ON messages (organization_id, conversation_id, received_at ASC);
@@ -678,6 +718,7 @@ ALTER TABLE campaign_leads ENABLE ROW LEVEL SECURITY;
 ALTER TABLE email_variations ENABLE ROW LEVEL SECURITY;
 ALTER TABLE scheduled_emails ENABLE ROW LEVEL SECURITY;
 ALTER TABLE email_events ENABLE ROW LEVEL SECURITY;
+ALTER TABLE tracked_links ENABLE ROW LEVEL SECURITY;
 ALTER TABLE conversations ENABLE ROW LEVEL SECURITY;
 ALTER TABLE messages ENABLE ROW LEVEL SECURITY;
 ALTER TABLE suppression_records ENABLE ROW LEVEL SECURITY;
@@ -698,3 +739,11 @@ ALTER TABLE gemini_rate_limits ENABLE ROW LEVEL SECURITY;
 ALTER TABLE gemini_usage_logs ENABLE ROW LEVEL SECURITY;
 ALTER TABLE lead_lists ENABLE ROW LEVEL SECURITY;
 ALTER TABLE lead_list_members ENABLE ROW LEVEL SECURITY;
+
+-- Non-destructive additive migrations for existing Supabase deployments
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS meeting_booked BOOLEAN NOT NULL DEFAULT FALSE;
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS meeting_booked_at TIMESTAMPTZ;
+ALTER TABLE conversations ADD COLUMN IF NOT EXISTS meeting_notes TEXT NOT NULL DEFAULT '';
+ALTER TABLE email_events DROP CONSTRAINT IF EXISTS email_events_event_type_check;
+ALTER TABLE email_events ADD CONSTRAINT email_events_event_type_check CHECK (event_type IN ('accepted', 'sent', 'delivered', 'opened', 'clicked', 'replied', 'auto_replied', 'bounced', 'soft_bounced', 'complained', 'unsubscribed', 'failed', 'meeting_booked'));
+

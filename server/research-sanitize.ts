@@ -6,7 +6,7 @@ export function estimateTokens(text: string): number {
 }
 
 const HIGH_SIGNAL_LINE_RE =
-  /(?:\b(?:service|services|repair|install|installation|maintenance|emergency|24\/7|book|booking|schedule|appointment|quote|estimate|about|founder|owner|president|ceo|team|hours|monday|sunday|licensed|insured|commercial|residential|pricing|call|reviews?|stars?|serving|areas?)\b|(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]\d{3}[-.\s]\d{4}|[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,})/i;
+  /(?:\b(?:service|services|product|products|inventory|vehicles?|financing|trade-?in|test\s+drive|treatment|patients?|insurance|consultation|demo|repair|install|installation|maintenance|emergency|24\/7|book|booking|schedule|appointment|quote|estimate|about|founder|owner|president|ceo|general\s+manager|team|hours|monday|sunday|licensed|insured|commercial|residential|pricing|call|reviews?|stars?|serving|areas?)\b|(?:\+?1[-.\s]?)?\(?\d{3}\)?[-.\s]\d{3}[-.\s]\d{4}|[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,})/i;
 
 export interface DeterministicWebsiteSignals {
   verifiedBusinessNames: string[];
@@ -20,6 +20,10 @@ export interface DeterministicWebsiteSignals {
   bookingOrChatTools: string[];
   gbpUrls: string[];
   hasGbpSignals: boolean;
+  socialLinks: string[];
+  hasViewportMeta: boolean | null;
+  isHttps: boolean | null;
+  onlinePresenceSignals: string[];
   reviewSignals: string[];
   hoursSignals: string[];
   serviceHints: string[];
@@ -229,9 +233,18 @@ export function extractDeterministicWebsiteSignals(
 
   // Contact forms & booking/chat widgets
   const contactForms: string[] = [];
-  if (/\[META:HAS_FORM\]/i.test(raw) || /\b(?:contact\s+form|request\s+a?\s*quote|free\s+estimate|get\s+a?\s*quote|request\s+service|submit\s+inquiry)\b/i.test(raw)) {
+  if (
+    /\[META:HAS_FORM\]/i.test(raw) ||
+    /\b(?:contact\s+form|request\s+a?\s*quote|free\s+estimate|get\s+a?\s*quote|request\s+service|submit\s+inquiry|schedule\s+a?\s*test\s+drive|value\s+your\s+trade|apply\s+for\s+financing|new\s+patient\s+form|request\s+an?\s+appointment|book\s+a\s+demo|request\s+consultation)\b/i.test(
+      raw
+    )
+  ) {
     if (/\bfree\s+estimate\b/i.test(raw)) contactForms.push('Free estimate request form');
-    else if (/\brequest\s+a?\s*quote|get\s+a?\s*quote\b/i.test(raw)) contactForms.push('Quote request form');
+    else if (/\bschedule\s+a?\s*test\s+drive|value\s+your\s+trade|apply\s+for\s+financing\b/i.test(raw)) {
+      contactForms.push('Dealership lead / test-drive / financing form');
+    } else if (/\bnew\s+patient|request\s+an?\s+appointment\b/i.test(raw)) {
+      contactForms.push('Patient / appointment request form');
+    } else if (/\brequest\s+a?\s*quote|get\s+a?\s*quote\b/i.test(raw)) contactForms.push('Quote request form');
     else contactForms.push('Website contact/inquiry form');
   }
 
@@ -241,11 +254,15 @@ export function extractDeterministicWebsiteSignals(
     ['Housecall Pro', /housecallpro/i],
     ['Jobber', /getjobber|jobber/i],
     ['Podium', /podium\.com/i],
+    ['Birdeye', /birdeye/i],
+    ['Weave', /getweave|weave\.com/i],
+    ['NexHealth', /nexhealth/i],
+    ['Dealer.com / Digital Retail', /dealer\.com|autofi|roadster|carnow|gubagoo/i],
+    ['Drift / Intercom / LiveChat', /drift\.com|intercom|livechat|tawk\.to|crisp\.chat|zendesk/i],
     ['Acuity Scheduling', /acuityscheduling/i],
-    ['Intercom', /intercom/i],
     ['HubSpot Chat/Forms', /hubspot|hsforms/i],
     ['Zenbooker', /zenbooker/i],
-    ['Online Booking Link', /\b(?:book\s+now|book\s+online|schedule\s+online|book\s+appointment)\b/i],
+    ['Online Booking Link', /\b(?:book\s+now|book\s+online|schedule\s+online|book\s+appointment|schedule\s+service|schedule\s+test\s+drive)\b/i],
   ];
   const bookingOrChatTools = bookingTools.filter(([, re]) => re.test(raw)).map(([label]) => label);
 
@@ -266,6 +283,62 @@ export function extractDeterministicWebsiteSignals(
   const hasGbpSignals =
     gbpUrls.length > 0 || /\bgoogle\s+(?:business|reviews?|maps|rating)\b/i.test(raw);
 
+  // Social media & verified website presence signals
+  const socialLinkSet = new Set<string>();
+  const metaSocialRe = /^\[META:SOCIAL_LINK\]\s*(.+)$/gim;
+  while ((m = metaSocialRe.exec(raw)) !== null) {
+    const val = m[1].trim();
+    if (val && socialLinkSet.size < 8) socialLinkSet.add(val);
+  }
+  const inlineSocialMatches =
+    raw.match(
+      /https?:\/\/(?:www\.)?(?:facebook\.com|instagram\.com|linkedin\.com|youtube\.com|tiktok\.com|twitter\.com|x\.com)\/[^\s)"'<]+/gi
+    ) || [];
+  for (const sUrl of inlineSocialMatches) {
+    if (!/(?:sharer|intent\/tweet|share\.php|plugins\/)/i.test(sUrl) && socialLinkSet.size < 8) {
+      socialLinkSet.add(sUrl.trim());
+    }
+  }
+  const socialLinks = Array.from(socialLinkSet);
+
+  const viewportMatch = /^\[META:HAS_VIEWPORT\]\s*(true|false)$/im.exec(raw);
+  const hasViewportMeta = viewportMatch ? viewportMatch[1].toLowerCase() === 'true' : null;
+  const protoMatch = /^\[META:PROTOCOL\]\s*(https?)$/im.exec(raw);
+  const isHttps = protoMatch
+    ? protoMatch[1].toLowerCase() === 'https'
+    : sourceUrls.some((u) => /^https:\/\//i.test(u))
+    ? true
+    : sourceUrls.some((u) => /^http:\/\//i.test(u))
+    ? false
+    : null;
+
+  const onlinePresenceSignals: string[] = [];
+  if (isHttps === false) onlinePresenceSignals.push('Website served over non-HTTPS HTTP protocol');
+  if (hasViewportMeta === false) onlinePresenceSignals.push('Mobile viewport meta tag missing on crawled HTML');
+  if (hasViewportMeta === true) onlinePresenceSignals.push('Mobile viewport meta tag present');
+  if (socialLinks.length > 0) {
+    const platforms = Array.from(
+      new Set(
+        socialLinks.map((u) => {
+          if (/facebook\.com/i.test(u)) return 'Facebook';
+          if (/instagram\.com/i.test(u)) return 'Instagram';
+          if (/linkedin\.com/i.test(u)) return 'LinkedIn';
+          if (/youtube\.com/i.test(u)) return 'YouTube';
+          if (/tiktok\.com/i.test(u)) return 'TikTok';
+          return 'X/Twitter';
+        })
+      )
+    );
+    onlinePresenceSignals.push(`Linked social profiles: ${platforms.join(', ')}`);
+  } else if (sourceUrls.length > 0) {
+    onlinePresenceSignals.push('No social media profile links detected on crawled pages');
+  }
+  if (contactForms.length > 0 && bookingOrChatTools.length === 0) {
+    onlinePresenceSignals.push('Static inquiry/estimate form only without live chat or instant online scheduling');
+  } else if (bookingOrChatTools.length > 0) {
+    onlinePresenceSignals.push(`Interactive booking/chat tools detected: ${bookingOrChatTools.join(', ')}`);
+  }
+
   // Hours / emergency coverage
   const hoursSignals: string[] = [];
   if (/\b24\/7\b|\b24\s*hours\b/i.test(raw)) hoursSignals.push('24/7 availability advertised');
@@ -276,9 +349,9 @@ export function extractDeterministicWebsiteSignals(
     hoursSignals.push(m[1].trim());
   }
 
-  // Service keywords
+  // Service & product keywords across industries
   const serviceHintMatches = raw.match(
-    /\b(?:hvac|heating|air conditioning|furnace|ac repair|ductless|plumbing|drain cleaning|water heater|sewer|roofing|shingle|metal roof|solar|electrical|panel upgrade|remodeling|landscaping|pest control|dental|orthodontics|implant|chiropractic|medspa|med spa|legal|accounting|bookkeeping|web design|seo|marketing|cleaning|janitorial|maintenance|repair|installation)\b/gi
+    /\b(?:hvac|heating|air conditioning|furnace|ac repair|ductless|plumbing|drain cleaning|water heater|sewer|hydro jetting|roofing|shingle|metal roof|storm damage|solar|electrical|panel upgrade|remodeling|landscaping|pest control|car dealership|used cars|new inventory|pre-owned|trade-?in|auto financing|service department|test drive|oil change|brake service|dental|orthodontics|implant|cosmetic dentistry|teeth whitening|invisalign|chiropractic|medspa|med spa|legal|accounting|bookkeeping|web design|seo|marketing|cleaning|janitorial|maintenance|repair|installation)\b/gi
   ) || [];
   const serviceHints = Array.from(new Set(serviceHintMatches.map((s) => s.trim().toLowerCase()))).slice(0, 12);
 
@@ -291,8 +364,8 @@ export function extractDeterministicWebsiteSignals(
     .trim();
   const cleanWordCount = strippedForCount ? strippedForCount.split(' ').length : 0;
   const isParkedOrThin =
-    cleanWordCount < 25 ||
-    /\b(?:domain is for sale|buy this domain|this domain may be for sale|parked free|domain parking|account suspended|404 not found|page not found)\b/i.test(
+    cleanWordCount < 12 ||
+    /\b(?:domain is for sale|buy this domain|this domain may be for sale|parked free|domain parking|account suspended|404 not found|page not found|coming soon|under construction)\b/i.test(
       lower
     );
 
@@ -364,6 +437,10 @@ export function extractDeterministicWebsiteSignals(
     bookingOrChatTools,
     gbpUrls,
     hasGbpSignals,
+    socialLinks,
+    hasViewportMeta,
+    isHttps,
+    onlinePresenceSignals,
     reviewSignals,
     hoursSignals,
     serviceHints,
@@ -391,6 +468,8 @@ export function formatDeterministicSignalsForPrompt(signals: DeterministicWebsit
   if (signals.hasGbpSignals) {
     lines.push(`GBP/Google Signals: ${signals.gbpUrls.length ? signals.gbpUrls.join(', ') : 'Google Maps/Reviews referenced'}`);
   }
+  if (signals.socialLinks.length) lines.push(`Social Profile Links: ${signals.socialLinks.join(', ')}`);
+  if (signals.onlinePresenceSignals.length) lines.push(`Online Presence Signals: ${signals.onlinePresenceSignals.join(' | ')}`);
   if (signals.reviewSignals.length) lines.push(`Review Signals: ${signals.reviewSignals.join(' | ')}`);
   if (signals.hoursSignals.length) lines.push(`Hours/Coverage: ${signals.hoursSignals.join(' | ')}`);
   if (signals.contradictions.length) lines.push(`Detected Contradictions: ${signals.contradictions.join(' | ')}`);

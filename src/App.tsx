@@ -17,6 +17,7 @@ import {
   X,
 } from 'lucide-react';
 import { AuthGate } from './components/AuthGate.tsx';
+import { buildAnalyticsQueryString, type AnalyticsDateFilterValue } from './components/AnalyticsDateFilter.tsx';
 import { ApiError, apiFetch, invalidateApiCache, setAuthToken, setUnauthorizedHandler } from './lib/api.ts';
 import { useRealtimeSocket, type RealtimeEvent } from './lib/ws.ts';
 import type { OverviewResponse, PageKey, SafeUser } from './types.ts';
@@ -98,6 +99,11 @@ export default function App() {
 
   const [overview, setOverview] = useState<OverviewResponse | null>(null);
   const [overviewLoading, setOverviewLoading] = useState(false);
+  const [analyticsDateFilter, setAnalyticsDateFilter] = useState<AnalyticsDateFilterValue>({
+    range: 'all',
+    startDate: '',
+    endDate: '',
+  });
   const [badges, setBadges] = useState<SidebarBadges>({
     unreadInbox: 0,
     activeCampaigns: 0,
@@ -189,7 +195,8 @@ export default function App() {
       if (!authenticated) return;
       setOverviewLoading(true);
       try {
-        const data = await apiFetch<OverviewResponse>(`/api/analytics/overview${force ? '?fresh=1' : ''}`, {
+        const qs = buildAnalyticsQueryString(analyticsDateFilter, force ? { fresh: '1' } : undefined);
+        const data = await apiFetch<OverviewResponse>(`/api/analytics/overview${qs}`, {
           bypassCache: force,
         });
         setOverview(data);
@@ -199,7 +206,7 @@ export default function App() {
         setOverviewLoading(false);
       }
     },
-    [authenticated]
+    [authenticated, analyticsDateFilter]
   );
 
   // Load light sidebar badges immediately on auth & refreshSignal
@@ -258,15 +265,36 @@ export default function App() {
         const p = evt.payload as { classification?: string };
         setToast(`New reply received (${p.classification || 'Classified'})`);
         setTimeout(() => setToast(null), 5000);
-      } else if (evt.event === 'email:sent') {
-        setToast('Scheduled email sent via SpaceMail SMTP');
+      } else if (evt.event === 'email:sent' || evt.event === 'email:accepted') {
+        setToast('Scheduled email accepted by SpaceMail SMTP');
         setTimeout(() => setToast(null), 4000);
+      } else if (evt.event === 'email:delivered') {
+        setToast('Webhook/DSN confirmed email delivery');
+        setTimeout(() => setToast(null), 4000);
+      } else if (evt.event === 'email:bounced') {
+        setToast('Email bounce recorded & lead updated');
+        setTimeout(() => setToast(null), 4500);
       }
     },
     [bumpRefreshCoalesced]
   );
 
-  const { status: wsStatus } = useRealtimeSocket(token, handleRealtimeEvent, authenticated, refreshWsToken);
+  const handleWsReconnect = useCallback(() => {
+    invalidateApiCache();
+    setRefreshSignal((s) => s + 1);
+    if (activePage === 'overview' || activePage === 'analytics') {
+      loadOverview(true);
+    }
+    loadBadges();
+  }, [activePage, loadBadges, loadOverview]);
+
+  const { status: wsStatus } = useRealtimeSocket(
+    token,
+    handleRealtimeEvent,
+    authenticated,
+    refreshWsToken,
+    handleWsReconnect
+  );
 
   const handleAuthenticated = (newToken: string, loggedUser: SafeUser) => {
     invalidateApiCache();
@@ -480,6 +508,8 @@ export default function App() {
               <OverviewPage
                 data={overview}
                 loading={overviewLoading}
+                dateFilter={analyticsDateFilter}
+                onDateFilterChange={setAnalyticsDateFilter}
                 onRefresh={() => loadOverview(true)}
                 onNavigate={setActivePage}
               />
@@ -491,7 +521,14 @@ export default function App() {
             {activePage === 'mailboxes' && <MailboxesPage refreshSignal={refreshSignal} />}
             {activePage === 'knowledge' && <KnowledgeBasePage />}
             {activePage === 'agents' && <AgentStudioPage />}
-            {activePage === 'analytics' && <AnalyticsPage data={overview} />}
+            {activePage === 'analytics' && (
+              <AnalyticsPage
+                data={overview}
+                dateFilter={analyticsDateFilter}
+                onDateFilterChange={setAnalyticsDateFilter}
+                onRefresh={() => loadOverview(true)}
+              />
+            )}
             {activePage === 'suppression' && <SuppressionPage />}
             {activePage === 'settings' && <SettingsPage />}
           </Suspense>
